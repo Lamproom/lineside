@@ -1,0 +1,22 @@
+[package]
+name = "lineside"
+description = "Lineside: the screenshot daemon, CLI and waybar module"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "lineside"
+path = "src/main.rs"
+
+[dependencies]
+lineside-core = { path = "../lineside-core" }
+bar-anchor.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+libc.workspace = true

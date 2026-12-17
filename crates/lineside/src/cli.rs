@@ -1,0 +1,724 @@
+//! Command-line entry points.
+
+use anyhow::{Result, anyhow};
+use lineside_core::config::Config;
+use lineside_core::model::Shot;
+use lineside_core::pick::Mode;
+use lineside_core::protocol::{Reply, Request, Session, SubKind};
+use lineside_core::store::{Query, Store};
+use lineside_core::{now_ms, paths, time};
+use std::io::Write;
+use std::time::Duration;
+
+pub const HELP: &str = "\
+lineside: screenshots for waybar, with a lamp, a picker and a shelf
+
+Usage:
+  lineside region [--delay SECS] [--json]  pick a region with two clicks (Space: the
+                                    window under the pointer, Tab: window or monitor
+                                    mode, Esc: cancel) and keep it; prints its path
+  lineside window [--active] [--delay SECS] [--json]
+                                    one click on a window; --active takes the window
+                                    with focus without asking
+  lineside monitor [--focused] [--delay SECS] [--json]
+                                    one click on a monitor; --focused takes the one
+                                    with focus without asking
+  lineside colour [--notify]        pick a pixel: its hex (copied) and the nearest
+                                    suite token
+  lineside last [N] [--path | --json]
+                                    the Nth newest shot (1, the default, is the last)
+  lineside ls [--since SPAN] [--app NAME] [--limit N] [--json]
+                                    the shelf, newest first; SPAN is 45s, 30m, 2h,
+                                    1d or 2w
+  lineside request WHAT [--timeout SPAN] [--json]
+                                    ask for a shot and wait: the lamp turns amber,
+                                    the next shot (or one sent from the drawer)
+                                    answers, and its path is printed
+  lineside pick [--mode MODE] [--json]
+                                    a selection on the live screen, no shot: prints
+                                    X,Y WxH like slurp (MODE: region, window, monitor)
+  lineside share-pick [--allow-token]
+                                    the screen-share picker for
+                                    xdg-desktop-portal-hyprland (custom_picker_binary)
+  lineside toggle [--center]        open or close the drawer from the clicked lamp
+  lineside show [--center] | hide   open or close the drawer
+  lineside status [--json]          today's count, the shelf and waiting asks
+  lineside bar                      the waybar module (prints JSON lines)
+  lineside daemon                   run the daemon in the foreground
+  lineside restart                  restart the daemon and the board
+  lineside --version
+
+A cancelled pick or a declined request exits 1 with nothing on stdout.
+Config: ~/.config/lineside/config.toml
+Shelf: ~/Pictures/Screenshots, indexed in ~/.local/state/lineside/shelf.db
+";
+
+fn flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
+}
+
+/// The value after `--name` (or in `--name=value`).
+fn option<'a>(args: &'a [String], name: &str) -> Result<Option<&'a str>> {
+    for (i, a) in args.iter().enumerate() {
+        if a == name {
+            return args
+                .get(i + 1)
+                .map(|v| Some(v.as_str()))
+                .ok_or_else(|| anyhow!("{name} needs a value"));
+        }
+        if let Some(v) = a.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
+            return Ok(Some(v));
+        }
+    }
+    Ok(None)
+}
+
+/// Words that are not flags or flag values.
+fn positional<'a>(args: &'a [String], valued: &[&str]) -> Vec<&'a str> {
+    let mut out = vec![];
+    let mut skip = false;
+    for a in args {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if valued.contains(&a.as_str()) {
+            skip = true;
+            continue;
+        }
+        if a.starts_with("--") {
+            continue;
+        }
+        out.push(a.as_str());
+    }
+    out
+}
+
+pub fn run(args: &[String]) -> Result<i32> {
+    let rest = args.get(1..).unwrap_or(&[]);
+    match args.first().map(String::as_str) {
+        None | Some("help" | "-h" | "--help") => {
+            print!("{HELP}");
+            Ok(0)
+        }
+        Some("-V" | "--version" | "version") => {
+            println!("lineside {}", lineside_core::version());
+            Ok(0)
+        }
+        Some("daemon") => crate::daemon::run(),
+        Some("restart") => restart(),
+        Some("bar") => bar(),
+        Some(cmd @ ("region" | "window" | "monitor")) => {
+            shoot(Mode::parse(cmd).unwrap_or_default(), rest)
+        }
+        Some("colour" | "color") => colour(flag(rest, "--notify")),
+        Some("last") => last(rest),
+        Some("ls" | "list") => ls(rest),
+        Some("request") => request(rest),
+        Some("pick") => pick(rest),
+        Some("share-pick") => share_pick(flag(rest, "--allow-token")),
+        Some(cmd @ ("toggle" | "show")) => open(cmd == "toggle", rest),
+        Some("hide") => {
+            if lineside_core::transport::daemon_alive() {
+                send(&Request::Hide)?;
+            }
+            Ok(0)
+        }
+        Some("status") => status(flag(rest, "--json")),
+        Some(other) => Err(anyhow!("unknown command `{other}` (try `lineside --help`)")),
+    }
+}
+
+fn send(req: &Request) -> Result<Reply> {
+    let r = lineside_core::protocol::request(req)?;
+    match r.error {
+        Some(e) => Err(anyhow!(e)),
+        None => Ok(r),
+    }
+}
+
+/// Sends a request that waits on you. `Ok(None)` when you cancelled it or
+/// declined.
+fn send_waiting(req: &Request) -> Result<Option<Reply>> {
+    ensure_daemon()?;
+    let r = lineside_core::protocol::request_waiting(req)?;
+    if r.cancelled {
+        eprintln!("lineside: {}", r.error.as_deref().unwrap_or("cancelled"));
+        return Ok(None);
+    }
+    match r.error {
+        Some(e) => Err(anyhow!(e)),
+        None => Ok(Some(r)),
+    }
+}
+
+/// A shot for scripts and agents: every field, with the time as RFC 3339.
+pub fn shot_json(s: &Shot) -> serde_json::Value {
+    let mut v = serde_json::to_value(s).unwrap_or_default();
+    if let Some(o) = v.as_object_mut() {
+        o.insert("time".into(), time::rfc3339(s.at).into());
+    }
+    v
+}
+
+fn delay(args: &[String]) -> Result<u64> {
+    match option(args, "--delay")? {
+        Some(s) => {
+            let secs: f64 = s
+                .trim_end_matches('s')
+                .parse()
+                .map_err(|_| anyhow!("--delay takes seconds, not `{s}`"))?;
+            Ok((secs.clamp(0.0, 60.0) * 1000.0) as u64)
+        }
+        None => Ok(0),
+    }
+}
+
+fn shoot(mode: Mode, args: &[String]) -> Result<i32> {
+    let now = flag(args, "--active") || flag(args, "--focused");
+    let req = Request::Capture {
+        mode,
+        now,
+        delay_ms: delay(args)?,
+        answer: None,
+        session: Session::current(),
+    };
+    let Some(r) = send_waiting(&req)? else {
+        return Ok(1);
+    };
+    let shot = r.shot.ok_or_else(|| anyhow!("the daemon kept no shot"))?;
+    print_shot(&shot, flag(args, "--json"))?;
+    Ok(0)
+}
+
+fn print_shot(shot: &Shot, json: bool) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    if json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&shot_json(shot))?)?;
+    } else {
+        writeln!(out, "{}", shot.path)?;
+    }
+    Ok(())
+}
+
+fn colour(notify: bool) -> Result<i32> {
+    let req = Request::Capture {
+        mode: Mode::Colour,
+        now: false,
+        delay_ms: 0,
+        answer: None,
+        session: Session::current(),
+    };
+    let Some(r) = send_waiting(&req)? else {
+        return Ok(1);
+    };
+    let hex = r
+        .colour
+        .ok_or_else(|| anyhow!("the daemon sent no colour"))?;
+    let rgb = u32::from_str_radix(hex.trim_start_matches('#'), 16)?;
+    let c = ((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+    let said = lineside_core::colour::describe(c);
+    println!("{said}");
+    copy_text(&hex);
+    if notify {
+        let _ = std::process::Command::new("notify-send")
+            .args(["--app-name=Lineside", "--expire-time=4000", &hex, &said])
+            .status();
+    }
+    Ok(0)
+}
+
+fn copy_text(text: &str) {
+    if let Ok(mut child) = std::process::Command::new("wl-copy")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let _ = child.wait();
+    }
+}
+
+fn open_store() -> Result<Option<Store>> {
+    Store::open_read(&paths::db_file())
+}
+
+/// `lineside last [N]`: reads the index itself, so it works while the
+/// daemon is down and never waits on it.
+fn last(args: &[String]) -> Result<i32> {
+    let n = match positional(args, &[]).first() {
+        Some(s) => s
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| anyhow!("`lineside last N` takes a number from 1, not `{s}`"))?,
+        None => 1,
+    };
+    let shot = match open_store()? {
+        Some(s) => s.nth_latest(n)?,
+        None => None,
+    };
+    let Some(shot) = shot else {
+        eprintln!("lineside: the shelf has fewer than {n} shots");
+        return Ok(1);
+    };
+    if flag(args, "--path") {
+        println!("{}", shot.path);
+    } else if flag(args, "--json") {
+        print_shot(&shot, true)?;
+    } else {
+        println!("{}", row(&shot, now_ms()));
+        println!("{}", shot.path);
+    }
+    Ok(0)
+}
+
+fn row(s: &Shot, now: u64) -> String {
+    format!(
+        "#{:<5} {:<17} {:>11}  {}",
+        s.id,
+        time::stamp(now, s.at),
+        format!("{}x{}", s.width, s.height),
+        s.caption()
+    )
+}
+
+fn ls(args: &[String]) -> Result<i32> {
+    let json = flag(args, "--json");
+    let since = match option(args, "--since")? {
+        Some(s) => Some(
+            now_ms().saturating_sub(
+                time::parse_span(s)
+                    .ok_or_else(|| anyhow!("`{s}` is not a span such as 30m, 2h or 1d"))?,
+            ),
+        ),
+        None => None,
+    };
+    let limit = match option(args, "--limit")? {
+        Some(n) => n
+            .parse()
+            .map_err(|_| anyhow!("--limit takes a number, not `{n}`"))?,
+        None if json => 100,
+        None => 30,
+    };
+    let q = Query {
+        since,
+        app: option(args, "--app")?.map(String::from),
+        limit,
+    };
+    let shots = match open_store()? {
+        Some(s) => s.query(&q)?,
+        None => vec![],
+    };
+    let mut out = std::io::stdout().lock();
+    if json {
+        let list: Vec<serde_json::Value> = shots.iter().map(shot_json).collect();
+        writeln!(out, "{}", serde_json::to_string_pretty(&list)?)?;
+        return Ok(0);
+    }
+    if shots.is_empty() {
+        writeln!(out, "No shots.")?;
+        return Ok(0);
+    }
+    let now = now_ms();
+    for s in &shots {
+        writeln!(out, "{}  {}", row(s, now), paths::tilde(&s.path_buf()))?;
+    }
+    Ok(0)
+}
+
+fn request(args: &[String]) -> Result<i32> {
+    let words = positional(args, &["--timeout"]);
+    if words.is_empty() {
+        return Err(anyhow!(
+            "say what you want a shot of: lineside request \"the drawer after the fix\""
+        ));
+    }
+    let what = words.join(" ");
+    let timeout = match option(args, "--timeout")? {
+        Some(s) => time::parse_span(s)
+            .ok_or_else(|| anyhow!("`{s}` is not a span such as 30m, 2h or 1d"))?,
+        None => 10 * 60_000,
+    };
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    eprintln!("lineside: waiting for a shot of {what} \u{b7} the lamp is amber");
+    let Some(r) = send_waiting(&Request::Ask {
+        what,
+        cwd,
+        timeout_ms: timeout,
+    })?
+    else {
+        return Ok(1);
+    };
+    let shot = r.shot.ok_or_else(|| anyhow!("the daemon sent no shot"))?;
+    print_shot(&shot, flag(args, "--json"))?;
+    Ok(0)
+}
+
+fn pick(args: &[String]) -> Result<i32> {
+    let mode = match option(args, "--mode")? {
+        Some(m) => Mode::parse(m)
+            .filter(|m| *m != Mode::Colour)
+            .ok_or_else(|| anyhow!("--mode is region, window or monitor, not `{m}`"))?,
+        None => Mode::Region,
+    };
+    let Some(r) = send_waiting(&Request::Pick {
+        mode,
+        modes: vec![Mode::Region, Mode::Window, Mode::Monitor],
+        prompt: option(args, "--prompt")?.map(String::from),
+        session: Session::current(),
+    })?
+    else {
+        return Ok(1);
+    };
+    let sel = r
+        .selection
+        .ok_or_else(|| anyhow!("the daemon sent no selection"))?;
+    if flag(args, "--json") {
+        let mut v = serde_json::json!({
+            "mode": sel.mode.as_str(),
+            "x": sel.rect.x,
+            "y": sel.rect.y,
+            "width": sel.rect.w,
+            "height": sel.rect.h,
+            "monitor": sel.monitor,
+            "geometry": sel.rect.geometry(),
+        });
+        if let Some(w) = &sel.window {
+            v["window"] = serde_json::json!({
+                "address": w.address,
+                "class": w.class,
+                "title": w.title,
+            });
+        }
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    } else {
+        println!("{}", sel.rect.geometry());
+    }
+    Ok(0)
+}
+
+/// The portal's picker: prints its selection line, or nothing when you
+/// cancel (the portal then cancels the share).
+fn share_pick(allow_token: bool) -> Result<i32> {
+    let windows = std::env::var("XDPH_WINDOW_SHARING_LIST").unwrap_or_default();
+    ensure_daemon()?;
+    let r = lineside_core::protocol::request_waiting(&Request::Share {
+        windows,
+        allow_token,
+        session: Session::current(),
+    })?;
+    if r.cancelled {
+        return Ok(0);
+    }
+    if let Some(e) = r.error {
+        return Err(anyhow!(e));
+    }
+    if let Some(line) = r.line {
+        println!("{line}");
+    }
+    Ok(0)
+}
+
+fn status(json: bool) -> Result<i32> {
+    let s = match send(&Request::Snapshot) {
+        Ok(r) => r.snapshot.unwrap_or_default(),
+        Err(_) if !lineside_core::transport::daemon_alive() => {
+            if json {
+                println!("null");
+            } else {
+                println!("The Lineside daemon is not running.");
+            }
+            return Ok(1);
+        }
+        Err(e) => return Err(e),
+    };
+    if json {
+        let v = serde_json::json!({
+            "level": s.level.as_str(),
+            "today": s.today,
+            "kept": s.kept,
+            "picking": s.picking,
+            "asks": s.asks,
+            "last": s.shots.first().map(shot_json),
+        });
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(0);
+    }
+    println!("{:<10}{}", "lamp", s.level.as_str());
+    println!("{:<10}{}", "today", s.today);
+    println!("{:<10}{}", "kept", s.kept);
+    for a in &s.asks {
+        println!(
+            "{:<10}{} asked {}: {}",
+            "waiting",
+            a.place(),
+            time::ago(s.now, a.at),
+            a.what
+        );
+    }
+    if let Some(shot) = s.shots.first() {
+        println!("{:<10}{}", "last", shot.path);
+    }
+    Ok(0)
+}
+
+/// Asks the daemon to quit and waits until it is gone.
+fn stop_daemon() -> bool {
+    use std::io::{BufRead, BufReader};
+    let Ok(mut s) =
+        lineside_core::transport::connect_to(&paths::socket_path(), Some(Duration::from_secs(2)))
+    else {
+        return true;
+    };
+    let line = serde_json::to_string(&Request::Quit).unwrap_or_default();
+    if writeln!(s, "{line}").is_err() {
+        return true;
+    }
+    let mut lines = BufReader::new(s).lines();
+    let ok = match lines.next() {
+        Some(Ok(reply)) => serde_json::from_str::<Reply>(&reply).is_ok_and(|r| r.ok),
+        _ => true,
+    };
+    ok && lines.all(|l| l.is_ok())
+}
+
+/// The daemon runs under systemd when its unit is active.
+fn under_systemd() -> bool {
+    std::process::Command::new("systemctl")
+        .args(["--user", "--quiet", "is-active", "lineside.service"])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn restart() -> Result<i32> {
+    if under_systemd() {
+        let ok = std::process::Command::new("systemctl")
+            .args(["--user", "restart", "lineside.service"])
+            .status()?
+            .success();
+        if !ok {
+            return Err(anyhow!("systemctl --user restart lineside.service failed"));
+        }
+        println!("lineside: restarted lineside.service");
+        return Ok(0);
+    }
+    if lineside_core::transport::daemon_alive() && !stop_daemon() {
+        return Err(anyhow!("the running daemon did not quit"));
+    }
+    start_daemon()?;
+    println!("lineside: daemon restarted");
+    Ok(0)
+}
+
+/// Starts the daemon in the background when it is not running. One whose
+/// binary an upgrade replaced is swapped for the new one first.
+fn ensure_daemon() -> Result<()> {
+    if lineside_core::transport::daemon_alive() {
+        let stale = lineside_core::protocol::request_within(&Request::Ping, Duration::from_secs(1))
+            .is_ok_and(|r| r.stale);
+        if !stale || !stop_daemon() {
+            return Ok(());
+        }
+    }
+    start_daemon()
+}
+
+fn daemon_answers() -> bool {
+    lineside_core::protocol::request_within(&Request::Ping, Duration::from_millis(500)).is_ok()
+}
+
+/// Starts a daemon in its own session and waits until one answers.
+fn start_daemon() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let exe = paths::exe().ok_or_else(|| anyhow!("cannot find the lineside binary"))?;
+    let log = paths::daemon_log();
+    let spawn = || -> Result<std::process::Child> {
+        let out = paths::open_log(&log)?;
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("daemon")
+            .stdin(std::process::Stdio::null())
+            .stdout(out.try_clone()?)
+            .stderr(out);
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        Ok(cmd.spawn()?)
+    };
+    let mut child = spawn()?;
+    let mut tries = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        if daemon_answers() {
+            std::thread::spawn(move || child.wait());
+            return Ok(());
+        }
+        // Another daemon held the lock as it quit: try again, a few times.
+        if let Ok(Some(status)) = child.try_wait() {
+            tries += 1;
+            if status.code() != Some(lineside_core::transport::ALREADY_RUNNING) || tries > 3 {
+                break;
+            }
+            child = spawn()?;
+        }
+    }
+    Err(anyhow!("the daemon did not start; see {}", log.display()))
+}
+
+fn open(toggle: bool, args: &[String]) -> Result<i32> {
+    let (cfg, _) = Config::load();
+    // Ask the compositor first: the cursor is still on the lamp.
+    let hint = lineside_core::waybar::load_layout()
+        .unwrap_or_default()
+        .hint();
+    let anchor = bar_anchor::anchor(&cfg.bar.namespace, hint, flag(args, "--center"));
+    let session = Session::current();
+    ensure_daemon()?;
+    send(&if toggle {
+        Request::Toggle { anchor, session }
+    } else {
+        Request::Show { anchor, session }
+    })?;
+    Ok(0)
+}
+
+/// Runs the new `lineside bar` in this process after an upgrade replaced
+/// the binary.
+fn reexec_bar() {
+    use std::os::unix::process::CommandExt;
+    if let Some(exe) = paths::exe() {
+        let err = std::process::Command::new(exe).arg("bar").exec();
+        eprintln!("lineside: cannot restart the bar module: {err}");
+    }
+}
+
+/// The waybar module: a JSON line per change, straight from the daemon.
+fn bar() -> Result<i32> {
+    let offline = serde_json::to_string(&lineside_core::bar::offline())?;
+    let mut out = std::io::stdout().lock();
+    let mut last = String::new();
+    let mut started: Option<std::time::Instant> = None;
+    loop {
+        if paths::exe_replaced() {
+            reexec_bar();
+        }
+        match lineside_core::protocol::subscribe_raw(SubKind::Bar) {
+            Ok(lines) => {
+                for line in lines {
+                    let Ok(line) = line else { break };
+                    if line != last {
+                        writeln!(out, "{line}")?;
+                        out.flush()?;
+                        last = line;
+                    }
+                }
+            }
+            Err(_) if started.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) => {
+                started = Some(std::time::Instant::now());
+                let _ = ensure_daemon();
+                continue;
+            }
+            Err(_) => {}
+        }
+        if last != offline {
+            writeln!(out, "{offline}")?;
+            out.flush()?;
+            last = offline.clone();
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn options() {
+        let a = words(&["--app", "godot", "--since=2h", "--json"]);
+        assert_eq!(option(&a, "--app").unwrap(), Some("godot"));
+        assert_eq!(option(&a, "--since").unwrap(), Some("2h"));
+        assert_eq!(option(&a, "--limit").unwrap(), None);
+        assert!(flag(&a, "--json"));
+        assert!(option(&words(&["--app"]), "--app").is_err());
+        let r = words(&["the", "drawer", "--timeout", "10m", "after", "--json"]);
+        assert_eq!(positional(&r, &["--timeout"]), ["the", "drawer", "after"]);
+        assert_eq!(delay(&words(&["--delay", "3"])).unwrap(), 3000);
+        assert_eq!(delay(&words(&["--delay=0.5s"])).unwrap(), 500);
+        assert!(delay(&words(&["--delay", "soon"])).is_err());
+    }
+
+    #[test]
+    fn shots_as_json_carry_the_time() {
+        let v = shot_json(&Shot {
+            id: 3,
+            path: "/s/a.png".into(),
+            at: 1_797_500_000_000,
+            ..Default::default()
+        });
+        assert_eq!(v["id"], 3);
+        assert_eq!(v["path"], "/s/a.png");
+        assert!(v["time"].as_str().unwrap().contains('T'));
+    }
+
+    /// Every command and flag is in the man page and the completions.
+    #[test]
+    fn documented() {
+        let man = include_str!("../../../packaging/man/lineside.1");
+        let bash = include_str!("../../../packaging/completions/lineside.bash");
+        let zsh = include_str!("../../../packaging/completions/_lineside");
+        let fish = include_str!("../../../packaging/completions/lineside.fish");
+        for word in [
+            "region",
+            "window",
+            "monitor",
+            "colour",
+            "last",
+            "ls",
+            "request",
+            "pick",
+            "share-pick",
+            "toggle",
+            "show",
+            "hide",
+            "status",
+            "bar",
+            "daemon",
+            "restart",
+            "--delay",
+            "--json",
+            "--active",
+            "--focused",
+            "--notify",
+            "--path",
+            "--since",
+            "--app",
+            "--limit",
+            "--timeout",
+            "--mode",
+            "--allow-token",
+            "--center",
+        ] {
+            assert!(HELP.contains(word), "help lacks {word}");
+            for (name, text) in [("man", man), ("bash", bash), ("zsh", zsh), ("fish", fish)] {
+                // roff writes a hyphen as \-.
+                let text = text.replace("\\-", "-");
+                let w = word.trim_start_matches('-');
+                assert!(text.contains(w), "{name} lacks {word}");
+            }
+        }
+    }
+}

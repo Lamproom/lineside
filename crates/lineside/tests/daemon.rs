@@ -1,0 +1,489 @@
+//! The real daemon and CLI, end to end, without a screen: a fake `grim`
+//! writes a black desk, `LINESIDE_DESK` describes it, `wl-copy` and
+//! `notify-send` are stand-ins, and the test plays the board, answering
+//! each pick the way a click would. Every path is private to the test, so
+//! nothing touches real screenshots, the clipboard or a running Lineside.
+
+#![cfg(target_os = "linux")]
+
+use lineside_core::geom::Rect;
+use lineside_core::pick::{Mode, Selection};
+use lineside_core::protocol::{Event, PickSpec, Request};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+const DESK: &str = r#"{
+ "monitors": [
+  {"name":"LEFT","x":0,"y":0,"width":200,"height":100,"scale":1.0,"transform":0,"focused":false,
+   "activeWorkspace":{"id":1,"name":"1"},"specialWorkspace":{"id":0,"name":""}},
+  {"name":"RIGHT","x":200,"y":0,"width":200,"height":100,"scale":1.0,"transform":0,"focused":true,
+   "activeWorkspace":{"id":2,"name":"2"},"specialWorkspace":{"id":0,"name":""}}
+ ],
+ "clients": [
+  {"address":"0x10","mapped":true,"hidden":false,"at":[210,10],"size":[180,80],"workspace":{"id":2,"name":"2"},
+   "floating":false,"pinned":false,"fullscreen":0,"class":"kitty","title":"make test","pid":0,"focusHistoryID":0},
+  {"address":"0x20","mapped":true,"hidden":false,"at":[10,10],"size":[180,80],"workspace":{"id":1,"name":"1"},
+   "floating":false,"pinned":false,"fullscreen":0,"class":"Slack","title":"Slack","pid":0,"focusHistoryID":1}
+ ]
+}"#;
+
+struct Rig {
+    root: PathBuf,
+    daemon: Option<Child>,
+}
+
+fn script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+impl Rig {
+    fn new(name: &str, config: &str) -> Rig {
+        let root = std::env::temp_dir().join(format!("lineside-e2e-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in [
+            "bin",
+            "config",
+            "state",
+            "cache",
+            "run",
+            "shots",
+            "downloads",
+            "home",
+        ] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("config/config.toml"), config).unwrap();
+        std::fs::write(root.join("desk.json"), DESK).unwrap();
+        // A 400 by 100 desk; the left half black, the right half grey.
+        script(
+            &root.join("bin/grim"),
+            "#!/bin/sh\nout=\"$3\"\n{ printf 'P6\\n400 100\\n255\\n'; i=0; while [ $i -lt 100 ]; do head -c 600 /dev/zero; head -c 600 /dev/zero | tr '\\0' '\\200'; i=$((i+1)); done; } > \"$out\"\n",
+        );
+        let copied = root.join("clipboard");
+        script(
+            &root.join("bin/wl-copy"),
+            &format!("#!/bin/sh\ncat > '{}'\n", copied.display()),
+        );
+        script(&root.join("bin/notify-send"), "#!/bin/sh\nexit 0\n");
+        Rig { root, daemon: None }
+    }
+
+    fn env(&self, cmd: &mut Command) {
+        let r = &self.root;
+        let path = format!(
+            "{}:{}",
+            r.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        cmd.env("PATH", path)
+            .env("HOME", r.join("home"))
+            .env("LINESIDE_CONFIG_DIR", r.join("config"))
+            .env("LINESIDE_STATE_DIR", r.join("state"))
+            .env("LINESIDE_CACHE_DIR", r.join("cache"))
+            .env("LINESIDE_RUNTIME_DIR", r.join("run"))
+            .env("LINESIDE_SHOTS_DIR", r.join("shots"))
+            .env("LINESIDE_SHIM_DIR", r.join("downloads"))
+            .env("LINESIDE_DESK", r.join("desk.json"))
+            .env("LINESIDE_NO_BOARD", "1")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+            .env_remove("XDPH_WINDOW_SHARING_LIST");
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_lineside"));
+        cmd.args(args);
+        self.env(&mut cmd);
+        cmd.stdin(Stdio::null());
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn spawn(&self, args: &[&str]) -> Child {
+        self.command(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn up(&mut self) {
+        let mut cmd = self.command(&["daemon"]);
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        self.daemon = Some(cmd.spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if UnixStream::connect(self.root.join("run/lineside.sock")).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        panic!("the daemon did not start");
+    }
+
+    /// Connects as the board: every event the daemon sends it.
+    fn board(&self) -> mpsc::Receiver<Event> {
+        let mut s = UnixStream::connect(self.root.join("run/lineside.sock")).unwrap();
+        s.write_all(
+            lineside_core::protocol::subscribe_line(lineside_core::protocol::SubKind::Board)
+                .as_bytes(),
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(s).lines() {
+                let Ok(line) = line else { return };
+                if let Ok(e) = serde_json::from_str::<Event>(&line)
+                    && tx.send(e).is_err()
+                {
+                    return;
+                }
+            }
+        });
+        rx
+    }
+
+    fn request(&self, req: &Request) -> lineside_core::protocol::Reply {
+        let mut s = UnixStream::connect(self.root.join("run/lineside.sock")).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        writeln!(s, "{}", serde_json::to_string(req).unwrap()).unwrap();
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn snapshot(&self) -> lineside_core::model::Snapshot {
+        *self.request(&Request::Snapshot).snapshot.unwrap()
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        if let Some(mut d) = self.daemon.take() {
+            let _ = d.kill();
+            let _ = d.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// The next pick the board is asked for.
+fn next_pick(rx: &mpsc::Receiver<Event>) -> PickSpec {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(Event::Pick { pick }) = rx.recv_timeout(Duration::from_millis(200)) {
+            return *pick;
+        }
+    }
+    panic!("no pick came");
+}
+
+fn select(mode: Mode, rect: Rect, monitor: &str) -> Option<Selection> {
+    Some(Selection {
+        mode,
+        rect,
+        monitor: monitor.into(),
+        window: None,
+    })
+}
+
+fn done(child: Child) -> (Option<i32>, String, String) {
+    let o = child.wait_with_output().unwrap();
+    (
+        o.status.code(),
+        String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        String::from_utf8_lossy(&o.stderr).trim().to_string(),
+    )
+}
+
+fn png_size(p: &Path) -> (u32, u32) {
+    lineside_core::frame::png_size(p).unwrap()
+}
+
+#[test]
+fn shots_go_on_the_shelf_and_answer_asks() {
+    let mut r = Rig::new("shots", "");
+    // Two shots from another tool are already in the folder.
+    let img = lineside_core::frame::Image {
+        width: 2,
+        height: 2,
+        rgb: vec![0; 12],
+    };
+    lineside_core::frame::save_png(&img, &r.root.join("shots/swappy-1.png")).unwrap();
+    r.up();
+    assert_eq!(r.snapshot().kept, 1);
+    let board = r.board();
+
+    // A region: the board is shown the frozen desk and answers.
+    let shot = r.spawn(&["region"]);
+    let pick = next_pick(&board);
+    assert_eq!(pick.mode, Mode::Region);
+    assert_eq!(pick.desk.monitors.len(), 2);
+    let frame = PathBuf::from(pick.frame.clone().unwrap());
+    assert!(frame.exists());
+    assert!(r.snapshot().picking);
+    let sel = select(Mode::Region, Rect::new(215, 20, 50, 30), "RIGHT");
+    let reply = r.request(&Request::Picked {
+        id: pick.id,
+        selection: sel,
+    });
+    assert!(reply.ok, "{reply:?}");
+    let (code, out, err) = done(shot);
+    assert_eq!(code, Some(0), "{err}");
+    let path = PathBuf::from(&out);
+    assert!(path.starts_with(r.root.join("shots")), "{out}");
+    assert!(out.ends_with("-kitty-make-test.png"), "{out}");
+    assert_eq!(png_size(&path), (50, 30));
+    assert!(!frame.exists(), "the frozen frame is removed");
+    // The picture is the grey half, the links moved, the clipboard has it.
+    let kept = lineside_core::frame::load_png(&path).unwrap();
+    assert_eq!(kept.pixel(0, 0), Some((128, 128, 128)));
+    assert_eq!(
+        std::fs::read_link(r.root.join("downloads/current.png")).unwrap(),
+        path
+    );
+    assert_eq!(
+        std::fs::read_link(r.root.join("downloads/last.png")).unwrap(),
+        r.root.join("shots/swappy-1.png")
+    );
+    // wl-copy runs detached; give it a moment.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !r.root.join("clipboard").exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        std::fs::read(r.root.join("clipboard"))
+            .unwrap()
+            .starts_with(b"\x89PNG")
+    );
+    let snap = r.snapshot();
+    // The other tool's shot was written today too.
+    assert_eq!((snap.today, snap.kept), (2, 2));
+    assert_eq!(snap.level, lineside_core::model::Level::Frost);
+    assert!(!snap.picking);
+
+    // Agents read it back by number and as JSON.
+    let last = r.run(&["last", "--path"]);
+    assert_eq!(String::from_utf8_lossy(&last.stdout).trim(), out);
+    let ls = r.run(&["ls", "--json", "--since", "1h"]);
+    let list: serde_json::Value = serde_json::from_slice(&ls.stdout).unwrap();
+    assert_eq!(list[0]["path"], out.as_str());
+    assert_eq!(list[0]["app"], "kitty");
+    assert_eq!(list[0]["windows"][0]["class"], "kitty");
+    assert!(list[0]["time"].as_str().unwrap().contains('T'));
+    let second = r.run(&["last", "2", "--path"]);
+    assert!(String::from_utf8_lossy(&second.stdout).contains("swappy-1.png"));
+    assert_eq!(r.run(&["last", "9"]).status.code(), Some(1));
+
+    // Esc in the picker: nothing kept, exit 1, nothing on stdout.
+    let shot = r.spawn(&["window"]);
+    let pick = next_pick(&board);
+    assert_eq!(pick.mode, Mode::Window);
+    r.request(&Request::Picked {
+        id: pick.id,
+        selection: None,
+    });
+    let (code, out, _) = done(shot);
+    assert_eq!((code, out.as_str()), (Some(1), ""));
+    assert_eq!(r.snapshot().kept, 2);
+
+    // The focused window without the picker.
+    let o = r.run(&["window", "--active", "--json"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(
+        (v["width"].as_u64(), v["height"].as_u64()),
+        (Some(180), Some(80))
+    );
+    assert_eq!(v["mode"], "window");
+
+    // An agent asks: the lamp turns amber, the next shot answers it.
+    let ask = r.spawn(&["request", "the", "drawer", "--timeout", "1m"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while r.snapshot().asks.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let snap = r.snapshot();
+    assert_eq!(snap.level, lineside_core::model::Level::Amber);
+    assert_eq!(snap.asks[0].what, "the drawer");
+    let shot = r.spawn(&["monitor"]);
+    let pick = next_pick(&board);
+    assert!(pick.prompt.unwrap().contains("the drawer"));
+    r.request(&Request::Picked {
+        id: pick.id,
+        selection: select(Mode::Monitor, Rect::new(0, 0, 200, 100), "LEFT"),
+    });
+    let (code, shot_path, _) = done(shot);
+    assert_eq!(code, Some(0));
+    let (code, asked_path, err) = done(ask);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(asked_path, shot_path);
+    assert!(err.contains("lamp is amber"), "{err}");
+    let snap = r.snapshot();
+    assert!(snap.asks.is_empty());
+    assert!(snap.shots[0].asked.is_some());
+
+    // An agent answered from the shelf, and one declined.
+    let ask = r.spawn(&["request", "anything", "--json"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while r.snapshot().asks.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let id = r.snapshot().asks[0].id;
+    assert!(r.request(&Request::Answer { ask: id, shot: 1 }).ok);
+    let (code, out, _) = done(ask);
+    assert_eq!(code, Some(0));
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["id"], 1);
+    let ask = r.spawn(&["request", "nothing"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while r.snapshot().asks.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let id = r.snapshot().asks[0].id;
+    assert!(r.request(&Request::Decline { ask: id }).ok);
+    let (code, out, err) = done(ask);
+    assert_eq!((code, out.as_str()), (Some(1), ""));
+    assert!(err.contains("declined"), "{err}");
+
+    // A colour: the hex of the pixel, copied as text.
+    let colour = r.spawn(&["colour"]);
+    let pick = next_pick(&board);
+    assert_eq!(pick.modes, vec![Mode::Colour]);
+    r.request(&Request::Picked {
+        id: pick.id,
+        selection: select(Mode::Colour, Rect::new(300, 50, 1, 1), "RIGHT"),
+    });
+    let (code, out, _) = done(colour);
+    assert_eq!(code, Some(0));
+    assert!(out.starts_with("#808080"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(r.root.join("clipboard")).unwrap(),
+        "#808080"
+    );
+
+    // The bar line follows.
+    let status = r.run(&["status", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(v["today"], 4);
+}
+
+#[test]
+fn picks_for_logbook_and_the_share_portal() {
+    let mut r = Rig::new("picks", "[share]\nask = true\nremember_secs = 60\n");
+    r.up();
+    let board = r.board();
+
+    // Logbook's screen recording: a selection on the live screen.
+    let p = r.spawn(&["pick", "--json"]);
+    let pick = next_pick(&board);
+    assert!(pick.frame.is_none());
+    r.request(&Request::Picked {
+        id: pick.id,
+        selection: select(Mode::Region, Rect::new(5, 6, 70, 40), "LEFT"),
+    });
+    let (code, out, _) = done(p);
+    assert_eq!(code, Some(0));
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["geometry"], "5,6 70x40");
+    assert_eq!(v["monitor"], "LEFT");
+    let p = r.spawn(&["pick"]);
+    let pick = next_pick(&board);
+    r.request(&Request::Picked {
+        id: pick.id,
+        selection: None,
+    });
+    assert_eq!(done(p).0, Some(1));
+    assert_eq!(r.snapshot().kept, 0, "a pick keeps no shot");
+
+    // The portal asks twice per share: one pick answers both, and the
+    // third ask is a new share.
+    let list = "7[HC>]kitty[HT>]make test[HE>]16[HA>]";
+    let share = |r: &Rig| {
+        let mut c = r.command(&["share-pick", "--allow-token"]);
+        c.env("XDPH_WINDOW_SHARING_LIST", list)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        c.spawn().unwrap()
+    };
+    let first = share(&r);
+    let pick = next_pick(&board);
+    assert_eq!(pick.mode, Mode::Monitor);
+    let kitty = pick
+        .desk
+        .windows
+        .iter()
+        .find(|w| w.class == "kitty")
+        .unwrap()
+        .clone();
+    r.request(&Request::Picked {
+        id: pick.id,
+        selection: Some(Selection {
+            mode: Mode::Window,
+            rect: kitty.rect,
+            monitor: "RIGHT".into(),
+            window: Some(kitty),
+        }),
+    });
+    assert_eq!(done(first).1, "[SELECTION]/window:7");
+    let second = done(share(&r));
+    assert_eq!(second.1, "[SELECTION]/window:7");
+    let third = share(&r);
+    let pick = next_pick(&board);
+    r.request(&Request::Picked {
+        id: pick.id,
+        selection: None,
+    });
+    // Cancelled: the portal gets nothing and cancels the share.
+    assert_eq!(done(third), (Some(0), String::new(), String::new()));
+}
+
+#[test]
+fn shares_without_asking_when_told() {
+    let mut r = Rig::new("noask", "[share]\nask = false\nmonitor = \"leftmost\"\n");
+    r.up();
+    let o = r.run(&["share-pick"]);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim(),
+        "[SELECTION]/screen:LEFT"
+    );
+    let o = r.run(&["share-pick"]);
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout).trim(),
+        "[SELECTION]/screen:LEFT"
+    );
+}
+
+#[test]
+fn a_pick_with_no_board_gives_up() {
+    let mut r = Rig::new("noboard", "");
+    r.up();
+    let started = Instant::now();
+    let o = r.run(&["region"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("picker did not start"));
+    assert!(started.elapsed() < Duration::from_secs(15));
+    // And the daemon is free for the next one.
+    assert!(!r.snapshot().picking);
+    let o = r.run(&["monitor", "--focused", "--json"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}

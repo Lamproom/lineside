@@ -1,0 +1,964 @@
+//! The daemon: the socket the bar, the drawer, the CLI and agents use, the
+//! shelf index, and the one pick at a time.
+//!
+//! - A shot: read the desk from Hyprland, freeze it with grim, hand the
+//!   frame to the board's picker, crop what comes back, write the PNG, put
+//!   it on the shelf, move the `current.png` links, answer the agent that
+//!   asked.
+//! - A pick (Logbook, the share portal): the same picker on the live
+//!   screen, and the selection back.
+//! - An ask: an agent waits on its socket until a shot answers it, you
+//!   decline it, or its time runs out. The lamp is amber meanwhile.
+//! - The clock thread wakes when the lamp's frost ends and at midnight,
+//!   when today's count starts again. Nothing polls.
+
+use crate::capture;
+use anyhow::{Result, anyhow};
+use lineside_core::config::Config;
+use lineside_core::frame::{self, Frame};
+use lineside_core::geom::Desk;
+use lineside_core::model::{Ask, Level, RECENT, Shot, Snapshot};
+use lineside_core::pick::{Mode, Selection};
+use lineside_core::protocol::{Event, PickSpec, Reply, Request, Session, SubKind};
+use lineside_core::share::{self, Memory};
+use lineside_core::store::{Query, Store};
+use lineside_core::transport::{Listener, Stream};
+use lineside_core::{meta, now_ms, paths, time};
+use std::io::{BufRead, BufReader, Write};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// How an ask ends, apart from running out of time.
+enum AskEnd {
+    Shot(Box<Shot>),
+    Declined,
+}
+
+struct Waiting {
+    ask: Ask,
+    tx: mpsc::Sender<AskEnd>,
+}
+
+pub struct State {
+    cfg: Config,
+    store: Store,
+    bars: Vec<Sub>,
+    boards: Vec<Sub>,
+    /// Events for a board that is still starting: a show, a pick.
+    pending: Vec<Event>,
+    board_started: Option<Instant>,
+    /// The session the last click came from, to start the board in.
+    session: Option<Session>,
+    last_bar: String,
+    next_sub: u64,
+    next_id: u64,
+    asks: Vec<Waiting>,
+    /// The pick on screen and where its answer goes.
+    pick: Option<(u64, mpsc::Sender<Option<Selection>>)>,
+    /// A shot or pick is under way, from the first step to the last.
+    busy: bool,
+    fresh_until: u64,
+    drawer_open: bool,
+    share: Memory,
+}
+
+pub struct Daemon {
+    state: Mutex<State>,
+    /// Wakes the clock thread when the lamp's next change moves.
+    cv: Condvar,
+    /// Starts `lineside-board`; off in tests (`LINESIDE_NO_BOARD=1`).
+    board: bool,
+}
+
+pub type Shared = Arc<Daemon>;
+
+impl Daemon {
+    pub fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn send_line(s: &mut Stream, line: &str) -> bool {
+    s.write_all(line.as_bytes())
+        .and_then(|_| s.write_all(b"\n"))
+        .and_then(|_| s.flush())
+        .is_ok()
+}
+
+/// Lines a subscriber may fall behind by before it counts as stuck.
+const SUB_QUEUE: usize = 64;
+
+/// A bar or board subscription, written by its own thread, so a reader
+/// that stops reading never holds up the lock.
+struct Sub {
+    id: u64,
+    tx: mpsc::SyncSender<String>,
+}
+
+impl Sub {
+    fn new(id: u64, mut s: Stream) -> Sub {
+        let (tx, rx) = mpsc::sync_channel::<String>(SUB_QUEUE);
+        std::thread::spawn(move || {
+            for line in rx {
+                if !send_line(&mut s, &line) {
+                    break;
+                }
+            }
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        });
+        Sub { id, tx }
+    }
+
+    fn send(&self, line: &str) -> bool {
+        self.tx.try_send(line.to_string()).is_ok()
+    }
+}
+
+fn broadcast(subs: &mut Vec<Sub>, line: &str) -> usize {
+    subs.retain(|s| s.send(line));
+    subs.len()
+}
+
+fn event_line(e: &Event) -> String {
+    serde_json::to_string(e).unwrap_or_default()
+}
+
+/// How far back the drawer's shelf reaches.
+const WEEK: u64 = 7 * 86_400_000;
+/// The longest a pick may stay on screen.
+const PICK_LIMIT: Duration = Duration::from_secs(600);
+/// How long a board has to start before a pick gives up on it.
+const BOARD_START: Duration = Duration::from_secs(6);
+
+fn snapshot(st: &State) -> Snapshot {
+    let now = now_ms();
+    let today = st.store.count_since(time::start_of_day(now)).unwrap_or(0);
+    let kept = st.store.count().unwrap_or(0);
+    let shots = st
+        .store
+        .query(&Query {
+            since: Some(now.saturating_sub(WEEK)),
+            limit: RECENT,
+            ..Default::default()
+        })
+        .unwrap_or_default();
+    let level = if !st.asks.is_empty() {
+        Level::Amber
+    } else if now < st.fresh_until {
+        Level::Frost
+    } else {
+        Level::Quiet
+    };
+    Snapshot {
+        level,
+        today,
+        kept,
+        shots,
+        asks: st.asks.iter().map(|w| w.ask.clone()).collect(),
+        picking: st.pick.is_some(),
+        now,
+    }
+}
+
+/// Sends the bar its line (when it changed) and the board a snapshot, and
+/// lets the clock see the lamp's next change.
+fn refresh(d: &Shared, st: &mut State) {
+    let snap = snapshot(st);
+    let line = serde_json::to_string(&lineside_core::bar::line(&snap)).unwrap_or_default();
+    if line != st.last_bar {
+        broadcast(&mut st.bars, &line);
+        st.last_bar = line;
+    }
+    broadcast(
+        &mut st.boards,
+        &event_line(&Event::Snapshot {
+            snapshot: Box::new(snap),
+        }),
+    );
+    d.cv.notify_all();
+}
+
+/// Starts `lineside-board`, preferring the one installed next to
+/// `lineside`, at most every 5 seconds.
+fn start_board(d: &Shared, st: &mut State) {
+    if !d.board
+        || st
+            .board_started
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+    {
+        return;
+    }
+    st.board_started = Some(Instant::now());
+    let bin = paths::sibling("lineside-board");
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.stdin(std::process::Stdio::null());
+    for (var, value) in st.session.as_ref().map(Session::vars).into_iter().flatten() {
+        match value {
+            Some(v) => cmd.env(var, v),
+            None => cmd.env_remove(var),
+        };
+    }
+    // A development daemon's drawer leaves the installed ones alone.
+    if let Some(dir) = std::env::var_os("LINESIDE_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        cmd.env(
+            "BAR_ANCHOR_RUNTIME_DIR",
+            std::path::PathBuf::from(dir).join("bar-anchor"),
+        );
+    }
+    if let Ok(f) = paths::open_log(&paths::board_log())
+        && let Ok(f2) = f.try_clone()
+    {
+        cmd.stdout(f).stderr(f2);
+    }
+    match cmd.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => eprintln!("lineside: cannot start {}: {e}", bin.to_string_lossy()),
+    }
+}
+
+/// Delivers an event to the board, starting it when none is connected.
+fn to_board(d: &Shared, st: &mut State, ev: Event) {
+    if broadcast(&mut st.boards, &event_line(&ev)) > 0 {
+        return;
+    }
+    let ev = match ev {
+        Event::Toggle { anchor } => Event::Show { anchor },
+        Event::Hide | Event::EndPick { .. } => return,
+        other => other,
+    };
+    st.pending.push(ev);
+    // A click is worth starting it now, however recent the last try.
+    st.board_started = None;
+    start_board(d, st);
+}
+
+fn subscribe(d: &Shared, kind: SubKind, w: Stream) -> Option<u64> {
+    let mut st = d.lock();
+    st.next_sub += 1;
+    let id = st.next_sub;
+    let sub = Sub::new(id, w);
+    match kind {
+        SubKind::Board => {
+            let mut ok = sub.send(&event_line(&Event::Snapshot {
+                snapshot: Box::new(snapshot(&st)),
+            }));
+            for p in std::mem::take(&mut st.pending) {
+                ok &= sub.send(&event_line(&p));
+            }
+            ok.then(|| st.boards.push(sub))?;
+        }
+        SubKind::Bar => {
+            let line = serde_json::to_string(&lineside_core::bar::line(&snapshot(&st)))
+                .unwrap_or_default();
+            sub.send(&line).then(|| st.bars.push(sub))?;
+        }
+    }
+    Some(id)
+}
+
+/// A subscriber's connection ended. A board that goes takes its pick with
+/// it: the pick is cancelled rather than left waiting.
+fn unsubscribe(d: &Shared, id: u64) {
+    let mut st = d.lock();
+    st.bars.retain(|s| s.id != id);
+    let had = st.boards.len();
+    st.boards.retain(|s| s.id != id);
+    if st.boards.len() < had && st.boards.is_empty() {
+        st.drawer_open = false;
+        if let Some((_, tx)) = st.pick.take() {
+            let _ = tx.send(None);
+        }
+    }
+}
+
+/// Puts `busy` back when a shot or pick ends, however it ends.
+struct Busy<'a>(&'a Shared);
+
+impl Busy<'_> {
+    fn claim(d: &Shared) -> Result<Busy<'_>> {
+        let mut st = d.lock();
+        if st.busy {
+            return Err(anyhow!("a shot or pick is already on screen"));
+        }
+        st.busy = true;
+        Ok(Busy(d))
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.lock();
+        st.busy = false;
+        refresh(self.0, &mut st);
+    }
+}
+
+/// Shows the picker and waits for its answer: `None` when it was
+/// cancelled.
+fn pick(d: &Shared, mut spec: PickSpec) -> Result<Option<Selection>> {
+    let (tx, rx) = mpsc::channel();
+    let id = {
+        let mut st = d.lock();
+        st.next_id += 1;
+        let id = st.next_id;
+        spec.id = id;
+        st.pick = Some((id, tx));
+        to_board(
+            d,
+            &mut st,
+            Event::Pick {
+                pick: Box::new(spec),
+            },
+        );
+        refresh(d, &mut st);
+        id
+    };
+    let end = |d: &Shared| {
+        let mut st = d.lock();
+        if st.pick.as_ref().is_some_and(|(p, _)| *p == id) {
+            st.pick = None;
+        }
+        st.pending.retain(|e| !matches!(e, Event::Pick { .. }));
+        broadcast(&mut st.boards, &event_line(&Event::EndPick { id }));
+        refresh(d, &mut st);
+    };
+    // The board may still be starting; give up if it never comes.
+    let started = Instant::now();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(sel) => {
+                end(d);
+                return Ok(sel);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                end(d);
+                return Ok(None);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if !d.lock().boards.is_empty() {
+            break;
+        }
+        if started.elapsed() > BOARD_START {
+            end(d);
+            return Err(anyhow!(
+                "the picker did not start; see {}",
+                paths::board_log().display()
+            ));
+        }
+    }
+    let r = rx.recv_timeout(PICK_LIMIT);
+    end(d);
+    match r {
+        Ok(sel) => Ok(sel),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Ok(None),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(anyhow!("the picker was left open too long")),
+    }
+}
+
+/// The picker's top line while an agent waits: who asked and for what.
+fn ask_prompt(st: &State) -> Option<String> {
+    let w = st.asks.first()?;
+    Some(format!(
+        "An agent in {} asked for: {}",
+        w.ask.place(),
+        w.ask.what
+    ))
+}
+
+/// Gives a shot to an ask (`which`, else the oldest). Returns where it
+/// asked from.
+fn answer_ask(st: &mut State, which: Option<u64>, shot: &Shot) -> Option<String> {
+    let i = match which {
+        Some(id) => st.asks.iter().position(|w| w.ask.id == id)?,
+        None if st.asks.is_empty() => return None,
+        None => 0,
+    };
+    let w = st.asks.remove(i);
+    let place = w.ask.place();
+    let _ = st.store.set_asked(shot.id, &place);
+    let mut shot = shot.clone();
+    shot.asked = Some(place.clone());
+    let _ = w.tx.send(AskEnd::Shot(Box::new(shot)));
+    Some(place)
+}
+
+fn capture(
+    d: &Shared,
+    mode: Mode,
+    now: bool,
+    delay: Duration,
+    answer: Option<u64>,
+    session: Option<Session>,
+) -> Result<Reply> {
+    let _busy = Busy::claim(d)?;
+    // The drawer is not in the picture: close it and let it go.
+    let (wait, prompt) = {
+        let mut st = d.lock();
+        if session.is_some() {
+            st.session = session;
+        }
+        let open = st.drawer_open;
+        broadcast(&mut st.boards, &event_line(&Event::Hide));
+        let prompt = if mode == Mode::Colour {
+            None
+        } else {
+            ask_prompt(&st)
+        };
+        (
+            if open {
+                Duration::from_millis(350)
+            } else {
+                Duration::ZERO
+            },
+            prompt,
+        )
+    };
+    capture::pause(wait + delay);
+    let desk = capture::read_desk()?;
+    let frame_file = paths::frame_path();
+    paths::private_dir(&paths::runtime_dir())?;
+    capture::grab(&frame_file)?;
+    let frame = {
+        let bytes = std::fs::read(&frame_file)?;
+        Frame::new(frame::read_ppm(&bytes)?, desk.bounds())
+    };
+    let sel = if now {
+        Some(at_once(&desk, mode)?)
+    } else {
+        let modes = if mode == Mode::Colour {
+            vec![Mode::Colour]
+        } else {
+            vec![Mode::Region, Mode::Window, Mode::Monitor]
+        };
+        let r = pick(
+            d,
+            PickSpec {
+                id: 0,
+                mode,
+                modes,
+                desk: desk.clone(),
+                frame: Some(frame_file.display().to_string()),
+                prompt,
+            },
+        );
+        let _ = std::fs::remove_file(&frame_file);
+        r?
+    };
+    let _ = std::fs::remove_file(&frame_file);
+    let Some(sel) = sel else {
+        return Ok(Reply::cancelled("cancelled"));
+    };
+    if sel.mode == Mode::Colour {
+        let c = frame
+            .colour(sel.rect.x, sel.rect.y)
+            .ok_or_else(|| anyhow!("that point is outside the screen"))?;
+        return Ok(Reply {
+            colour: Some(lineside_core::colour::hex(c)),
+            ..Reply::ok()
+        });
+    }
+    let img = frame.crop(&sel.rect)?;
+    let shot = keep(d, &desk, &sel, &img, answer)?;
+    Ok(Reply {
+        shot: Some(Box::new(shot)),
+        ..Reply::ok()
+    })
+}
+
+/// The active window or the focused monitor, without the picker.
+fn at_once(desk: &Desk, mode: Mode) -> Result<Selection> {
+    match mode {
+        Mode::Window => {
+            let w = desk
+                .active_window()
+                .ok_or_else(|| anyhow!("no window has focus"))?;
+            let rect = desk.visible(&w.rect);
+            Ok(Selection {
+                mode,
+                rect,
+                monitor: desk
+                    .main_monitor(&rect)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_default(),
+                window: Some(w.clone()),
+            })
+        }
+        Mode::Monitor => {
+            let m = desk
+                .focused_monitor()
+                .ok_or_else(|| anyhow!("no monitor"))?;
+            Ok(Selection {
+                mode,
+                rect: m.rect,
+                monitor: m.name.clone(),
+                window: None,
+            })
+        }
+        _ => Err(anyhow!(
+            "a {} needs the picker; leave out --active and --focused",
+            mode.as_str()
+        )),
+    }
+}
+
+/// Writes a shot, puts it on the shelf and tells everyone who cares.
+fn keep(
+    d: &Shared,
+    desk: &Desk,
+    sel: &Selection,
+    img: &frame::Image,
+    answer: Option<u64>,
+) -> Result<Shot> {
+    let mut shot = meta::describe(desk, &sel.rect, sel.mode.as_str());
+    if let Some(w) = &sel.window {
+        shot.app = w.class.clone();
+        shot.title = w.title.clone();
+        shot.workspace = w.workspace_name.clone();
+    }
+    shot.at = now_ms();
+    shot.width = img.width;
+    shot.height = img.height;
+    let (dir, shim, clipboard, fresh) = {
+        let st = d.lock();
+        (
+            st.cfg.shots.path(),
+            st.cfg.shim.enabled.then(|| st.cfg.shim.path()),
+            st.cfg.shots.clipboard,
+            st.cfg.lamp.fresh_minutes,
+        )
+    };
+    let path = meta::file_name(&dir, &shot);
+    frame::save_png(img, &path)?;
+    shot.path = path.display().to_string();
+    let previous = {
+        let mut st = d.lock();
+        shot.id = st.store.insert(&shot)?;
+        let previous = st.store.nth_latest(2).ok().flatten().map(|s| s.path);
+        if let Some(place) = answer_ask(&mut st, answer, &shot) {
+            shot.asked = Some(place);
+        }
+        st.fresh_until = if fresh > 0 {
+            shot.at + fresh as u64 * 60_000
+        } else {
+            0
+        };
+        refresh(d, &mut st);
+        previous
+    };
+    let thumb = frame::thumbnail(img, frame::THUMB.0, frame::THUMB.1);
+    if let Err(e) = frame::save_png(&thumb, &frame::thumb_path(shot.id)) {
+        eprintln!("lineside: thumbnail: {e:#}");
+    }
+    if let Some(dir) = shim
+        && let Err(e) = capture::shim(&dir, &path, previous.as_deref().map(std::path::Path::new))
+    {
+        eprintln!("lineside: {e:#}");
+    }
+    if clipboard {
+        capture::to_clipboard(&path);
+    }
+    // The board redraws with the thumbnail in place.
+    let mut st = d.lock();
+    refresh(d, &mut st);
+    Ok(shot)
+}
+
+/// A selection on the live screen, for Logbook and the share portal.
+fn live_pick(
+    d: &Shared,
+    mode: Mode,
+    modes: Vec<Mode>,
+    prompt: Option<String>,
+    session: Option<Session>,
+) -> Result<(Desk, Option<Selection>)> {
+    let _busy = Busy::claim(d)?;
+    {
+        let mut st = d.lock();
+        if session.is_some() {
+            st.session = session;
+        }
+        broadcast(&mut st.boards, &event_line(&Event::Hide));
+    }
+    let desk = capture::read_desk()?;
+    let sel = pick(
+        d,
+        PickSpec {
+            id: 0,
+            mode,
+            modes,
+            desk: desk.clone(),
+            frame: None,
+            prompt,
+        },
+    )?;
+    Ok((desk, sel))
+}
+
+fn share_line(d: &Shared, windows: &str, session: Option<Session>) -> Result<Reply> {
+    let (remember, ask, want) = {
+        let mut st = d.lock();
+        let secs = st.cfg.share.remember_secs;
+        if let Some(line) = st.share.recall(now_ms(), secs) {
+            return Ok(Reply {
+                line: Some(line),
+                ..Reply::ok()
+            });
+        }
+        (secs, st.cfg.share.ask, st.cfg.share.monitor.clone())
+    };
+    let line = if ask {
+        let (desk, sel) = live_pick(
+            d,
+            Mode::Monitor,
+            vec![Mode::Monitor, Mode::Window, Mode::Region],
+            Some("Share: click a monitor, or Tab for a window or a region".into()),
+            session,
+        )?;
+        let Some(sel) = sel else {
+            return Ok(Reply::cancelled("cancelled"));
+        };
+        let list = share::parse_windows(windows);
+        share::line(&sel, &desk, &list)
+            .ok_or_else(|| anyhow!("the portal does not list that window"))?
+    } else {
+        let desk = capture::read_desk()?;
+        share::default_monitor(&desk, &want).ok_or_else(|| anyhow!("no monitor to share"))?
+    };
+    if remember > 0 {
+        d.lock().share.remember(&line, now_ms());
+    }
+    Ok(Reply {
+        line: Some(line),
+        ..Reply::ok()
+    })
+}
+
+fn ask(d: &Shared, what: String, cwd: String, timeout: Duration) -> Reply {
+    let (tx, rx) = mpsc::channel();
+    let id = {
+        let mut st = d.lock();
+        st.next_id += 1;
+        let id = st.next_id;
+        let now = now_ms();
+        st.asks.push(Waiting {
+            ask: Ask {
+                id,
+                what,
+                cwd,
+                at: now,
+                until: now + timeout.as_millis() as u64,
+            },
+            tx,
+        });
+        refresh(d, &mut st);
+        id
+    };
+    let r = rx.recv_timeout(timeout);
+    let mut st = d.lock();
+    st.asks.retain(|w| w.ask.id != id);
+    refresh(d, &mut st);
+    match r {
+        Ok(AskEnd::Shot(shot)) => Reply {
+            shot: Some(shot),
+            ..Reply::ok()
+        },
+        Ok(AskEnd::Declined) => Reply::cancelled("declined"),
+        Err(_) => Reply::cancelled("nobody answered in time"),
+    }
+}
+
+fn retire(st: &mut State) -> ! {
+    broadcast(&mut st.boards, &event_line(&Event::Quit));
+    std::thread::sleep(Duration::from_millis(200));
+    std::process::exit(0);
+}
+
+fn reply_of(r: Result<Reply>) -> Reply {
+    r.unwrap_or_else(|e| Reply::err(format!("{e:#}")))
+}
+
+fn handle(d: Shared, stream: Stream) {
+    let Ok(read_half) = stream.try_clone() else {
+        return;
+    };
+    let mut writer = stream;
+    let mut lines = BufReader::new(read_half).lines();
+    while let Some(Ok(line)) = lines.next() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let req: Request = match serde_json::from_str(&line) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = send_line(
+                    &mut writer,
+                    &serde_json::to_string(&Reply::err(format!("bad request: {e}")))
+                        .unwrap_or_default(),
+                );
+                continue;
+            }
+        };
+        let reply = match req {
+            Request::Ping => Reply {
+                version: Some(lineside_core::version()),
+                stale: paths::exe_replaced(),
+                ..Reply::ok()
+            },
+            Request::Quit => {
+                let _ = send_line(
+                    &mut writer,
+                    &serde_json::to_string(&Reply::ok()).unwrap_or_default(),
+                );
+                retire(&mut d.lock());
+            }
+            Request::Snapshot => Reply {
+                snapshot: Some(Box::new(snapshot(&d.lock()))),
+                ..Reply::ok()
+            },
+            Request::Subscribe { kind, .. } => {
+                let _ = writer.set_write_timeout(Some(Duration::from_secs(2)));
+                let Some(id) = subscribe(&d, kind, writer) else {
+                    return;
+                };
+                // A bar sends nothing more; this is how its end is noticed.
+                // A board's later requests come on connections of their own.
+                while let Some(Ok(_)) = lines.next() {}
+                unsubscribe(&d, id);
+                return;
+            }
+            Request::Toggle { anchor, session } => {
+                open(&d, Event::Toggle { anchor }, session);
+                Reply::ok()
+            }
+            Request::Show { anchor, session } => {
+                open(&d, Event::Show { anchor }, session);
+                Reply::ok()
+            }
+            Request::Hide => {
+                let mut st = d.lock();
+                st.pending.retain(|e| !matches!(e, Event::Show { .. }));
+                broadcast(&mut st.boards, &event_line(&Event::Hide));
+                Reply::ok()
+            }
+            Request::Presence { open } => {
+                d.lock().drawer_open = open;
+                Reply::ok()
+            }
+            Request::Capture {
+                mode,
+                now,
+                delay_ms,
+                answer,
+                session,
+            } => reply_of(capture(
+                &d,
+                mode,
+                now,
+                Duration::from_millis(delay_ms.min(60_000)),
+                answer,
+                session,
+            )),
+            Request::Pick {
+                mode,
+                modes,
+                prompt,
+                session,
+            } => reply_of(
+                live_pick(&d, mode, modes, prompt, session).map(|(_, sel)| match sel {
+                    Some(sel) => Reply {
+                        selection: Some(sel),
+                        ..Reply::ok()
+                    },
+                    None => Reply::cancelled("cancelled"),
+                }),
+            ),
+            Request::Picked { id, selection } => {
+                let mut st = d.lock();
+                match st.pick.take() {
+                    Some((p, tx)) if p == id => {
+                        let _ = tx.send(selection);
+                        Reply::ok()
+                    }
+                    other => {
+                        st.pick = other;
+                        Reply::err("that pick is over")
+                    }
+                }
+            }
+            Request::Ask {
+                what,
+                cwd,
+                timeout_ms,
+            } => ask(
+                &d,
+                what,
+                cwd,
+                Duration::from_millis(timeout_ms.clamp(1_000, 24 * 3_600_000)),
+            ),
+            Request::Answer { ask, shot } => {
+                let mut st = d.lock();
+                match st.store.get(shot) {
+                    Ok(Some(s)) => match answer_ask(&mut st, Some(ask), &s) {
+                        Some(_) => {
+                            refresh(&d, &mut st);
+                            Reply::ok()
+                        }
+                        None => Reply::err("that ask is over"),
+                    },
+                    Ok(None) => Reply::err(format!("no shot {shot}")),
+                    Err(e) => Reply::err(format!("{e:#}")),
+                }
+            }
+            Request::Decline { ask } => {
+                let mut st = d.lock();
+                match st.asks.iter().position(|w| w.ask.id == ask) {
+                    Some(i) => {
+                        let w = st.asks.remove(i);
+                        let _ = w.tx.send(AskEnd::Declined);
+                        refresh(&d, &mut st);
+                        Reply::ok()
+                    }
+                    None => Reply::err("that ask is over"),
+                }
+            }
+            Request::Share {
+                windows, session, ..
+            } => reply_of(share_line(&d, &windows, session)),
+        };
+        if !send_line(
+            &mut writer,
+            &serde_json::to_string(&reply).unwrap_or_default(),
+        ) {
+            return;
+        }
+    }
+}
+
+/// A click on the lamp: the drawer opens, the lamp's frost ends, and the
+/// shelf catches up with the folder.
+fn open(d: &Shared, ev: Event, session: Option<Session>) {
+    {
+        let mut st = d.lock();
+        if session.is_some() {
+            st.session = session;
+        }
+        st.fresh_until = 0;
+        to_board(d, &mut st, ev);
+        refresh(d, &mut st);
+    }
+    let d = d.clone();
+    std::thread::spawn(move || {
+        let mut st = d.lock();
+        let dir = st.cfg.shots.path();
+        if let Ok((added, gone)) = st.store.sync(&dir)
+            && added + gone > 0
+        {
+            refresh(&d, &mut st);
+        }
+    });
+}
+
+/// Sleeps until the lamp's frost ends or the day turns, and redraws.
+fn clock(d: Shared) {
+    let mut st = d.lock();
+    loop {
+        let now = now_ms();
+        let mut next = time::next_midnight(now);
+        if st.fresh_until > now {
+            next = next.min(st.fresh_until);
+        }
+        let wait = Duration::from_millis(next.saturating_sub(now).max(50) + 20);
+        let (g, timeout) =
+            d.cv.wait_timeout(st, wait)
+                .unwrap_or_else(|e| e.into_inner());
+        st = g;
+        if timeout.timed_out() {
+            refresh(&d, &mut st);
+        }
+    }
+}
+
+/// `lineside daemon`.
+pub fn run() -> Result<i32> {
+    let (cfg, cfg_error) = Config::load();
+    if let Some(e) = cfg_error {
+        eprintln!("lineside: {e}; using the defaults");
+    }
+    let Some(lock) = Listener::lock()? else {
+        eprintln!(
+            "lineside: {}",
+            lineside_core::transport::AlreadyRunning(paths::socket_path())
+        );
+        return Ok(lineside_core::transport::ALREADY_RUNNING);
+    };
+    let store = Store::open(&paths::db_file())?;
+    let dir = cfg.shots.path();
+    match store.sync(&dir) {
+        Ok((added, gone)) if added + gone > 0 => eprintln!(
+            "lineside: {} joined the shelf from {}, {} left it",
+            added,
+            paths::tilde(&dir),
+            gone
+        ),
+        Ok(_) => {}
+        Err(e) => eprintln!("lineside: reading {}: {e:#}", dir.display()),
+    }
+    let board = std::env::var_os("LINESIDE_NO_BOARD").is_none_or(|v| v.is_empty() || v == "0");
+    let d: Shared = Arc::new(Daemon {
+        state: Mutex::new(State {
+            cfg,
+            store,
+            bars: vec![],
+            boards: vec![],
+            pending: vec![],
+            board_started: None,
+            session: Session::current(),
+            last_bar: String::new(),
+            next_sub: 0,
+            next_id: 0,
+            asks: vec![],
+            pick: None,
+            busy: false,
+            fresh_until: 0,
+            drawer_open: false,
+            share: Memory::default(),
+        }),
+        cv: Condvar::new(),
+        board,
+    });
+    let listener = Listener::bind_locked(lock)?;
+    eprintln!(
+        "lineside: {} keeps {} (index {})",
+        lineside_core::version(),
+        paths::tilde(&dir),
+        paths::tilde(&paths::db_file())
+    );
+    {
+        let d = d.clone();
+        std::thread::spawn(move || clock(d));
+    }
+    // The picker needs the board; start it now inside a Wayland session,
+    // so the first Super+P does not wait for GTK.
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        let mut st = d.lock();
+        start_board(&d, &mut st);
+    }
+    loop {
+        match listener.accept() {
+            Ok(stream) => {
+                let d = d.clone();
+                std::thread::spawn(move || handle(d, stream));
+            }
+            Err(e) => {
+                eprintln!("lineside: accept: {e}");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
