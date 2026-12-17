@@ -1,0 +1,104 @@
+//! Startup: the application, the daemon subscription, and a watch that
+//! rereads Lineside's config when it changes. bar-anchor's `boot` and
+//! `link` do the parts every drawer shares.
+
+use crate::drawer::{Board, Msg, View};
+use bar_anchor::{boot, link};
+use gtk::glib;
+use gtk::prelude::*;
+use lineside_core::model::Snapshot;
+use lineside_core::protocol::{Event, SubKind};
+
+pub fn main() -> glib::ExitCode {
+    if boot::version_flag("lineside-board", &lineside_core::version()) {
+        return glib::ExitCode::SUCCESS;
+    }
+    let app = boot::application("io.github.nathanielinman.Lineside");
+    // `--shot <png> <snapshot.json> [today|week|shelf]`: draws the drawer
+    // for a saved snapshot into a PNG and exits, in a plain window, without
+    // the daemon.
+    let args: Vec<String> = std::env::args().collect();
+    let shot = args
+        .iter()
+        .position(|a| a == "--shot")
+        .map(|i| args[i + 1..].to_vec());
+    boot::on_activate_once(&app, move |app| {
+        if shot.is_none() && !bar_anchor::drawer::layer_shell_available() {
+            eprintln!("lineside-board: this compositor does not support wlr-layer-shell");
+        }
+        // The picker's windows have no panel of their own to style.
+        let css = gtk::CssProvider::new();
+        css.load_from_string(PICKER_CSS);
+        if let Some(display) = gtk::gdk::Display::default() {
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &css,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+        let (tx, rx) = async_channel::unbounded::<Msg>();
+        let board = Board::new(app, tx.clone(), shot.is_none());
+        if let Some(a) = &shot {
+            let out = a
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "lineside-board.png".into());
+            let snap: Option<Snapshot> = a
+                .get(1)
+                .and_then(|f| std::fs::read_to_string(f).ok())
+                .and_then(|t| serde_json::from_str(&t).ok());
+            let Some(snap) = snap else {
+                eprintln!("lineside-board: --shot <png> <snapshot.json> [today|week|shelf]");
+                app.quit();
+                return;
+            };
+            let what = a.get(2).map(String::as_str).unwrap_or("today");
+            board.load(snap);
+            board.set_view(View::parse(what).unwrap_or(View::Today));
+            board.show(None);
+            board.shoot(out.into(), app.clone());
+            let keep = board.clone();
+            boot::run_loop(rx, (), move |msg| keep.handle(msg));
+            return;
+        }
+        // One drawer open at a time across the apps: another app's drawer
+        // opening closes this one.
+        let drawers = boot::join_drawers("lineside", &tx, || Msg::OtherDrawerOpened);
+        boot::on_terminate({
+            let (drawer, picker, app) = (board.drawer.clone(), board.picker.clone(), app.clone());
+            move || {
+                picker.end_any();
+                drawer.quit(&app)
+            }
+        });
+        let watches = {
+            let tx = tx.clone();
+            boot::watch_files([lineside_core::paths::config_file()], move || {
+                let _ = tx.send_blocking(Msg::ConfigChanged);
+            })
+        };
+        let sock = lineside_core::paths::socket_path();
+        let hello = lineside_core::protocol::subscribe_line(SubKind::Board);
+        link::follow(
+            "lineside-board",
+            move || link::connect_unix(&sock, &hello),
+            |line| serde_json::from_str::<Event>(line).ok(),
+            move |l| tx.send_blocking(Msg::Link(l)).is_ok(),
+        );
+        boot::run_loop(rx, (drawers, watches), move |msg| board.handle(msg));
+    });
+    app.run_with_args::<&str>(&[])
+}
+
+/// The picker's windows: see-through, with a banner at the top.
+const PICKER_CSS: &str = "
+window.lineside-picker { background: transparent; }
+window.lineside-picker .banner {
+  background: rgba(30, 32, 36, 0.94);
+  color: #c5c8c6;
+  border: 1px solid #41464e;
+  border-radius: 12px;
+  padding: 8px 16px;
+  font-size: 13px;
+}
+";
