@@ -1,0 +1,217 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/lineside-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/lineside-light.svg">
+    <img alt="Lineside" src="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/lineside-dark.svg" height="64">
+  </picture>
+</p>
+
+<p align="center">
+  <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating waybar of frosted pills. A Firefox window shows a settings page with a new toggle ringed in amber, and beside it in kitty an agent runs lineside request for the settings page with the new toggle: Lineside's camera in the bar turns amber with 1?. Super+P freezes the screen and the picker dims it, with a banner at the top that reads: An agent in plos-origins asked for: the settings page with the new toggle, then Region, Window and Monitor, and click one corner, then the other. One click on the panel's top left corner marks it in amber; a second click on its bottom right takes it in a frost frame. The picker closes, kitty prints the shot's path, and the camera turns frost with 4. A click on the camera opens the Lineside drawer out of it: 4 today and 731 kept, tabs for Today, This week and Shelf, and today's shots two to a row as thumbnails, each with its app and what it shows and Copy, Path and Edit buttons. A click on This week shows two more from Monday, and a click outside closes the drawer.">
+</p>
+
+<p align="center">
+  <b>Screenshots that know what they are of.</b><br>
+  Freeze the screen, take a region in two clicks, and find it again by the app it shows.<br>
+  Agents can ask you for one and wait.
+</p>
+
+<p align="center">
+  <a href="https://github.com/Lamproom/lineside/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/lineside/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Lamproom/lineside/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/lineside?color=88c0d0&amp;label=release" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/status-early%20(0.1)-ebcb8b" alt="Early, version 0.1">
+  <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
+</p>
+
+Lineside is where you stand to watch the trains go by, and where the
+photographers stand. [Switchyard](https://github.com/Lamproom/switchyard)
+dispatches your work, [Telegraph](https://github.com/Lamproom/telegraph)
+holds your messages, and Lineside keeps the pictures.
+
+## Why
+
+For two years a screenshot on my desk was `grim`, `slurp` and `swappy` glued
+together by a shell script, and it went wrong in the same three ways. The
+mouse's left switch is worn and drops contact mid-drag, so half my region
+drags ended early and took the wrong rectangle. Tooltips and menus vanished
+the moment `slurp` grabbed the pointer, so I couldn't take a shot of one.
+And the folder filled with `swappy-20261217-083107.png`, 700 of them, none
+of which said what was in it. Agents read `~/Downloads/current.png` when I
+told them to look, and had no way to ask for a shot themselves.
+
+- **Two clicks, not a drag.** A region is one click per corner. A second
+  press near the first corner is the switch bouncing and is ignored, so a
+  bad switch can't end the pick early. A drag still works.
+- **The screen freezes first.** Lineside grabs the whole desk before the
+  picker opens, then you pick on the still frame. The menu you opened with
+  `--delay 3` stays open while you pick it.
+- **Shots with names.** Each shot is named for the window it shows and the
+  repo that window's shell is in:
+  `~/Pictures/Screenshots/2026/12/17-1432-firefox-settings.png`. The shelf
+  keeps the app, the title, the workspace, the repo and its commit, so
+  `lineside ls --app kitty --since 2d` finds it.
+- **Agents can ask.** `lineside request "the settings page"` turns the lamp
+  amber and waits. The next shot you take answers it (or you send an older
+  one from the drawer) and the agent gets the path. Declining exits 1.
+- **One screen-share picker.** It answers xdg-desktop-portal-hyprland, so
+  Chrome's two portal requests per share need one pick, or none: mine
+  shares the left monitor without asking.
+
+## What's in the drawer
+
+A click on the camera opens the drawer out of it. **Today**, **This week**
+and **Shelf** show shots two to a row as thumbnails, newest first, each with
+what it shows, its number, how long ago, its size and who it was sent to.
+**Copy** puts the picture on the clipboard, **Path** its path, **Edit**
+opens it in satty (or swappy) and writes the edit back. Double-click opens
+it; drag one into Slack or a browser to attach it. An agent waiting on a
+shot shows at the top with **Take it**, **Send selected** and **Decline**.
+
+<kbd>h</kbd>/<kbd>j</kbd>/<kbd>k</kbd>/<kbd>l</kbd> or the arrows move,
+<kbd>Enter</kbd> copies, <kbd>p</kbd> copies the path, <kbd>e</kbd> edits,
+<kbd>o</kbd> opens, <kbd>a</kbd> sends the selected shot to the agent,
+<kbd>t</kbd> takes a new one and <kbd>Esc</kbd> closes.
+
+In the picker, <kbd>Space</kbd> takes the window under the pointer,
+<kbd>Tab</kbd> switches between region, window and monitor, right-click or
+<kbd>Backspace</kbd> undoes the first corner, a digit takes that monitor and
+<kbd>Esc</kbd> cancels. A loupe shows the pixels under the pointer.
+
+## Commands
+
+```
+lineside region [--delay SECS] [--json]           two clicks; prints the shot's path
+lineside window [--active] [--delay SECS] [--json]
+lineside monitor [--focused] [--delay SECS] [--json]
+lineside colour [--notify]                        a pixel's hex and the nearest suite token
+lineside last [N] [--path | --json]               the newest shot, or the Nth newest
+lineside ls [--since SPAN] [--app NAME] [--limit N] [--json]
+lineside request WHAT [--timeout SPAN] [--json]   ask for a shot and wait for it
+lineside pick [--mode MODE] [--json]              a selection, no shot (prints X,Y WxH like slurp)
+lineside share-pick                               the screen-share picker for the portal
+lineside toggle [--center] | show | hide          the drawer
+lineside status [--json]                          today's count, the shelf, waiting asks
+lineside bar                                      the waybar module (JSON lines)
+lineside daemon | restart
+```
+
+SPAN is `45s`, `30m`, `2h`, `1d` or `2w`. A cancelled pick or a declined
+request exits 1 with nothing on stdout, so `lineside region && ...` only
+goes on with a shot.
+
+## For agents
+
+Three commands are the whole interface, and none of them needs the drawer:
+
+```sh
+lineside last --path                     # the newest shot's path
+lineside ls --since 1h --json            # recent shots with app, title, repo, size
+lineside request "the failing test's output in kitty" --timeout 10m
+```
+
+`request` prints the path of the shot that answers it, or exits 1 when it is
+declined or times out. It tells you (on stderr) that it is waiting, and the
+lamp tells the person at the desk. Ask for one thing per request, say which
+window, and give a timeout. Don't take screenshots of your own with `grim`
+when someone is at the desk: they can see what you are asking for, and the
+shot lands on the shelf with the rest.
+
+`~/Downloads/current.png` and `last.png` still point at the newest shot and
+the one before, for prompts and scripts that read them.
+
+## Install
+
+Lineside is at 0.1. It runs on Hyprland: it asks Hyprland where the
+monitors and windows are, and the share picker answers
+xdg-desktop-portal-hyprland. Grab a tarball from the
+[releases](https://github.com/Lamproom/lineside/releases) (each one also
+carries the man page, shell completions, the systemd unit and example
+configs) or build from source:
+
+```sh
+# Arch: the drawer's libraries and the tools it runs
+sudo pacman -S --needed gtk4 gtk4-layer-shell grim wl-clipboard
+
+git clone https://github.com/Lamproom/lineside
+cd lineside
+cargo build --release
+install -Dm755 target/release/lineside target/release/lineside-board -t ~/.local/bin/
+
+mkdir -p ~/.config/systemd/user
+sed 's|^ExecStart=.*|ExecStart=%h/.local/bin/lineside daemon|' \
+  packaging/systemd/lineside.service > ~/.config/systemd/user/lineside.service
+systemctl --user daemon-reload
+systemctl --user enable --now lineside.service
+```
+
+Then bind the keys (`packaging/examples/hyprland.lua` has mine:
+<kbd>Super</kbd>+<kbd>P</kbd> for a region, with <kbd>Ctrl</kbd> for the
+monitor, <kbd>Super</kbd>+<kbd>I</kbd> for a colour) and point the portal at
+the share picker:
+
+```
+# ~/.config/hypr/xdph.conf
+screencopy {
+    custom_picker_binary = /home/you/.local/bin/lineside share-pick
+}
+```
+
+`systemctl --user restart xdg-desktop-portal-hyprland` picks that up. Shots
+already in `~/Pictures/Screenshots` join the shelf the first time the daemon
+starts; they keep their names.
+
+### Coming from grim, slurp and swappy
+
+Lineside runs `grim` itself, so keep it installed. Swap your screenshot
+binds for `lineside region` and `lineside monitor --focused`, and
+`hyprpicker -a` for `lineside colour`. Nothing is uninstalled and nothing in
+your screenshot folder moves. To go back, put the old binds back, set
+`custom_picker_binary` to what it was (or remove it for
+`hyprland-share-picker`) and `systemctl --user disable --now lineside.service`.
+
+## Put it in your bar
+
+```jsonc
+"modules-right": ["custom/lineside", "..."],
+
+"custom/lineside": {
+  "exec": "~/.local/bin/lineside bar",
+  "return-type": "json",
+  "restart-interval": 5,
+  "on-click": "~/.local/bin/lineside toggle",
+  "on-click-right": "~/.local/bin/lineside region",
+  "tooltip": true
+}
+```
+
+The module prints a camera and today's count, and a new line only when
+something changes. Its class is `quiet`, `frost` (for ten minutes after a
+shot, until you open the drawer) or `amber` (an agent is waiting), plus
+`picking` while the picker is open.
+[`packaging/examples/waybar-style.css`](packaging/examples/waybar-style.css)
+has the colors from the hero. The tooltip shows counts and where an ask came
+from, never what a shot shows.
+
+## Config
+
+`~/.config/lineside/config.toml`, and every key is optional.
+[`packaging/examples/config.toml`](packaging/examples/config.toml) lists them
+with their defaults: where shots go, whether they are copied, the
+`current.png` links, how long the lamp stays frost, whether the share picker
+asks (and which monitor it shares when it doesn't), the editor, and the
+drawer's size.
+
+Restyle every drawer in the suite in `~/.config/bar-anchor/style.css`, or
+only Lineside's drawer and picker in `~/.config/lineside/style.css`.
+
+Where things live: the shots in `~/Pictures/Screenshots/YYYY/MM/`, the
+shelf's index in `~/.local/state/lineside/shelf.db`, thumbnails in
+`~/.cache/lineside/thumbs`, and the logs beside the index.
+
+[docs/design.md](docs/design.md) is the full spec: the socket protocol, the
+picker's rules, the shelf, the share picker and what comes after 0.1.
+
+## License
+
+MIT.

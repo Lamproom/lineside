@@ -1,0 +1,170 @@
+# Lineside design
+
+The spec. The README is the tour; this is what the code promises. Change it
+in the same commit as the behavior.
+
+## Pieces
+
+- `lineside daemon` holds the shelf's index, the asks that wait and the
+  lamp. It serves a Unix socket, `$XDG_RUNTIME_DIR/lineside/lineside.sock`,
+  to everything else. A second daemon finds the lock (`daemon.lock`, flock)
+  held and exits 75, which the systemd unit treats as success.
+- `lineside-board` is one GTK4 layer-shell process holding the picker
+  (one overlay per monitor, namespace `lineside-picker`, exclusive
+  keyboard) and the drawer (namespace `lineside`, anchored at the lamp you
+  clicked by `bar_anchor::drawer`). The daemon starts it when it has
+  something to show and no board is listening.
+- `lineside bar` is the waybar module: it subscribes to the socket and
+  prints the daemon's lines.
+- The CLI talks to the socket and starts the daemon when none runs. A
+  daemon whose binary an upgrade replaced is swapped for the new one by
+  the next command.
+
+`lineside-core` has the desk, the picker's rules, the frame, naming, the
+shelf, the share picker's format, the bar line, config and the protocol. It
+runs no processes and has no GTK, so every rule below has a test there.
+
+## A shot
+
+1. **Hide.** If the drawer is open, the daemon closes it and waits 350 ms
+   for it to leave the screen. `--delay` waits after that.
+2. **Read the desk.** Monitors and windows from Hyprland's socket
+   (`j/monitors`, `j/clients`), topmost first. `LINESIDE_DESK` (a file
+   with both lists) stands in for tests.
+3. **Freeze.** `grim -t ppm` of the whole desk into
+   `$XDG_RUNTIME_DIR/lineside/frame.ppm`. The board shows each monitor's
+   slice of it as a texture under the picker, so whatever was on screen
+   (menus, tooltips, the cursor's hover) stays while you pick.
+4. **Pick.** The daemon sends the board a `Pick` with the desk, the frame
+   and a prompt, and waits for `Picked`: the selection or nothing. A board
+   that does not connect within 6 s fails the shot with "the picker did not
+   start; see board.log". A pick open for 10 minutes is cancelled.
+   `--active` and `--focused` skip the picker.
+5. **Keep.** The daemon crops the frame, writes the PNG (to `.png.part`,
+   then renamed), describes it, indexes it, answers an ask, starts the
+   frost, makes the thumbnail, moves the links and copies it. Only the
+   first two can fail the shot.
+
+### The picker's rules
+
+`pick.rs`, a state machine from inputs to an outcome:
+
+| Input | Region | Window | Monitor |
+| --- | --- | --- | --- |
+| Press | first corner, then the second | the window under it | the monitor under it |
+| Press within 6 px of the first corner | ignored (a bouncing switch) | | |
+| Drag of more than 6 px, release | the dragged rectangle | | |
+| Space | the window under the pointer | | |
+| Right-click, Backspace | forget the first corner, else cancel | cancel | cancel |
+| Tab | next mode of those offered | | |
+| 1 to 9 | that monitor, in the order Hyprland lists them | | |
+| Esc | cancel | | |
+
+A region includes both corners and is cut to what the monitors show; one
+that falls entirely off them is not a selection and the picker waits.
+Colour mode is one press on a pixel.
+
+### Naming
+
+`<dir>/YYYY/MM/DD-HHMM-<app>-<what>.png`: the app is the window that covers
+at least 30% of the shot (its class, shortened: `google-chrome` is
+`chrome`), else the mode; what is the repository of the shell in that
+window (found through `/proc`, reading `.git` without running git), else
+the first four words of its title. A name already taken gets `-2`, `-3`.
+
+The index keeps the path, the time, the size, the mode, the app, the title,
+the workspace, the monitor, the shell's directory, the repository and its
+commit, every window in the shot with how much of it each covers, and who
+the shot was sent to.
+
+## The shelf
+
+`~/.local/state/lineside/shelf.db` (SQLite) indexes the PNGs in
+`shots.dir`. When the daemon starts and each time the drawer opens, it syncs
+the index with the folder: PNGs it doesn't know join as mode `file` with
+their modification time, and rows whose file is gone are dropped. Lineside
+never deletes or renames a file you made.
+
+Thumbnails (480 by 270, cover) are made by the board on a thread of its own
+into `~/.cache/lineside/thumbs/<id>.png` and remade when the shot is newer.
+
+## Asks
+
+`lineside request WHAT` sends `Ask`, and the daemon answers when a shot is
+given to it: the next shot taken (`Capture` with no `answer` goes to the
+oldest ask), one sent from the drawer (`Answer`), or a decline (`Decline`,
+exit 1). `--timeout` (default 10 minutes, at most a day) ends it the same way as a
+decline. While any ask waits the lamp is amber, the picker's banner shows
+the oldest ask, and the drawer shows each one with Take it, Send selected
+and Decline. An ask remembers the asking shell's directory, and the shot
+records it as `asked`.
+
+## The lamp
+
+| Level | When | Class | Text |
+| --- | --- | --- | --- |
+| quiet | otherwise | `quiet` | the camera and today's count |
+| frost | `lamp.fresh_minutes` after a shot, until the drawer opens | `frost` | the same |
+| amber | an ask waits | `amber` | the camera and `N?` |
+
+`picking` is added while the picker is open, and `offline` is the class
+when no daemon answers. The tooltip says today's count, the shelf's size
+and where asks came from, never a title.
+
+## The share picker
+
+`lineside share-pick` is `custom_picker_binary` for
+xdg-desktop-portal-hyprland. It reads `XDPH_WINDOW_SHARING_LIST`
+(`handle[HC>]class[HT>]title[HE>]address[HA>]` per window) and prints one
+line: `[SELECTION]/screen:NAME`, `[SELECTION]/window:HANDLE` or
+`[SELECTION]/region:NAME@X,Y,W,H` (relative to that monitor). Nothing
+printed is a cancelled share.
+
+With `share.ask = false` it prints `share.monitor` (`leftmost`, `focused`
+or a connector name) without opening anything. Otherwise it opens the
+picker with window and monitor modes. Either way the line is remembered
+for `share.remember_secs` and answers the portal's next request once:
+Chrome asks twice per share. The portal's `--allow-token` is accepted and
+ignored, so no share is restored without asking.
+
+## Protocol
+
+Newline-delimited JSON over the socket, one request per connection, one
+reply line, except `Subscribe`, which keeps the connection and gets events.
+
+Requests: `Ping`, `Snapshot`, `Subscribe {kind: bar|board}`, `Toggle`,
+`Show`, `Hide`, `Capture {mode, now, delay_ms, answer, session}`,
+`Pick {mode, modes, prompt, session}`, `Picked {id, selection}`,
+`Ask {what, cwd, timeout_ms}`, `Answer {ask, shot}`, `Decline {ask}`,
+`Share {windows, allow_token, session}`, `Presence {open}`, `Quit`.
+
+A reply has `ok` and, as needed, `error`, `snapshot`, `version`, `shot`,
+`selection`, `colour`, `line`, `cancelled`, `stale`.
+
+Events to the board: `Snapshot`, `Show {anchor}`, `Toggle {anchor}`,
+`Hide`, `Pick {spec}`, `EndPick {id}`, `Quit`. The bar gets its line only.
+
+## Config
+
+`~/.config/lineside/config.toml`, unknown keys refused with the line that
+has them. `packaging/examples/config.toml` is every key with its default:
+`[shots] dir, clipboard`, `[shim] enabled, dir`, `[lamp] fresh_minutes`,
+`[share] ask, monitor, remember_secs`, `[edit] command`, `[bar] namespace`,
+`[drawer] width, max_height, gap`, `[theme] font`.
+
+## After 0.1
+
+Filed as tasks in Waybill project `lineside`:
+
+- Text in shots (OCR) and search over it, in the drawer and `ls`.
+- Retake the last region (Super+Shift+P), and pairs: before and after of
+  the same region side by side.
+- Clean capture: Telegraph's popups and Tannoy's title hidden for the
+  frame, through hooks in those apps.
+- Redaction of secrets Signal Box knows, before a shot leaves the shelf.
+- Pin a shot on screen above everything.
+- Snap a region's edges to window edges with Shift.
+- Shots Switchyard asks for at the end of a task, and frame grabs from
+  Logbook's recordings.
+- Tidy rules: archive or delete old shots by age and app.
+- Restore tokens for the share picker.
