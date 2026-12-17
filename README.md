@@ -88,7 +88,7 @@ lineside colour [--notify]                        a pixel's hex and the nearest 
 lineside last [N] [--path | --json]               the newest shot, or the Nth newest
 lineside ls [--since SPAN] [--app NAME] [--limit N] [--json]
 lineside request WHAT [--timeout SPAN] [--json]   ask for a shot and wait for it
-lineside pick [--mode MODE] [--json]              a selection, no shot (prints X,Y WxH like slurp)
+lineside pick [--mode MODE] [--prompt TEXT] [--json]  a selection, no shot (X,Y WxH like slurp)
 lineside share-pick                               the screen-share picker for the portal
 lineside toggle [--center] | show | hide          the drawer
 lineside status [--json]                          today's count, the shelf, waiting asks

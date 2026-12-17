@@ -32,6 +32,7 @@ complete -c lineside -n "__fish_seen_subcommand_from ls list" -l app -x -a "(__l
 complete -c lineside -n "__fish_seen_subcommand_from ls list" -l limit -x -d 'at most this many'
 complete -c lineside -n "__fish_seen_subcommand_from request" -l timeout -x -a "30m 2h 1d" -d 'give up after this long'
 complete -c lineside -n "__fish_seen_subcommand_from pick" -l mode -x -a "region window monitor" -d 'what to pick'
+complete -c lineside -n "__fish_seen_subcommand_from pick" -l prompt -x -d 'what the selection is for'
 complete -c lineside -n "__fish_seen_subcommand_from share-pick" -l allow-token -d 'the portal allows a restore token (ignored)'
 complete -c lineside -n "__fish_seen_subcommand_from toggle show" -l center -d 'open centered on the screen'
 complete -c lineside -n "__fish_seen_subcommand_from region window monitor last ls list request pick status" -l json -d 'print JSON'

@@ -85,7 +85,8 @@ one sent from the drawer, answers it and its path is printed.
 A declined or timed-out ask exits 1 with nothing on stdout.
 .TP
 .BR pick " [" \-\-mode
-.IR mode "] [" \-\-json ]
+.IR mode "] [" \-\-prompt
+.IR text "] [" \-\-json ]
 A selection on the live screen with no shot: prints
 .I "X,Y WxH"
 like
@@ -93,6 +94,8 @@ like
 or the rectangle, monitor and window as JSON.
 .I mode
 is region, window or monitor.
+.I text
+is shown at the top of the picker's banner, to say what the selection is for.
 .TP
 .BR share\-pick " [" \-\-allow\-token ]
 The screen-share picker for xdg-desktop-portal-hyprland

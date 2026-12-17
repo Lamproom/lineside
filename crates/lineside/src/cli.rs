@@ -34,9 +34,10 @@ Usage:
                                     ask for a shot and wait: the lamp turns amber,
                                     the next shot (or one sent from the drawer)
                                     answers, and its path is printed
-  lineside pick [--mode MODE] [--json]
+  lineside pick [--mode MODE] [--prompt TEXT] [--json]
                                     a selection on the live screen, no shot: prints
-                                    X,Y WxH like slurp (MODE: region, window, monitor)
+                                    X,Y WxH like slurp (MODE: region, window, monitor);
+                                    TEXT tops the picker's banner
   lineside share-pick [--allow-token]
                                     the screen-share picker for
                                     xdg-desktop-portal-hyprland (custom_picker_binary)
@@ -711,6 +712,7 @@ mod tests {
             "--mode",
             "--allow-token",
             "--center",
+            "--prompt",
         ] {
             assert!(HELP.contains(word), "help lacks {word}");
             for (name, text) in [("man", man), ("bash", bash), ("zsh", zsh), ("fish", fish)] {

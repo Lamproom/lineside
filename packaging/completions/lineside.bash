@@ -15,7 +15,7 @@ _lineside() {
         --app) COMPREPLY=($(compgen -W "$(_lineside_apps)" -- "$cur")); return ;;
         --since | --timeout) COMPREPLY=($(compgen -W "30m 2h 1d 1w" -- "$cur")); return ;;
         --mode) COMPREPLY=($(compgen -W "region window monitor" -- "$cur")); return ;;
-        --delay | --limit) return ;;
+        --delay | --limit | --prompt) return ;;
     esac
     case ${COMP_WORDS[1]} in
         region) COMPREPLY=($(compgen -W "--delay --json" -- "$cur")) ;;
@@ -25,7 +25,7 @@ _lineside() {
         last) COMPREPLY=($(compgen -W "--path --json" -- "$cur")) ;;
         ls | list) COMPREPLY=($(compgen -W "--since --app --limit --json" -- "$cur")) ;;
         request) COMPREPLY=($(compgen -W "--timeout --json" -- "$cur")) ;;
-        pick) COMPREPLY=($(compgen -W "--mode --json" -- "$cur")) ;;
+        pick) COMPREPLY=($(compgen -W "--mode --prompt --json" -- "$cur")) ;;
         share-pick) COMPREPLY=($(compgen -W "--allow-token" -- "$cur")) ;;
         toggle | show) COMPREPLY=($(compgen -W "--center" -- "$cur")) ;;
         status) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
