@@ -68,7 +68,11 @@ impl Rig {
         let copied = root.join("clipboard");
         script(
             &root.join("bin/wl-copy"),
-            &format!("#!/bin/sh\ncat > '{}'\n", copied.display()),
+            // Written whole, then renamed: a reader never sees half of it.
+            &format!(
+                "#!/bin/sh\ncat > '{0}.part' && mv '{0}.part' '{0}'\n",
+                copied.display()
+            ),
         );
         script(&root.join("bin/notify-send"), "#!/bin/sh\nexit 0\n");
         Rig { root, daemon: None }
@@ -256,15 +260,7 @@ fn shots_go_on_the_shelf_and_answer_asks() {
         r.root.join("shots/swappy-1.png")
     );
     // wl-copy runs detached; give it a moment.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !r.root.join("clipboard").exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        std::fs::read(r.root.join("clipboard"))
-            .unwrap()
-            .starts_with(b"\x89PNG")
-    );
+    assert!(clipboard(&r, |c| c.starts_with(b"\x89PNG")));
     let snap = r.snapshot();
     // The other tool's shot was written today too.
     assert_eq!((snap.today, snap.kept), (2, 2));
@@ -371,10 +367,7 @@ fn shots_go_on_the_shelf_and_answer_asks() {
     let (code, out, _) = done(colour);
     assert_eq!(code, Some(0));
     assert!(out.starts_with("#808080"), "{out}");
-    assert_eq!(
-        std::fs::read_to_string(r.root.join("clipboard")).unwrap(),
-        "#808080"
-    );
+    assert!(clipboard(&r, |c| c == b"#808080"));
 
     // The bar line follows.
     let status = r.run(&["status", "--json"]);
@@ -486,4 +479,18 @@ fn a_pick_with_no_board_gives_up() {
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
+}
+
+/// Waits up to 3 s for the fake clipboard to hold what `ok` wants.
+fn clipboard(r: &Rig, ok: impl Fn(&[u8]) -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if std::fs::read(r.root.join("clipboard")).is_ok_and(|c| ok(&c)) {
+            return true;
+        }
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
