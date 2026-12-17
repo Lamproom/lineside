@@ -1,0 +1,46 @@
+name: Release
+
+# A version tag builds and publishes; a run by hand builds the same archives
+# and publishes nothing. The building, packing, checksums and publishing are
+# bar-anchor's release, which every drawer app shares; it also checks that
+# the tag is the workspace version.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# Only the job that publishes may write.
+permissions:
+  contents: read
+
+jobs:
+  # What ships passed everything main has to pass.
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: CI passed on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          passed=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main \
+            --commit "$GITHUB_SHA" --json conclusion -q '[.[] | select(.conclusion == "success")] | length')
+          if [ "$passed" = 0 ]; then
+            echo "error: CI has not passed on main at $GITHUB_SHA; wait for it, then run this again" >&2
+            exit 1
+          fi
+
+  release:
+    needs: check
+    uses: Lamproom/bar-anchor/.github/workflows/release.yml@v0.4.2
+    permissions:
+      contents: write
+    with:
+      name: lineside
+      bins: lineside lineside-board
+      build-args: -p lineside -p lineside-board
+      include: packaging/completions packaging/man packaging/systemd packaging/examples
+      notes-file: docs/releases/{version}.md

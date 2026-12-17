@@ -1,0 +1,133 @@
+name: CI
+
+# Docs, pictures and notes never change a build, except docs/assets/suite.toml,
+# which names the platforms CI has to build.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - "!Pictures/**"
+      - "!artwork/**"
+      - "!LICENSE"
+      - "docs/assets/suite.toml"
+  pull_request:
+    paths:
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - "!Pictures/**"
+      - "!artwork/**"
+      - "!LICENSE"
+      - "docs/assets/suite.toml"
+
+# A pull request's new push replaces its old run. On main every commit's run
+# finishes so a superseded push never cancels main and turns the CI badge red.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Actions are pinned by commit: a tag can be moved, a commit can't. The
+# exception is bar-anchor's, by its release tag: it is the suite's own, and
+# every drawer app moves to its next tag together.
+jobs:
+  lint:
+    name: format and clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # A platform suite.toml claims but no job here runs on is a claim nobody
+      # checks.
+      - name: Every claimed platform is built
+        run: |
+          python3 - <<'PY'
+          import re, sys, tomllib
+          runners = {"ubuntu": "linux", "windows": "windows", "macos": "macos"}
+          claimed = set(tomllib.load(open("docs/assets/suite.toml", "rb"))["platforms"])
+          ci = open(".github/workflows/ci.yml").read()
+          built = {runners[r] for r in re.findall(r"^\s*runs-on: (ubuntu|windows|macos)-", ci, re.M)}
+          print("claimed", sorted(claimed), "built", sorted(built))
+          if not claimed or claimed - built:
+              sys.exit(f"error: suite.toml claims {sorted(claimed - built) or 'nothing'}, which ci.yml does not build")
+          PY
+      - name: Format
+        run: cargo fmt --all -- --check
+      # GTK4 and gtk4-layer-shell, built from source, for the picker and the
+      # drawer.
+      - name: Libraries
+        uses: Lamproom/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: test (linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Libraries
+        uses: Lamproom/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.2
+      - name: Build
+        run: cargo build --workspace --locked
+      # crates/lineside/tests/daemon.rs is the end to end run: the real
+      # daemon and CLI against a fake grim, wl-copy and desk.
+      - name: Test
+        run: cargo test --workspace --locked
+
+  msrv:
+    name: oldest supported Rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Read rust-version
+        id: msrv
+        run: |
+          v="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])')"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Libraries
+        uses: Lamproom/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.2
+      - name: Check
+        run: cargo check --workspace --all-targets --locked
+
+  deny:
+    name: dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        # Advisories are dependencies.yml's, weekly: a new one must not fail
+        # a push that has nothing to do with it.
+        with:
+          command: check bans licenses sources
