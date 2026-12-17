@@ -1,0 +1,352 @@
+//! Pixels: the frozen frame a pick shows (grim's whole desk as PPM, read
+//! once), the crop a shot keeps, PNG out and in, and thumbnails.
+
+use crate::geom::Rect;
+use anyhow::{Context, Result, anyhow, bail};
+use std::io::Write;
+use std::path::Path;
+
+/// An 8-bit RGB picture.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+}
+
+impl Image {
+    pub fn pixel(&self, x: u32, y: u32) -> Option<(u8, u8, u8)> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let i = ((y * self.width + x) * 3) as usize;
+        Some((self.rgb[i], self.rgb[i + 1], self.rgb[i + 2]))
+    }
+}
+
+/// The whole desk the moment a pick started, with where it sits in the
+/// layout: `origin` is the layout point of its top-left pixel and `scale`
+/// the pixels per logical pixel (grim uses the highest monitor scale).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    pub image: Image,
+    pub origin: (i32, i32),
+    pub scale: f64,
+}
+
+/// The width, height and header length of a binary PPM (`P6`, 8 bits),
+/// what `grim -t ppm` writes.
+pub fn ppm_header(bytes: &[u8]) -> Result<(u32, u32, usize)> {
+    if bytes.get(..2) != Some(b"P6") {
+        bail!("not a binary PPM");
+    }
+    let mut fields: Vec<u32> = vec![];
+    let mut i = 2;
+    while fields.len() < 3 {
+        let c = *bytes
+            .get(i)
+            .ok_or_else(|| anyhow!("PPM header ends early"))?;
+        if c == b'#' {
+            while bytes.get(i).is_some_and(|c| *c != b'\n') {
+                i += 1;
+            }
+        } else if c.is_ascii_digit() {
+            let start = i;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            fields.push(std::str::from_utf8(&bytes[start..i])?.parse()?);
+            continue;
+        } else if !c.is_ascii_whitespace() {
+            bail!("bad PPM header");
+        }
+        i += 1;
+    }
+    if fields[2] != 255 {
+        bail!("PPM with {} levels; only 8 bits are read", fields[2]);
+    }
+    // One whitespace byte ends the header.
+    Ok((fields[0], fields[1], i + 1))
+}
+
+/// Reads a binary PPM.
+pub fn read_ppm(bytes: &[u8]) -> Result<Image> {
+    let (w, h, at) = ppm_header(bytes)?;
+    let len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| anyhow!("PPM too large"))?;
+    let data = bytes.get(at..at + len).ok_or_else(|| {
+        anyhow!(
+            "PPM has {} bytes of pixels, not {len}",
+            bytes.len().saturating_sub(at)
+        )
+    })?;
+    Ok(Image {
+        width: w,
+        height: h,
+        rgb: data.to_vec(),
+    })
+}
+
+impl Frame {
+    /// The frame for a desk whose layout spans `bounds`.
+    pub fn new(image: Image, bounds: Rect) -> Frame {
+        let scale = if bounds.w > 0 {
+            image.width as f64 / bounds.w as f64
+        } else {
+            1.0
+        };
+        Frame {
+            image,
+            origin: (bounds.x, bounds.y),
+            scale,
+        }
+    }
+
+    /// A layout rectangle in this frame's pixels, cut to the frame.
+    pub fn to_pixels(&self, r: &Rect) -> Rect {
+        let s = self.scale;
+        let x0 = ((r.x - self.origin.0) as f64 * s).round() as i32;
+        let y0 = ((r.y - self.origin.1) as f64 * s).round() as i32;
+        let x1 = ((r.right() - self.origin.0) as f64 * s).round() as i32;
+        let y1 = ((r.bottom() - self.origin.1) as f64 * s).round() as i32;
+        Rect::new(x0, y0, x1 - x0, y1 - y0).intersect(&Rect::new(
+            0,
+            0,
+            self.image.width as i32,
+            self.image.height as i32,
+        ))
+    }
+
+    pub fn crop(&self, r: &Rect) -> Result<Image> {
+        let p = self.to_pixels(r);
+        if p.is_empty() {
+            bail!("the selection is outside the captured screen");
+        }
+        let stride = self.image.width as usize * 3;
+        let mut rgb = Vec::with_capacity(p.w as usize * p.h as usize * 3);
+        for row in p.y..p.bottom() {
+            let start = row as usize * stride + p.x as usize * 3;
+            rgb.extend_from_slice(&self.image.rgb[start..start + p.w as usize * 3]);
+        }
+        Ok(Image {
+            width: p.w as u32,
+            height: p.h as u32,
+            rgb,
+        })
+    }
+
+    /// The colour at a layout point.
+    pub fn colour(&self, x: i32, y: i32) -> Option<(u8, u8, u8)> {
+        let p = self.to_pixels(&Rect::new(x, y, 1, 1));
+        if p.is_empty() {
+            return None;
+        }
+        self.image.pixel(p.x as u32, p.y as u32)
+    }
+}
+
+pub fn encode_png(img: &Image, out: impl Write) -> Result<()> {
+    let mut enc = png::Encoder::new(out, img.width, img.height);
+    enc.set_color(png::ColorType::Rgb);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_compression(png::Compression::Balanced);
+    let mut w = enc.write_header()?;
+    w.write_image_data(&img.rgb)?;
+    w.finish()?;
+    Ok(())
+}
+
+/// Writes a PNG beside `path` and moves it into place, so a reader never
+/// sees half a file.
+pub fn save_png(img: &Image, path: &Path) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let tmp = path.with_extension("png.part");
+    {
+        let f =
+            std::fs::File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+        encode_png(img, std::io::BufWriter::new(f))?;
+    }
+    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+/// Reads a PNG as RGB, dropping alpha over black: enough for thumbnails of
+/// shots taken by other tools.
+pub fn load_png(path: &Path) -> Result<Image> {
+    let f = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut dec = png::Decoder::new(std::io::BufReader::new(f));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info()?;
+    let size = reader
+        .output_buffer_size()
+        .ok_or_else(|| anyhow!("{} is too large", path.display()))?;
+    let mut buf = vec![0; size];
+    let info = reader.next_frame(&mut buf)?;
+    let buf = &buf[..info.buffer_size()];
+    let rgb = match info.color_type {
+        png::ColorType::Rgb => buf.to_vec(),
+        png::ColorType::Rgba => buf
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| {
+                let a = p[3] as u16;
+                [0, 1, 2].map(|i| (p[i] as u16 * a / 255) as u8)
+            })
+            .collect(),
+        png::ColorType::Grayscale => buf.iter().flat_map(|g| [*g, *g, *g]).collect(),
+        png::ColorType::GrayscaleAlpha => buf
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|p| {
+                let g = (p[0] as u16 * p[1] as u16 / 255) as u8;
+                [g, g, g]
+            })
+            .collect(),
+        png::ColorType::Indexed => bail!("{}: palette left after expanding", path.display()),
+    };
+    Ok(Image {
+        width: info.width,
+        height: info.height,
+        rgb,
+    })
+}
+
+/// A smaller copy at most `max_w` by `max_h`, each pixel the average of
+/// the ones it covers. Never larger than the picture.
+pub fn thumbnail(img: &Image, max_w: u32, max_h: u32) -> Image {
+    let s = (max_w as f64 / img.width as f64)
+        .min(max_h as f64 / img.height as f64)
+        .min(1.0);
+    let w = ((img.width as f64 * s).round() as u32).max(1);
+    let h = ((img.height as f64 * s).round() as u32).max(1);
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for ty in 0..h {
+        let y0 = ty * img.height / h;
+        let y1 = ((ty + 1) * img.height / h).max(y0 + 1);
+        for tx in 0..w {
+            let x0 = tx * img.width / w;
+            let x1 = ((tx + 1) * img.width / w).max(x0 + 1);
+            let mut sum = [0u64; 3];
+            let mut n = 0u64;
+            // Every second pixel each way is plenty for a thumbnail.
+            let step = if (x1 - x0) > 4 { 2 } else { 1 };
+            for y in (y0..y1).step_by(step) {
+                for x in (x0..x1).step_by(step) {
+                    let i = ((y * img.width + x) * 3) as usize;
+                    sum[0] += img.rgb[i] as u64;
+                    sum[1] += img.rgb[i + 1] as u64;
+                    sum[2] += img.rgb[i + 2] as u64;
+                    n += 1;
+                }
+            }
+            rgb.extend(sum.map(|v| (v / n.max(1)) as u8));
+        }
+    }
+    Image {
+        width: w,
+        height: h,
+        rgb,
+    }
+}
+
+/// Thumbnails are at most this big: a drawer tile at twice its size.
+pub const THUMB: (u32, u32) = (480, 270);
+
+/// Where a shot's thumbnail lives.
+pub fn thumb_path(id: u64) -> std::path::PathBuf {
+    crate::paths::thumbs_dir().join(format!("{id}.png"))
+}
+
+/// The thumbnail for a shot, made from the shot when it is missing or
+/// older than the shot (an edit wrote over it).
+pub fn ensure_thumb(id: u64, shot: &Path) -> Result<std::path::PathBuf> {
+    let out = thumb_path(id);
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if let (Some(t), Some(s)) = (modified(&out), modified(shot))
+        && t >= s
+    {
+        return Ok(out);
+    }
+    let img = load_png(shot)?;
+    save_png(&thumbnail(&img, THUMB.0, THUMB.1), &out)?;
+    Ok(out)
+}
+
+/// The width and height a PNG says it has, from its header alone.
+pub fn png_size(path: &Path) -> Option<(u32, u32)> {
+    use std::io::Read;
+    let mut head = [0u8; 24];
+    std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    if &head[..8] != b"\x89PNG\r\n\x1a\n" || &head[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes(head[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(head[20..24].try_into().ok()?);
+    Some((w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ppm(w: u32, h: u32) -> Vec<u8> {
+        let mut b = format!("P6\n# grim\n{w} {h}\n255\n").into_bytes();
+        for y in 0..h {
+            for x in 0..w {
+                b.extend([x as u8, y as u8, 7]);
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn reads_grim_ppm() {
+        let img = read_ppm(&ppm(4, 3)).unwrap();
+        assert_eq!((img.width, img.height), (4, 3));
+        assert_eq!(img.pixel(3, 2), Some((3, 2, 7)));
+        assert_eq!(img.pixel(4, 0), None);
+        assert!(read_ppm(b"P3\n1 1\n255\n").is_err());
+        assert!(read_ppm(&ppm(4, 3)[..20]).is_err());
+        let raw = ppm(5, 2);
+        let (w, h, at) = ppm_header(&raw).unwrap();
+        assert_eq!((w, h), (5, 2));
+        assert_eq!(&raw[at..at + 3], &[0, 0, 7]);
+    }
+
+    #[test]
+    fn crops_in_layout_coordinates() {
+        let f = Frame::new(read_ppm(&ppm(20, 10)).unwrap(), Rect::new(-10, 0, 20, 10));
+        let c = f.crop(&Rect::new(-8, 2, 3, 2)).unwrap();
+        assert_eq!((c.width, c.height), (3, 2));
+        assert_eq!(c.pixel(0, 0), Some((2, 2, 7)));
+        assert_eq!(f.colour(0, 5), Some((10, 5, 7)));
+        assert!(f.crop(&Rect::new(100, 100, 5, 5)).is_err());
+        // A desk at scale 2: the frame has twice the pixels.
+        let f = Frame::new(read_ppm(&ppm(40, 20)).unwrap(), Rect::new(0, 0, 20, 10));
+        assert_eq!(f.scale, 2.0);
+        let c = f.crop(&Rect::new(1, 1, 2, 2)).unwrap();
+        assert_eq!((c.width, c.height), (4, 4));
+        assert_eq!(c.pixel(0, 0), Some((2, 2, 7)));
+    }
+
+    #[test]
+    fn png_round_trip_and_thumbnail() {
+        let dir = std::env::temp_dir().join(format!("lineside-png-{}", std::process::id()));
+        let img = read_ppm(&ppm(64, 32)).unwrap();
+        let path = dir.join("a/b/shot.png");
+        save_png(&img, &path).unwrap();
+        assert_eq!(png_size(&path), Some((64, 32)));
+        assert_eq!(load_png(&path).unwrap(), img);
+        let t = thumbnail(&img, 16, 16);
+        assert_eq!((t.width, t.height), (16, 8));
+        let same = thumbnail(&img, 640, 640);
+        assert_eq!((same.width, same.height), (64, 32));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "lineside-core"
+description = "Lineside model, shelf index, picker rules, frames, config, protocol and bar line"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+bar-anchor.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+anyhow.workspace = true
+libc.workspace = true
+# The shelf index: one SQLite file, built in so every machine has the same one.
+rusqlite = { version = "0.44", features = ["bundled"] }
+# Shots and thumbnails are plain PNGs.
+png = "0.18"

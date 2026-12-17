@@ -1,0 +1,217 @@
+//! `~/.config/lineside/config.toml`. Every key is optional; an empty or
+//! missing file gives a working setup: shots in `~/Pictures/Screenshots`,
+//! the `~/Downloads/current.png` and `last.png` links kept up to date, and
+//! the screen-share picker asking which monitor to share.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub shots: ShotsConfig,
+    pub shim: ShimConfig,
+    pub lamp: LampConfig,
+    pub share: ShareConfig,
+    pub edit: EditConfig,
+    pub bar: BarConfig,
+    pub drawer: DrawerConfig,
+    pub theme: ThemeConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShotsConfig {
+    /// Where shots are written, as `<dir>/YYYY/MM/DD-HHMM-<app>-<what>.png`.
+    /// PNGs already in it (and below it) are put on the shelf at start.
+    pub dir: String,
+    /// Copy each new shot to the clipboard as a picture.
+    pub clipboard: bool,
+}
+
+impl Default for ShotsConfig {
+    fn default() -> Self {
+        ShotsConfig {
+            dir: "~/Pictures/Screenshots".into(),
+            clipboard: true,
+        }
+    }
+}
+
+impl ShotsConfig {
+    pub fn path(&self) -> PathBuf {
+        if let Some(d) = std::env::var_os("LINESIDE_SHOTS_DIR").filter(|v| !v.is_empty()) {
+            return PathBuf::from(d);
+        }
+        crate::paths::expand(&self.dir)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShimConfig {
+    /// Keep `current.png` (the newest shot) and `last.png` (the one before)
+    /// as links in `dir`, for prompts and scripts that read them.
+    pub enabled: bool,
+    pub dir: String,
+}
+
+impl Default for ShimConfig {
+    fn default() -> Self {
+        ShimConfig {
+            enabled: true,
+            dir: "~/Downloads".into(),
+        }
+    }
+}
+
+impl ShimConfig {
+    pub fn path(&self) -> PathBuf {
+        if let Some(d) = std::env::var_os("LINESIDE_SHIM_DIR").filter(|v| !v.is_empty()) {
+            return PathBuf::from(d);
+        }
+        crate::paths::expand(&self.dir)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct LampConfig {
+    /// Minutes the lamp stays frost after a shot (opening the drawer ends
+    /// it sooner). 0 keeps it quiet.
+    pub fresh_minutes: u32,
+}
+
+impl Default for LampConfig {
+    fn default() -> Self {
+        LampConfig { fresh_minutes: 10 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShareConfig {
+    /// Ask which monitor, window or region to share. Off, every share gets
+    /// `monitor` without a picker.
+    pub ask: bool,
+    /// The monitor a share gets without asking: `leftmost`, `focused` or a
+    /// connector name such as `DP-3`.
+    pub monitor: String,
+    /// Seconds a pick answers the next portal request too. Chrome asks
+    /// twice per share (its preview, then Share); 0 asks every time.
+    pub remember_secs: u32,
+}
+
+impl Default for ShareConfig {
+    fn default() -> Self {
+        ShareConfig {
+            ask: true,
+            monitor: "leftmost".into(),
+            remember_secs: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct EditConfig {
+    /// The editor `e` opens a shot in, as words; `{file}` is the shot. When
+    /// unset: satty, else swappy, whichever is installed. Either writes the
+    /// edit back over the shot.
+    pub command: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct BarConfig {
+    /// The layer-shell namespace of the bar surface, used to find its edge.
+    pub namespace: String,
+}
+
+impl Default for BarConfig {
+    fn default() -> Self {
+        BarConfig {
+            namespace: "waybar".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DrawerConfig {
+    /// The panel's width, its most height as a share of the screen, and the
+    /// gap it keeps from the bar.
+    pub width: f64,
+    pub max_height: f64,
+    pub gap: f64,
+}
+
+impl Default for DrawerConfig {
+    fn default() -> Self {
+        DrawerConfig {
+            width: 460.0,
+            max_height: 0.8,
+            gap: 8.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ThemeConfig {
+    /// The font family for the drawer and the picker; the suite's when
+    /// unset.
+    pub font: Option<String>,
+}
+
+impl Config {
+    pub fn parse(text: &str) -> Result<Config, String> {
+        toml::from_str(text).map_err(|e| e.to_string().trim().replace('\n', " "))
+    }
+
+    /// The config and, when the file is broken, why (the defaults are used).
+    pub fn load() -> (Config, Option<String>) {
+        let path = crate::paths::config_file();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match Config::parse(&text) {
+                Ok(c) => (c, None),
+                Err(e) => (Config::default(), Some(format!("{}: {e}", path.display()))),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), None),
+            Err(e) => (
+                Config::default(),
+                Some(format!("cannot read {}: {e}", path.display())),
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_is_the_defaults() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c, Config::default());
+        assert!(c.shim.enabled);
+        assert!(c.share.ask);
+        assert_eq!(c.share.remember_secs, 60);
+    }
+
+    #[test]
+    fn the_example_parses() {
+        let text = include_str!("../../../packaging/examples/config.toml");
+        Config::parse(text).unwrap();
+    }
+
+    #[test]
+    fn unknown_keys_are_errors() {
+        assert!(Config::parse("[shots]\nfolder = \"x\"").is_err());
+        let c = Config::parse("[share]\nask = false\nmonitor = \"DP-3\"").unwrap();
+        assert!(!c.share.ask);
+        assert_eq!(c.share.monitor, "DP-3");
+        let c = Config::parse("[edit]\ncommand = [\"satty\", \"-f\", \"{file}\"]").unwrap();
+        assert_eq!(c.edit.command.unwrap()[2], "{file}");
+    }
+}
