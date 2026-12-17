@@ -1,0 +1,45 @@
+# ~/.config/lineside/config.toml. Every key is optional; these are the
+# defaults.
+
+[shots]
+# Where shots go, as <dir>/YYYY/MM/DD-HHMM-<app>-<what>.png. PNGs already
+# in the folder join the shelf when the daemon starts.
+dir = "~/Pictures/Screenshots"
+# Copy each new shot to the clipboard as a picture.
+clipboard = true
+
+[shim]
+# Keep current.png (the newest shot) and last.png (the one before) as links
+# in this folder, for prompts and scripts that read them.
+enabled = true
+dir = "~/Downloads"
+
+[lamp]
+# Minutes the lamp stays frost after a shot. Opening the drawer ends it.
+fresh_minutes = 10
+
+[share]
+# The screen-share picker. Off, every share gets `monitor` without asking.
+ask = true
+# leftmost, focused, or a connector name such as "DP-3".
+monitor = "leftmost"
+# Seconds a pick also answers the portal's next ask (Chrome asks twice per
+# share). 0 asks every time.
+remember_secs = 60
+
+[edit]
+# The editor `e` opens a shot in; {file} is the shot. Unset: satty, else
+# swappy, writing the edit back over the shot.
+# command = ["satty", "--filename", "{file}", "--output-filename", "{file}"]
+
+[bar]
+# The bar's layer-shell namespace, to find the edge it sits on.
+namespace = "waybar"
+
+[drawer]
+width = 460.0
+max_height = 0.8
+gap = 8.0
+
+[theme]
+# font = "IBM Plex Sans"

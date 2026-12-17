@@ -1,0 +1,59 @@
+#compdef lineside
+# zsh completion for lineside
+
+_lineside_apps() {
+    local -a apps
+    apps=(${(f)"$(lineside ls --json --limit 300 2>/dev/null | grep -o '"app": *"[^"]*"' | sed 's/.*"\([^"]*\)"$/\1/' | sort -u)"})
+    _describe -t apps 'app' apps
+}
+
+_lineside() {
+    local -a commands
+    commands=(
+        'region:pick a region with two clicks and keep it'
+        'window:one click on a window'
+        'monitor:one click on a monitor'
+        'colour:pick a pixel and copy its hex'
+        'last:the newest shot (or the Nth newest)'
+        'ls:the shelf, newest first'
+        'request:ask for a shot and wait for it'
+        'pick:a selection on the live screen, no shot'
+        'share-pick:the screen-share picker for the portal'
+        'toggle:open or close the drawer from the clicked lamp'
+        'show:open the drawer'
+        'hide:close the drawer'
+        'status:the count, the shelf and waiting asks'
+        'bar:the waybar module (JSON lines)'
+        'daemon:run the daemon in the foreground'
+        'restart:restart the daemon and the board'
+        'help:show the usage'
+    )
+    if (( CURRENT == 2 )); then
+        _describe -t commands 'lineside command' commands
+        _arguments '--version[print the version]'
+        return
+    fi
+    local delay='--delay[wait before freezing the screen]:seconds:'
+    local json='--json[print JSON]'
+    case $words[2] in
+        region) _arguments $delay $json ;;
+        window) _arguments '--active[the window with focus, no asking]' $delay $json ;;
+        monitor) _arguments '--focused[the monitor with focus, no asking]' $delay $json ;;
+        colour|color) _arguments '--notify[also send it as a notification]' ;;
+        last) _arguments '--path[print only the path]' $json ;;
+        ls|list)
+            _arguments \
+                '--since[only this recent, such as 2h]:span:(30m 2h 1d 1w)' \
+                '--app[only this app]:app:_lineside_apps' \
+                '--limit[at most this many]:count:' \
+                $json
+            ;;
+        request) _arguments '--timeout[give up after this long]:span:(30m 2h 1d)' $json ;;
+        pick) _arguments '--mode[what to pick]:mode:(region window monitor)' $json ;;
+        share-pick) _arguments '--allow-token[the portal allows a restore token (ignored)]' ;;
+        toggle|show) _arguments '--center[open centered on the screen]' ;;
+        status) _arguments $json ;;
+    esac
+}
+
+_lineside "$@"

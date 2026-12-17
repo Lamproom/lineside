@@ -1,0 +1,35 @@
+# bash completion for lineside
+_lineside_apps() {
+    lineside ls --json --limit 300 2>/dev/null | grep -o '"app": *"[^"]*"' | sed 's/.*"\([^"]*\)"$/\1/' | sort -u
+}
+
+_lineside() {
+    local cur=${COMP_WORDS[COMP_CWORD]}
+    local prev=${COMP_WORDS[COMP_CWORD-1]}
+    local commands="region window monitor colour last ls request pick share-pick toggle show hide status bar daemon restart help --version"
+    if [[ $COMP_CWORD -eq 1 ]]; then
+        COMPREPLY=($(compgen -W "$commands" -- "$cur"))
+        return
+    fi
+    case $prev in
+        --app) COMPREPLY=($(compgen -W "$(_lineside_apps)" -- "$cur")); return ;;
+        --since | --timeout) COMPREPLY=($(compgen -W "30m 2h 1d 1w" -- "$cur")); return ;;
+        --mode) COMPREPLY=($(compgen -W "region window monitor" -- "$cur")); return ;;
+        --delay | --limit) return ;;
+    esac
+    case ${COMP_WORDS[1]} in
+        region) COMPREPLY=($(compgen -W "--delay --json" -- "$cur")) ;;
+        window) COMPREPLY=($(compgen -W "--active --delay --json" -- "$cur")) ;;
+        monitor) COMPREPLY=($(compgen -W "--focused --delay --json" -- "$cur")) ;;
+        colour | color) COMPREPLY=($(compgen -W "--notify" -- "$cur")) ;;
+        last) COMPREPLY=($(compgen -W "--path --json" -- "$cur")) ;;
+        ls | list) COMPREPLY=($(compgen -W "--since --app --limit --json" -- "$cur")) ;;
+        request) COMPREPLY=($(compgen -W "--timeout --json" -- "$cur")) ;;
+        pick) COMPREPLY=($(compgen -W "--mode --json" -- "$cur")) ;;
+        share-pick) COMPREPLY=($(compgen -W "--allow-token" -- "$cur")) ;;
+        toggle | show) COMPREPLY=($(compgen -W "--center" -- "$cur")) ;;
+        status) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
+    esac
+}
+
+complete -F _lineside lineside

@@ -1,0 +1,8 @@
+/* Lineside's lamp for ~/.config/waybar/style.css: dim when quiet, frost for
+   a few minutes after a shot (opening the drawer ends it), amber while an
+   agent waits on a shot. */
+#custom-lineside { color: #9ea6b2; }
+#custom-lineside.frost,
+#custom-lineside.picking { color: #88c0d0; }
+#custom-lineside.amber { color: #ebcb8b; }
+#custom-lineside.offline { color: #4c566a; }

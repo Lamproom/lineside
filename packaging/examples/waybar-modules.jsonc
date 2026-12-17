@@ -1,0 +1,12 @@
+// Lineside's lamp for ~/.config/waybar/config.jsonc. Add "custom/lineside"
+// to a modules list. The daemon sends a line when something changes; nothing
+// polls.
+"custom/lineside": {
+  "exec": "lineside bar",
+  "return-type": "json",
+  "restart-interval": 5,
+  "max-length": 16,
+  "on-click": "lineside toggle",
+  "on-click-right": "lineside region",
+  "tooltip": true
+}

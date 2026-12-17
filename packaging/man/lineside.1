@@ -1,0 +1,174 @@
+.TH LINESIDE 1 "2026-12-17" "lineside" "User Commands"
+.SH NAME
+lineside \- screenshots for waybar, with a lamp, a picker and a shelf
+.SH SYNOPSIS
+.B lineside
+.I command
+.RI [ arguments ]
+.SH DESCRIPTION
+.B lineside
+takes screenshots on Hyprland.
+It freezes the screen first, so a menu or a tooltip stays where it was while
+you pick, then names each shot after the app it shows and keeps it on a
+shelf: a folder of PNGs indexed in SQLite.
+A lamp in waybar counts today's shots: dim when quiet, frost for a few
+minutes after a shot, amber while an agent waits for one
+.RB ( "lineside request" ).
+Clicking the lamp opens a drawer
+.RB ( lineside\-board )
+with today's shots, this week's and the whole shelf, each with Copy, Path and
+Edit, and the keys h, j, k, l, Enter, p, e, o, a and t.
+.PP
+A region is two clicks, one per corner, so a mouse switch that drops contact
+mid-drag cannot end it early; a drag works too.
+Space takes the window under the pointer, Tab cycles region, window and
+monitor, right-click or Backspace undoes the first corner, a digit picks that
+monitor and Esc cancels.
+.PP
+One binary is the daemon, the waybar module and the command line.
+Every command that needs the daemon starts it when it is not running.
+.SH COMMANDS
+.TP
+.BR region " [" \-\-delay
+.IR secs ] " " [ \-\-json ]
+Pick a region and keep it.
+Prints the shot's path, or every field with
+.BR \-\-json .
+.B \-\-delay
+waits before freezing the screen, to open a menu first.
+.TP
+.BR window " [" \-\-active "] [" \-\-delay
+.IR secs ] " " [ \-\-json ]
+One click on a window.
+.B \-\-active
+takes the window with focus without asking.
+.TP
+.BR monitor " [" \-\-focused "] [" \-\-delay
+.IR secs ] " " [ \-\-json ]
+One click on a monitor.
+.B \-\-focused
+takes the one with focus without asking.
+.TP
+.BR colour " [" \-\-notify ]
+Pick a pixel.
+Prints its hex (and copies it) with the nearest suite token from bar-anchor's
+palette;
+.B \-\-notify
+also sends that as a notification.
+.TP
+.BR last " [" \fIn\fR "] [" \-\-path " | " \-\-json ]
+The
+.IR n th
+newest shot (1, the default, is the last).
+.B \-\-path
+prints only its path.
+.TP
+.BR ls " [" \-\-since
+.IR span ] " " [ \-\-app
+.IR name ] " " [ \-\-limit
+.IR n "] [" \-\-json ]
+The shelf, newest first.
+.I span
+is a number and a unit:
+.BR 45s ,
+.BR 30m ,
+.BR 2h ,
+.B 1d
+or
+.BR 2w .
+.TP
+.BR request " \fIwhat\fR [" \-\-timeout
+.IR span "] [" \-\-json ]
+Ask for a shot and wait.
+The lamp turns amber and the drawer shows the ask; the next shot taken, or
+one sent from the drawer, answers it and its path is printed.
+A declined or timed-out ask exits 1 with nothing on stdout.
+.TP
+.BR pick " [" \-\-mode
+.IR mode "] [" \-\-json ]
+A selection on the live screen with no shot: prints
+.I "X,Y WxH"
+like
+.BR slurp (1),
+or the rectangle, monitor and window as JSON.
+.I mode
+is region, window or monitor.
+.TP
+.BR share\-pick " [" \-\-allow\-token ]
+The screen-share picker for xdg-desktop-portal-hyprland
+.RB ( custom_picker_binary ).
+Reads the portal's window list, asks for a monitor, a window or a region (or
+answers from
+.B [share]
+in the config without asking) and prints the portal's
+.B [SELECTION]
+line.
+A pick also answers the portal's next ask for a minute, since Chrome asks
+twice per share.
+The portal passes
+.B \-\-allow\-token
+when the app may keep a restore token; Lineside 0.1 accepts it and never asks
+the portal to restore a share.
+.TP
+.BR toggle " [" \-\-center ]
+Open or close the drawer next to the lamp that was clicked (waybar runs this).
+With
+.BR \-\-center ,
+open it centered on the screen.
+.TP
+.BR show " [" \-\-center "], " hide
+Open or close the drawer.
+.TP
+.BR status " [" \-\-json ]
+Today's count, the shelf's size and the asks that wait.
+.TP
+.B bar
+The waybar module: one JSON line per change.
+.TP
+.B daemon
+Run the daemon in the foreground.
+.TP
+.B restart
+Restart the daemon (through systemd when lineside.service runs it).
+.SH EXIT STATUS
+0 on success; 1 on an error, a cancelled pick or a declined request (the last
+two with nothing on stdout).
+.B share\-pick
+exits 0 with nothing on stdout when cancelled, which the portal reads as a
+cancelled share.
+.SH FILES
+.TP
+.I ~/.config/lineside/config.toml
+Where shots go, the clipboard, the compatibility links, the lamp, the share
+picker, the editor, the drawer's size.
+.TP
+.I ~/.config/lineside/style.css
+CSS over the drawer and the picker.
+.TP
+.I ~/Pictures/Screenshots/YYYY/MM/DD\-HHMM\-app\-what.png
+The shots.
+.TP
+.I ~/Downloads/current.png ", " ~/Downloads/last.png
+Links to the newest shot and the one before.
+.TP
+.I ~/.local/state/lineside/shelf.db
+The shelf's index (SQLite).
+.TP
+.I ~/.cache/lineside/thumbs
+The drawer's thumbnails.
+.SH ENVIRONMENT
+.BR LINESIDE_CONFIG_DIR ,
+.BR LINESIDE_STATE_DIR ,
+.BR LINESIDE_CACHE_DIR ,
+.B LINESIDE_RUNTIME_DIR
+move those folders, for a development build beside an installed one.
+.B LINESIDE_SHOTS_DIR
+and
+.B LINESIDE_SHIM_DIR
+move the shots and the links.
+.B LINESIDE_NO_BOARD=1
+keeps the daemon from starting the drawer and the picker.
+.SH SEE ALSO
+.BR grim (1),
+.BR slurp (1),
+.BR wl\-copy (1)
