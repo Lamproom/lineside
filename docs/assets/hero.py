@@ -292,7 +292,7 @@ def center(spot):
 # to draw the panel in its own tour, so keep the panel's code above it and
 # the story below it.
 
-from svgkit import Svg, esc, shown, visible_points  # noqa: E402
+from svgkit import CUT, Svg, esc, shown, visible_points  # noqa: E402
 
 T = 13.0  # loop seconds
 ASK_AT = 0.6  # the agent runs `lineside request`
@@ -370,31 +370,35 @@ text(tx, ty + 78, '  "the settings page with', 13, FG, ASK_AT)
 text(tx, ty + 100, '   the new toggle"', 13, FG, ASK_AT)
 text(tx, ty + 126, "waiting for a shot \u00b7", 13, AMBER, ASK_AT + 0.15, SHOT)
 text(tx, ty + 148, "the lamp is amber", 13, AMBER, ASK_AT + 0.15, SHOT)
-text(tx, ty + 126, "~/Pictures/Screenshots/", 13, FROST, SHOT + 0.1)
-text(tx, ty + 148, "2026/12/17-1432-firefox-", 13, FROST, SHOT + 0.1)
-text(tx, ty + 170, "settings.png", 13, FROST, SHOT + 0.1)
+text(tx, ty + 126, "~/Pictures/Screenshots/", 13, FROST, SHOT + 0.12)
+text(tx, ty + 148, "2026/12/17-1432-firefox-", 13, FROST, SHOT + 0.12)
+text(tx, ty + 170, "settings.png", 13, FROST, SHOT + 0.12)
 
 # The picker: the frozen screen dimmed, the banner, then the corners.
 A = (PX - 6, PY - 6)
 B = (PX + PW + 6, PY + PH + 6)
 
 
-def over(body: str, start: float, end: float, fade=0.1):
-    vis = svg.keyframes("opacity", visible_points([(start, end)], fade=fade, loop=T))
+def over(body: str, start: float, end: float, fade=0.1, leave=None):
+    """Something over the desk from `start` to `end`, fading in over `fade`
+    and out over `leave` (the same, unless given)."""
+    vis = svg.keyframes("opacity", [(0.0, "0"), (start, "0"), (start + fade, "1"), (end, "1"),
+                                    (end + (fade if leave is None else leave), "0")])
     on = 1 if start <= STILL < end else 0
     hero.over.append(f'<g class="a" style="animation-name:{vis}" opacity="{on}">{body}</g>')
 
 
-over(f'<rect x="0" y="0" width="{W}" height="{H}" fill="#0b0d10" fill-opacity=".45"/>', FREEZE, CORNER_2)
-# The selection after both corners: the dim lifts inside it.
+over(f'<rect x="0" y="0" width="{W}" height="{H}" fill="#0b0d10" fill-opacity=".45"/>', FREEZE, CORNER_2, leave=CUT)
+# The selection after both corners: the dim lifts inside it. One dim cuts to
+# the other; fading, the two would stack and the screen blink darker.
 sel = (f'<path fill-rule="evenodd" fill="#0b0d10" fill-opacity=".45" d="M0,0 H{W} V{H} H0 Z '
        f'M{A[0]},{A[1]} V{B[1]} H{B[0]} V{A[1]} Z"/>'
        f'<rect x="{A[0]}" y="{A[1]}" width="{B[0] - A[0]}" height="{B[1] - A[1]}" fill="none" stroke="{FROST}" '
        f'stroke-width="2"/>')
-over(sel, CORNER_2, SHOT, fade=0.05)
-BW = 640
+over(sel, CORNER_2, SHOT, fade=CUT, leave=0.05)
+BW = 700
 bx, by = VX + (1200 - BW) / 2, VY + 40
-banner = (f'<rect x="{bx}" y="{by}" width="{BW}" height="86" rx="12" fill="#1d2024" fill-opacity=".92" '
+banner = (f'<rect x="{bx}" y="{by}" width="{BW}" height="86" rx="12" fill="#1d2024" '
           f'stroke="{LINE}"/>')
 banner += words(bx + BW / 2, by + 26, "An agent in plos-origins asked for: the settings page with the new toggle",
                 14, AMBER)
@@ -402,11 +406,13 @@ banner += (words(bx + BW / 2 - 92, by + 51, "Region", 15, FROST, bold=True)
            + words(bx + BW / 2 + 4, by + 51, "Window", 15, DIM) + words(bx + BW / 2 + 92, by + 51, "Monitor", 15, DIM))
 banner += words(bx + BW / 2, by + 72, "click one corner, then the other \u00b7 Space window \u00b7 right-click undo "
                 "\u00b7 Tab mode \u00b7 Esc cancel", 12, "#9ea6b2")
-over(banner, FREEZE, SHOT)
 # The first corner: amber, with hairlines to the edges of the screen.
 first = (f'<path d="M{A[0]},0 V{H} M0,{A[1]} H{W}" stroke="{AMBER}" stroke-opacity=".35" stroke-width="1"/>'
          f'<circle cx="{A[0]}" cy="{A[1]}" r="5" fill="{AMBER}"/>')
 over(first, CORNER_1, CORNER_2, fade=0.05)
+# The banner lies over the hairlines, as the picker's overlay does. It snaps,
+# as the freeze does: half faded, the page reads through its words.
+over(banner, FREEZE, SHOT, fade=CUT)
 label = (f'<rect x="{B[0] - 160}" y="{B[1] + 10}" width="160" height="26" rx="7" fill="#1d2024" '
          f'fill-opacity=".9"/>' + words(B[0] - 80, B[1] + 28, "960 \u00d7 540 \u00b7 Firefox", 13, FG))
 over(label, CORNER_2, SHOT, fade=0.05)
