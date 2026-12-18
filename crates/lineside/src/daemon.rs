@@ -2,7 +2,8 @@
 //! shelf index, and the one pick at a time.
 //!
 //! - A shot: read the desk from Hyprland, freeze it with grim, hand the
-//!   frame to the board's picker, crop what comes back, write the PNG, put
+//!   frame to the board's picker, crop what comes back, draw the marks on
+//!   it, write the PNG, put
 //!   it on the shelf, move the `current.png` links, answer the agent that
 //!   asked.
 //! - A pick (Logbook, the share portal): the same picker on the live
@@ -17,6 +18,7 @@ use anyhow::{Result, anyhow};
 use lineside_core::config::Config;
 use lineside_core::frame::{self, Frame};
 use lineside_core::geom::Desk;
+use lineside_core::mark::Mark;
 use lineside_core::model::{Ask, Level, RECENT, Shot, Snapshot};
 use lineside_core::pick::{Mode, Selection};
 use lineside_core::protocol::{Event, PickSpec, Reply, Request, Session, SubKind};
@@ -398,7 +400,7 @@ fn capture(
 ) -> Result<Reply> {
     let _busy = Busy::claim(d)?;
     // The drawer is not in the picture: close it and let it go.
-    let (wait, prompt) = {
+    let (wait, prompt, pen) = {
         let mut st = d.lock();
         if session.is_some() {
             st.session = session;
@@ -417,6 +419,7 @@ fn capture(
                 Duration::ZERO
             },
             prompt,
+            st.cfg.marks.color.clone(),
         )
     };
     capture::pause(wait + delay);
@@ -445,6 +448,7 @@ fn capture(
                 desk: desk.clone(),
                 frame: Some(frame_file.display().to_string()),
                 prompt,
+                pen: (mode != Mode::Colour).then(|| pen.clone()),
             },
         );
         let _ = std::fs::remove_file(&frame_file);
@@ -463,8 +467,15 @@ fn capture(
             ..Reply::ok()
         });
     }
-    let img = frame.crop(&sel.rect)?;
-    let shot = keep(d, &desk, &sel, &img, answer)?;
+    let mut img = frame.crop(&sel.rect)?;
+    let marks: Vec<Mark> = sel
+        .marks
+        .iter()
+        .map(|m| m.in_shot(&sel.rect, frame.scale))
+        .collect();
+    let ink = lineside_core::colour::parse(&pen).unwrap_or(lineside_core::mark::INK);
+    lineside_core::mark::paint(&mut img, &marks, ink, frame.scale);
+    let shot = keep(d, &desk, &sel, &img, marks, answer)?;
     Ok(Reply {
         shot: Some(Box::new(shot)),
         ..Reply::ok()
@@ -487,6 +498,7 @@ fn at_once(desk: &Desk, mode: Mode) -> Result<Selection> {
                     .map(|m| m.name.clone())
                     .unwrap_or_default(),
                 window: Some(w.clone()),
+                marks: vec![],
             })
         }
         Mode::Monitor => {
@@ -498,6 +510,7 @@ fn at_once(desk: &Desk, mode: Mode) -> Result<Selection> {
                 rect: m.rect,
                 monitor: m.name.clone(),
                 window: None,
+                marks: vec![],
             })
         }
         _ => Err(anyhow!(
@@ -513,6 +526,7 @@ fn keep(
     desk: &Desk,
     sel: &Selection,
     img: &frame::Image,
+    marks: Vec<Mark>,
     answer: Option<u64>,
 ) -> Result<Shot> {
     let mut shot = meta::describe(desk, &sel.rect, sel.mode.as_str());
@@ -524,6 +538,7 @@ fn keep(
     shot.at = now_ms();
     shot.width = img.width;
     shot.height = img.height;
+    shot.marks = marks;
     let (dir, shim, clipboard, fresh) = {
         let st = d.lock();
         (
@@ -595,6 +610,7 @@ fn live_pick(
             desk: desk.clone(),
             frame: None,
             prompt,
+            pen: None,
         },
     )?;
     Ok((desk, sel))

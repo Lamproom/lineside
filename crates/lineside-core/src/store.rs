@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 pub struct Store {
     conn: Connection,
+    /// What a listing selects.
+    columns: String,
 }
 
 /// Which shots a listing wants, newest first.
@@ -38,15 +40,26 @@ CREATE TABLE IF NOT EXISTS shots (
     repo TEXT,
     git_commit TEXT,
     windows TEXT NOT NULL DEFAULT '[]',
-    asked TEXT
+    asked TEXT,
+    marks TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS shots_at ON shots(at);
 ";
 
 const COLUMNS: &str = "id, path, at, width, height, mode, app, title, workspace, monitor, cwd, repo, git_commit, windows, asked";
 
+fn has_marks(conn: &Connection) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT count(*) FROM pragma_table_info('shots') WHERE name = 'marks'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Shot> {
     let windows: String = r.get(13)?;
+    let marks: String = r.get(15)?;
     Ok(Shot {
         id: r.get::<_, i64>(0)? as u64,
         path: r.get(1)?,
@@ -63,6 +76,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Shot> {
         commit: r.get(12)?,
         windows: serde_json::from_str::<Vec<Seen>>(&windows).unwrap_or_default(),
         asked: r.get(14)?,
+        marks: serde_json::from_str(&marks).unwrap_or_default(),
     })
 }
 
@@ -75,7 +89,14 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(3))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Store { conn })
+        // An index from before 0.2 has no marks.
+        if !has_marks(&conn)? {
+            conn.execute_batch("ALTER TABLE shots ADD COLUMN marks TEXT NOT NULL DEFAULT '[]'")?;
+        }
+        Ok(Store {
+            conn,
+            columns: format!("{COLUMNS}, marks"),
+        })
     }
 
     /// The index for reading, or `None` before the daemon ever ran.
@@ -86,14 +107,19 @@ impl Store {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(3))?;
-        Ok(Some(Store { conn }))
+        // The CLI can be newer than the daemon that last opened it.
+        let marks = if has_marks(&conn)? { "marks" } else { "'[]'" };
+        Ok(Some(Store {
+            conn,
+            columns: format!("{COLUMNS}, {marks}"),
+        }))
     }
 
     /// Adds a shot and returns its number.
     pub fn insert(&self, s: &Shot) -> Result<u64> {
         self.conn.execute(
-            "INSERT INTO shots (path, at, width, height, mode, app, title, workspace, monitor, cwd, repo, git_commit, windows, asked)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            "INSERT INTO shots (path, at, width, height, mode, app, title, workspace, monitor, cwd, repo, git_commit, windows, asked, marks)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 s.path,
                 s.at as i64,
@@ -109,6 +135,7 @@ impl Store {
                 s.commit,
                 serde_json::to_string(&s.windows)?,
                 s.asked,
+                serde_json::to_string(&s.marks)?,
             ],
         )?;
         Ok(self.conn.last_insert_rowid() as u64)
@@ -126,7 +153,7 @@ impl Store {
     pub fn get(&self, id: u64) -> Result<Option<Shot>> {
         let mut st = self
             .conn
-            .prepare_cached(&format!("SELECT {COLUMNS} FROM shots WHERE id = ?1"))?;
+            .prepare_cached(&format!("SELECT {} FROM shots WHERE id = ?1", self.columns))?;
         let mut rows = st.query_map(params![id as i64], row)?;
         Ok(rows.next().transpose()?)
     }
@@ -134,14 +161,15 @@ impl Store {
     /// The `n`th newest shot: 1 is the last one taken.
     pub fn nth_latest(&self, n: usize) -> Result<Option<Shot>> {
         let mut st = self.conn.prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM shots ORDER BY at DESC, id DESC LIMIT 1 OFFSET ?1"
+            "SELECT {} FROM shots ORDER BY at DESC, id DESC LIMIT 1 OFFSET ?1",
+            self.columns
         ))?;
         let mut rows = st.query_map(params![n.saturating_sub(1) as i64], row)?;
         Ok(rows.next().transpose()?)
     }
 
     pub fn query(&self, q: &Query) -> Result<Vec<Shot>> {
-        let mut sql = format!("SELECT {COLUMNS} FROM shots WHERE at >= ?1");
+        let mut sql = format!("SELECT {} FROM shots WHERE at >= ?1", self.columns);
         if q.app.is_some() {
             sql.push_str(" AND lower(app) LIKE ?2");
         }
@@ -308,6 +336,39 @@ mod tests {
         assert_eq!(two.asked.as_deref(), Some("liner-notes"));
         assert_eq!(two.windows[0].class, "godot");
         assert_eq!(two.repo.as_deref(), Some("/r"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_older_index_learns_about_marks() {
+        let d = tmp("marks");
+        let db = d.join("shelf.db");
+        let old = SCHEMA.replace(",\n    marks TEXT NOT NULL DEFAULT '[]'", "");
+        assert_ne!(old, SCHEMA);
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(&old).unwrap();
+        c.execute("INSERT INTO shots (path, at) VALUES ('/a.png', 5)", [])
+            .unwrap();
+        drop(c);
+        // Read as it is, then brought up to date by the daemon.
+        let r = Store::open_read(&db).unwrap().unwrap();
+        assert_eq!(r.nth_latest(1).unwrap().unwrap().marks, vec![]);
+        let s = Store::open(&db).unwrap();
+        assert_eq!(s.get(1).unwrap().unwrap().marks, vec![]);
+        let marks = vec![crate::mark::Mark::circle((1, 2), (10, 20))];
+        let id = s
+            .insert(&Shot {
+                path: "/b.png".into(),
+                at: 6,
+                marks: marks.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(s.get(id).unwrap().unwrap().marks, marks);
+        drop(s);
+        // Opening it again changes nothing.
+        let s = Store::open(&db).unwrap();
+        assert_eq!(s.get(id).unwrap().unwrap().marks, marks);
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -8,6 +8,17 @@ pub fn hex(c: Rgb) -> String {
     format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2)
 }
 
+/// `#rrggbb`, or `None` for anything else.
+pub fn parse(s: &str) -> Option<Rgb> {
+    let h = s
+        .strip_prefix('#')
+        .filter(|h| h.len() == 6 && h.is_ascii())?;
+    let part = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok();
+    h.chars()
+        .all(|c| c.is_ascii_hexdigit())
+        .then(|| Some((part(0)?, part(2)?, part(4)?)))?
+}
+
 /// The nearest token by name (`@ba_<name>` in a stylesheet) and how far
 /// off it is: 0 is an exact match. Distance is in plain RGB, which is
 /// enough to tell "this is frost" from "this is near frost".
@@ -39,6 +50,21 @@ pub fn describe(c: Rgb) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_what_it_prints() {
+        assert_eq!(parse("#88C0d0"), Some((0x88, 0xc0, 0xd0)));
+        for bad in [
+            "88c0d0",
+            "#88c0d",
+            "#88c0d0f",
+            "#+8c0d0",
+            "red",
+            "#\u{e9}\u{e9}\u{e9}",
+        ] {
+            assert_eq!(parse(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn exact_near_and_far() {

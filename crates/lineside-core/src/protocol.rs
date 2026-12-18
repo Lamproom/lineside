@@ -217,6 +217,10 @@ pub struct PickSpec {
     /// A line at the top: who asked, what for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// The colour (`#rrggbb`) marks are drawn in; none when no picture
+    /// comes of the pick, so nothing can be drawn on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pen: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

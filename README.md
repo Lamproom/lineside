@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating waybar of frosted pills. A Firefox window shows a settings page with a new toggle ringed in amber, and beside it in kitty an agent runs lineside request for the settings page with the new toggle: Lineside's camera in the bar turns amber with 1?. Super+P freezes the screen and the picker dims it, with a banner at the top that reads: An agent in plos-origins asked for: the settings page with the new toggle, then Region, Window and Monitor, and click one corner, then the other. One click on the panel's top left corner marks it in amber; a second click on its bottom right takes it in a frost frame. The picker closes, kitty prints the shot's path, and the camera turns frost with 4. A click on the camera opens the Lineside drawer out of it: 4 today and 731 kept, tabs for Today, This week and Shelf, and today's shots two to a row as thumbnails, each with its app and what it shows (Firefox, Settings, sent to plos-origins; kitty; Chrome, Switchyard history; Godot, detour-33) and Copy, Path and Edit buttons. A click on This week shows two more from Monday, and a click outside closes the drawer.">
+  <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating waybar of frosted pills. A Firefox window shows a settings page with a new toggle ringed in amber, and beside it in kitty an agent runs lineside request for the settings page with the new toggle: Lineside's camera in the bar turns amber with 1?. Super+P freezes the screen and the picker dims it, with a banner at the top that reads: An agent in plos-origins asked for: the settings page with the new toggle, then Region, Window and Monitor, the letters A Arrow, C Circle and D Draw, and click one corner, then the other. One click on the panel's top left corner marks it in amber; a second click on its bottom right takes it in a frost frame. The picker closes, kitty prints the shot's path, and the camera turns frost with 4. A click on the camera opens the Lineside drawer out of it: 4 today and 731 kept, tabs for Today, This week and Shelf, and today's shots two to a row as thumbnails, each with its app and what it shows (Firefox, Settings, sent to plos-origins; kitty; Chrome, Switchyard history; Godot, detour-33) and Copy, Path and Edit buttons. A click on This week shows two more from Monday, and a click outside closes the drawer.">
 </p>
 
 <p align="center">
@@ -46,6 +46,10 @@ told them to look, and had no way to ask for a shot themselves.
 - **The screen freezes first.** Lineside grabs the whole desk before the
   picker opens, then you pick on the still frame. The menu you opened with
   `--delay 3` stays open while you pick it.
+- **An arrow when you want one.** Press <kbd>A</kbd> before the second click
+  and the picker stays open on the region with a pen: click an arrow's tail,
+  then its tip, and <kbd>Space</kbd> takes it. <kbd>C</kbd> circles a thing and
+  <kbd>D</kbd> draws. The marked picture is the one that gets copied and sent.
 - **Shots with names.** Each shot is named for the window it shows and the
   repo that window's shell is in:
   `~/Pictures/Screenshots/2026/12/17-1432-firefox-settings.png`. The shelf
@@ -77,6 +81,14 @@ In the picker, <kbd>Space</kbd> takes the window under the pointer,
 <kbd>Tab</kbd> switches between region, window and monitor, right-click or
 <kbd>Backspace</kbd> undoes the first corner, a digit takes that monitor and
 <kbd>Esc</kbd> cancels. A loupe shows the pixels under the pointer.
+
+To draw on a shot, press a letter any time before the click that would take
+it: <kbd>A</kbd> for an arrow (tail, then tip), <kbd>C</kbd> for a circle (two
+corners of the thing it goes around) or <kbd>D</kbd> to draw (click to put the
+pen down, click to lift it). Dragging works for all three. Letters switch
+between them, right-click or <kbd>Backspace</kbd> takes back the last one and
+<kbd>Space</kbd> takes the shot. Without a letter a region is still two clicks.
+Text, boxes and blur are the editor's job: **Edit** in the drawer.
 
 ## Commands
 
@@ -116,6 +128,11 @@ lamp tells the person at the desk. Ask for one thing per request, say which
 window, and give a timeout. Don't take screenshots of your own with `grim`
 when someone is at the desk: they can see what you are asking for, and the
 shot lands on the shelf with the rest.
+
+When the person drew on the shot, `--json` says where in its `marks`, in the
+picture's pixels: an arrow has `from` and `to` (the tip is what it points at),
+a circle has the box it goes around as `at` and `size`, and a drawn line is a
+list of points.
 
 `~/Downloads/current.png` and `last.png` still point at the newest shot and
 the one before, for prompts and scripts that read them.
@@ -198,7 +215,7 @@ from, never what a shot shows.
 `~/.config/lineside/config.toml`, and every key is optional.
 [`packaging/examples/config.toml`](packaging/examples/config.toml) lists them
 with their defaults: where shots go, whether they are copied, the
-`current.png` links, how long the lamp stays frost, whether the share picker
+`current.png` links, the color you draw in, how long the lamp stays frost, whether the share picker
 asks (and which monitor it shares when it doesn't), the editor, and the
 drawer's size.
 

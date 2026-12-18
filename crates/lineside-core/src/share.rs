@@ -164,6 +164,7 @@ mod tests {
             rect: kitty.rect,
             monitor: "DP-2".into(),
             window: Some(kitty),
+            marks: vec![],
         };
         assert_eq!(line(&sel, &d, &list).unwrap(), "[SELECTION]/window:40");
         let region = Selection {
@@ -171,6 +172,7 @@ mod tests {
             rect: Rect::new(2600, 10, 300, 200),
             monitor: "DP-2".into(),
             window: None,
+            marks: vec![],
         };
         assert_eq!(
             line(&region, &d, &list).unwrap(),
@@ -181,6 +183,7 @@ mod tests {
             rect: Rect::new(0, 0, 2560, 1440),
             monitor: "DP-3".into(),
             window: None,
+            marks: vec![],
         };
         assert_eq!(line(&mon, &d, &list).unwrap(), "[SELECTION]/screen:DP-3");
         assert_eq!(

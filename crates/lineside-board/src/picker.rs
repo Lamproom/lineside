@@ -1,6 +1,7 @@
 //! The picker: one layer-shell window over each monitor, drawing the frozen
 //! desk (or nothing, on the live screen) with the selection, a loupe and
-//! the pointer's coordinates. The rules of what a click or key does are
+//! the pointer's coordinates, then the marks drawn on what was picked. The
+//! rules of what a click or key does are
 //! `lineside_core::pick`'s; this file only turns GTK events into its inputs
 //! and draws its state.
 
@@ -9,9 +10,10 @@ use gtk::prelude::*;
 use gtk::{cairo, gdk, glib};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use lineside_core::geom::{Monitor, Rect};
+use lineside_core::mark::{self, Mark, Tool};
 use lineside_core::pick::{Input, Mode, Outcome, Picker as Rules};
 use lineside_core::protocol::{PickSpec, Request};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// The frozen desk: grim's PPM, uploaded once, cut per monitor.
@@ -82,12 +84,17 @@ struct Active {
     banners: Vec<gtk::Label>,
     frozen: Option<Frozen>,
     prompt: Option<String>,
+    /// The colour marks are drawn in.
+    ink: (u8, u8, u8),
 }
 
 pub struct Picker {
     app: gtk::Application,
     errors: async_channel::Sender<String>,
     active: RefCell<Option<Active>>,
+    /// The key held down, so its repeats are not presses: a letter held a
+    /// moment would arm and disarm the pen.
+    down: Cell<Option<u32>>,
 }
 
 const FROST: (f64, f64, f64) = (
@@ -110,6 +117,7 @@ impl Picker {
             app: app.clone(),
             errors,
             active: RefCell::new(None),
+            down: Cell::new(None),
         })
     }
 
@@ -129,7 +137,13 @@ impl Picker {
                 "the frozen screen could not be read; picking on the live one".into(),
             );
         }
-        let rules = Rules::new(spec.desk.clone(), spec.mode, &spec.modes);
+        let rules = Rules::new(spec.desk.clone(), spec.mode, &spec.modes)
+            .with_pen(spec.pen.is_some() && frozen.is_some());
+        let ink = spec
+            .pen
+            .as_deref()
+            .and_then(lineside_core::colour::parse)
+            .unwrap_or(mark::INK);
         let mut windows = vec![];
         let mut areas = vec![];
         let mut banners = vec![];
@@ -163,7 +177,9 @@ impl Picker {
             banners,
             frozen,
             prompt: spec.prompt,
+            ink,
         });
+        self.down.set(None);
         self.update_banners();
         for w in &windows {
             w.present();
@@ -274,10 +290,13 @@ impl Picker {
 
         let keys = gtk::EventControllerKey::new();
         let w = Rc::downgrade(self);
-        keys.connect_key_pressed(move |_, key, _, mods| {
+        keys.connect_key_pressed(move |_, key, code, mods| {
             let Some(p) = w.upgrade() else {
                 return glib::Propagation::Proceed;
             };
+            if p.down.replace(Some(code)) == Some(code) {
+                return glib::Propagation::Stop;
+            }
             let input = match key {
                 gdk::Key::Escape => Input::Cancel,
                 gdk::Key::Tab | gdk::Key::ISO_Left_Tab => Input::NextMode(
@@ -286,13 +305,26 @@ impl Picker {
                 gdk::Key::space => Input::SnapWindow,
                 gdk::Key::Return | gdk::Key::KP_Enter => Input::Enter,
                 gdk::Key::BackSpace => Input::Back,
-                k => match k.to_unicode().and_then(|c| c.to_digit(10)) {
-                    Some(n) => Input::Number(n as usize),
-                    None => return glib::Propagation::Proceed,
-                },
+                k => {
+                    let c = k.to_unicode();
+                    let digit = c.and_then(|c| c.to_digit(10));
+                    match (digit, c.and_then(Tool::from_key)) {
+                        (Some(n), _) => Input::Number(n as usize),
+                        (_, Some(tool)) => Input::Tool(tool),
+                        _ => return glib::Propagation::Proceed,
+                    }
+                }
             };
             p.input(input);
             glib::Propagation::Stop
+        });
+        let w = Rc::downgrade(self);
+        keys.connect_key_released(move |_, _, code, _| {
+            if let Some(p) = w.upgrade()
+                && p.down.get() == Some(code)
+            {
+                p.down.set(None);
+            }
         });
         win.add_controller(keys);
         (win, area, banner)
@@ -302,9 +334,10 @@ impl Picker {
         let (outcome, changed) = {
             let mut guard = self.active.borrow_mut();
             let Some(a) = guard.as_mut() else { return };
-            let before = a.rules.mode();
+            let shown = |r: &Rules| (r.mode(), r.tool(), r.marking().is_some());
+            let before = shown(&a.rules);
             let o = a.rules.input(i);
-            (o, a.rules.mode() != before)
+            (o, shown(&a.rules) != before)
         };
         if changed {
             self.update_banners();
@@ -318,7 +351,7 @@ impl Picker {
                 self.redraw();
                 return;
             }
-            Outcome::Done(sel) => Some(sel),
+            Outcome::Done(sel) => Some(*sel),
             Outcome::Cancelled => None,
         };
         let Some(id) = self.active.borrow().as_ref().map(|a| a.id) else {
@@ -339,7 +372,6 @@ impl Picker {
     fn update_banners(&self) {
         let a = self.active.borrow();
         let Some(a) = a.as_ref() else { return };
-        let mode = a.rules.mode();
         let mut text = String::new();
         if let Some(p) = &a.prompt {
             text.push_str(&format!(
@@ -347,34 +379,9 @@ impl Picker {
                 glib::markup_escape_text(p)
             ));
         }
-        let modes: Vec<String> = a
-            .rules
-            .modes()
-            .iter()
-            .map(|m| {
-                if *m == mode {
-                    format!("<b><span foreground=\"#88c0d0\">{}</span></b>", m.label())
-                } else {
-                    m.label().to_string()
-                }
-            })
-            .collect();
-        text.push_str(&modes.join("   "));
-        let hint = match mode {
-            Mode::Region => {
-                "click one corner, then the other \u{b7} Space window \u{b7} right-click undo"
-            }
-            Mode::Window => "click a window",
-            Mode::Monitor => "click a monitor, or press its number",
-            Mode::Colour => "click a pixel",
-        };
-        let tab = if a.rules.modes().len() > 1 {
-            " \u{b7} Tab mode"
-        } else {
-            ""
-        };
+        let (names, hint) = banner(&a.rules, a.ink);
         text.push_str(&format!(
-            "\n<span size=\"small\" foreground=\"#9ea6b2\">{hint}{tab} \u{b7} Esc cancel</span>"
+            "{names}\n<span size=\"small\" foreground=\"#9ea6b2\">{hint}</span>"
         ));
         for b in &a.banners {
             b.set_markup(&text);
@@ -394,7 +401,12 @@ impl Picker {
             )
         };
         let hover = a.rules.hover();
-        let dim = if a.frozen.is_some() { 0.30 } else { 0.12 };
+        let marking = a.rules.marking().is_some();
+        let dim = match (&a.frozen, marking) {
+            (_, true) => 0.52,
+            (Some(_), false) => 0.30,
+            (None, false) => 0.12,
+        };
         // Dim everything but what would be taken.
         cr.set_source_rgba(0.0, 0.0, 0.0, dim);
         cr.rectangle(0.0, 0.0, width as f64, height as f64);
@@ -415,13 +427,14 @@ impl Picker {
             cr.rectangle(x - 1.0, y - 1.0, w + 2.0, hh + 2.0);
             let _ = cr.stroke();
         }
+        if let Some(sel) = a.rules.marking() {
+            self.draw_marks(cr, a, &sel.rect, origin);
+            return;
+        }
         if let Some((fx, fy)) = a.rules.first_corner()
             && here.contains(fx, fy)
         {
-            let (x, y) = ((fx - origin.0) as f64, (fy - origin.1) as f64);
-            cr.set_source_rgba(AMBER.0, AMBER.1, AMBER.2, 1.0);
-            cr.arc(x + 0.5, y + 0.5, 4.0, 0.0, std::f64::consts::TAU);
-            let _ = cr.fill();
+            first_click(cr, ((fx - origin.0) as f64, (fy - origin.1) as f64));
         }
         let Some((px, py)) = a.rules.pointer() else {
             return;
@@ -478,9 +491,30 @@ impl Picker {
         }
         cr.set_source_rgba(0.925, 0.933, 0.929, 1.0);
         for (i, l) in label.iter().enumerate() {
+            // The last line, with a pen armed, is what comes after the pick.
+            if i + 1 == label.len() && a.rules.tool().is_some() {
+                let part = |v: u8| f64::from(v) / 255.0;
+                cr.set_source_rgba(part(a.ink.0), part(a.ink.1), part(a.ink.2), 1.0);
+            }
             cr.move_to(bx + 8.0, by + size + 18.0 + i as f64 * 18.0);
             let _ = cr.show_text(l);
         }
+    }
+
+    /// What is drawn on the selection so far, cut to it as the picture will
+    /// be, and where the mark being placed began.
+    fn draw_marks(&self, cr: &cairo::Context, a: &Active, sel: &Rect, origin: (i32, i32)) {
+        let _ = cr.save();
+        cr.translate(-origin.0 as f64, -origin.1 as f64);
+        cr.rectangle(sel.x as f64, sel.y as f64, sel.w as f64, sel.h as f64);
+        cr.clip();
+        for m in a.rules.marks().iter().chain(a.rules.preview().iter()) {
+            draw_mark(cr, m, a.ink);
+        }
+        if let Some((x, y)) = a.rules.placing().and_then(|p| p.points.first()) {
+            first_click(cr, (*x as f64, *y as f64));
+        }
+        let _ = cr.restore();
     }
 
     fn draw_loupe(&self, cr: &cairo::Context, f: &Frozen, (px, py): (i32, i32), x: f64, y: f64) {
@@ -530,6 +564,10 @@ impl Picker {
             return vec![];
         };
         let mut out = vec![format!("x {x} \u{b7} y {y}")];
+        let then = a
+            .rules
+            .tool()
+            .map(|t| format!("then {}", t.label().to_lowercase()));
         match a.rules.mode() {
             Mode::Region => match a.rules.hover() {
                 Some(r) => out.push(format!("corner 2 of 2 \u{b7} {} \u{d7} {}", r.w, r.h)),
@@ -563,7 +601,97 @@ impl Picker {
                 }
             }
         }
+        out.extend(then);
         out
+    }
+}
+
+/// The amber dot on a first click.
+fn first_click(cr: &cairo::Context, (x, y): (f64, f64)) {
+    cr.set_source_rgba(AMBER.0, AMBER.1, AMBER.2, 1.0);
+    cr.arc(x + 0.5, y + 0.5, 4.0, 0.0, std::f64::consts::TAU);
+    let _ = cr.fill();
+}
+
+/// The banner's two lines, as markup: the modes and the marks' letters with
+/// the ones in use lit, and what a click does now.
+fn banner(rules: &Rules, ink: (u8, u8, u8)) -> (String, String) {
+    let lit = |on: bool, color: &str, label: &str| {
+        if on {
+            format!("<b><span foreground=\"{color}\">{label}</span></b>")
+        } else {
+            label.to_string()
+        }
+    };
+    let ink = lineside_core::colour::hex(ink);
+    let tools: Vec<String> = Tool::ALL
+        .into_iter()
+        .map(|t| {
+            let label = format!("{} {}", t.key().to_ascii_uppercase(), t.label());
+            lit(rules.tool() == Some(t), &ink, &label)
+        })
+        .collect();
+    let tools = tools.join("   ");
+    if rules.marking().is_some() {
+        let how = match rules.tool() {
+            Some(Tool::Arrow) => "click the tail, then the tip",
+            Some(Tool::Circle) => "click two corners of the thing",
+            Some(Tool::Draw) => "click to put the pen down, click to lift it",
+            None => "press a letter to draw",
+        };
+        let hint = format!("{how} \u{b7} Space takes it \u{b7} right-click undo \u{b7} Esc cancel");
+        return (tools, hint);
+    }
+    let mode = rules.mode();
+    let modes: Vec<String> = rules
+        .modes()
+        .iter()
+        .map(|m| lit(*m == mode, "#88c0d0", m.label()))
+        .collect();
+    let mut names = modes.join("   ");
+    if rules.has_pen() {
+        names.push_str(&format!(
+            "   <span foreground=\"#4c566a\">|</span>   {tools}"
+        ));
+    }
+    let hint = match (mode, rules.tool()) {
+        (Mode::Region, None) => {
+            "click one corner, then the other \u{b7} Space window \u{b7} right-click undo"
+        }
+        (Mode::Region, Some(_)) => "click one corner, then the other, then draw on it",
+        (Mode::Window, None) => "click a window",
+        (Mode::Window, Some(_)) => "click a window, then draw on it",
+        (Mode::Monitor, None) => "click a monitor, or press its number",
+        (Mode::Monitor, Some(_)) => "click a monitor, or press its number, then draw on it",
+        (Mode::Colour, _) => "click a pixel",
+    };
+    let tab = if rules.modes().len() > 1 {
+        " \u{b7} Tab mode"
+    } else {
+        ""
+    };
+    (names, format!("{hint}{tab} \u{b7} Esc cancel"))
+}
+
+/// One mark over the screen: its dark edge, then its line, the way
+/// [`mark::paint`] puts it in the picture.
+fn draw_mark(cr: &cairo::Context, m: &Mark, ink: (u8, u8, u8)) {
+    let part = |v: u8| f64::from(v) / 255.0;
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+    for (c, alpha, width) in [
+        (mark::EDGE, mark::EDGE_ALPHA, mark::EDGE_WIDTH),
+        (ink, 1.0, mark::WIDTH),
+    ] {
+        for line in mark::strokes(m, 1.0) {
+            cr.new_sub_path();
+            for (x, y) in line {
+                cr.line_to(x, y);
+            }
+        }
+        cr.set_source_rgba(part(c.0), part(c.1), part(c.2), alpha);
+        cr.set_line_width(width);
+        let _ = cr.stroke();
     }
 }
 

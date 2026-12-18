@@ -16,7 +16,9 @@ lineside: screenshots for waybar, with a lamp, a picker and a shelf
 Usage:
   lineside region [--delay SECS] [--json]  pick a region with two clicks (Space: the
                                     window under the pointer, Tab: window or monitor
-                                    mode, Esc: cancel) and keep it; prints its path
+                                    mode, Esc: cancel) and keep it; prints its path.
+                                    A, C or D before the second click: draw an arrow,
+                                    a circle or a line on it, then Space
   lineside window [--active] [--delay SECS] [--json]
                                     one click on a window; --active takes the window
                                     with focus without asking

@@ -10,7 +10,7 @@ for whatever you change.
   the tag; its `Anchor` JSON must stay identical across the apps.
 - `lineside-core`: no UI and no processes. The desk from Hyprland's JSON
   (`geom.rs`), the picker's rules (`pick.rs`: every input in, a selection
-  or nothing out), the frozen frame and PNG work (`frame.rs`), naming and
+  or nothing out), the marks drawn on a shot (`mark.rs`), the frozen frame and PNG work (`frame.rs`), naming and
   describing a shot (`meta.rs`), the shelf (`store.rs`), the share
   picker's portal format and memory (`share.rs`), the colour names
   (`colour.rs`), the bar line, config, paths and the socket protocol. A new

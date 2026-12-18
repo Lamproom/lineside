@@ -39,6 +39,8 @@ pub struct Shot {
     pub commit: Option<String>,
     /// Every window it shows, most of it first.
     pub windows: Vec<Seen>,
+    /// The arrows, circles and lines drawn on it, in its own pixels.
+    pub marks: Vec<crate::mark::Mark>,
     /// The ask it answered, if an agent asked for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asked: Option<String>,

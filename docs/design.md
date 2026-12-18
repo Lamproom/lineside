@@ -40,10 +40,10 @@ runs no processes and has no GTK, so every rule below has a test there.
    that does not connect within 6 s fails the shot with "the picker did not
    start; see board.log". A pick open for 10 minutes is cancelled.
    `--active` and `--focused` skip the picker.
-5. **Keep.** The daemon crops the frame, writes the PNG (to `.png.part`,
+5. **Keep.** The daemon crops the frame, draws the marks on it, writes the PNG (to `.png.part`,
    then renamed), describes it, indexes it, answers an ask, starts the
    frost, makes the thumbnail, moves the links and copies it. Only the
-   first two can fail the shot.
+   crop and the PNG can fail the shot.
 
 ### The picker's rules
 
@@ -55,6 +55,7 @@ runs no processes and has no GTK, so every rule below has a test there.
 | Press within 6 px of the first corner | ignored (a bouncing switch) | | |
 | Drag of more than 6 px, release | the dragged rectangle | | |
 | Space | the window under the pointer | | |
+| A, C, D | arm the pen (arrow, circle, draw); the same letter again puts it away | the same | the same |
 | Right-click, Backspace | forget the first corner, else cancel | cancel | cancel |
 | Tab | next mode of those offered | | |
 | 1 to 9 | that monitor, in the order Hyprland lists them | | |
@@ -62,7 +63,41 @@ runs no processes and has no GTK, so every rule below has a test there.
 
 A region includes both corners and is cut to what the monitors show; one
 that falls entirely off them is not a selection and the picker waits.
-Colour mode is one press on a pixel.
+Colour mode is one press on a pixel. A held key counts once.
+
+### Marks
+
+With the pen armed, whatever would finish the pick (a second corner, a
+window, a monitor, Space, a digit) keeps it open on that selection instead,
+and these rules take over. `mark.rs` has the marks and `pick.rs` the rules.
+
+| Input | While marking |
+| --- | --- |
+| Press | the mark's first point, then its second: an arrow's tail and tip, two corners of the thing a circle goes around, where a drawn line starts and ends |
+| Motion | shows the mark; a drawn line gets a point every 3 px |
+| Drag of more than 6 px, release | the mark, from press to release |
+| A, C, D | that mark from here on; one half placed is dropped |
+| Right-click, Backspace | the half-placed mark, else the last one, else back to picking with the first corner kept |
+| Space | takes the shot, once something is drawn |
+| Enter | takes the shot, drawn on or not |
+| Esc | cancel |
+
+- Points are cut to the selection, and so is what is drawn.
+- A press within 6 px of the click that ended the last step (the second
+  corner, a mark) is the switch bouncing, until the pointer has moved off it.
+  After a dragged line it is a contact that dropped, and the line carries
+  on. An arrow or a circle smaller than that is not placed.
+- A circle is the ellipse through the corners of the clicked box, so it goes
+  around the thing.
+- The picker and the PNG draw the same lines (`mark::strokes`): 5 logical
+  pixels in `marks.color` over a dark edge, scaled to the frame.
+- The pen comes with the pick (`PickSpec.pen`, the color). The share picker,
+  `lineside pick` and the colour picker keep no picture, so they send none
+  and the letters do nothing.
+- The shelf keeps the marks in the shot's own pixels, and `--json` prints
+  them as `marks`: `{"arrow": {"from": [x, y], "to": [x, y]}}`,
+  `{"circle": {"at": [x, y], "size": [w, h]}}` (the box, not the ellipse) and
+  `{"draw": [[x, y], ...]}`.
 
 ### Naming
 
@@ -74,8 +109,8 @@ the first four words of its title. A name already taken gets `-2`, `-3`.
 
 The index keeps the path, the time, the size, the mode, the app, the title,
 the workspace, the monitor, the shell's directory, the repository and its
-commit, every window in the shot with how much of it each covers, and who
-the shot was sent to.
+commit, every window in the shot with how much of it each covers, the marks
+drawn on it, and who the shot was sent to.
 
 ## The shelf
 
@@ -138,7 +173,8 @@ Requests: `Ping`, `Snapshot`, `Subscribe {kind: bar|board}`, `Toggle`,
 `Ask {what, cwd, timeout_ms}`, `Answer {ask, shot}`, `Decline {ask}`,
 `Share {windows, allow_token, session}`, `Presence {open}`, `Quit`.
 
-A reply has `ok` and, as needed, `error`, `snapshot`, `version`, `shot`,
+A selection has its mode, rectangle, monitor, window and `marks` (in layout
+coordinates). A reply has `ok` and, as needed, `error`, `snapshot`, `version`, `shot`,
 `selection`, `colour`, `line`, `cancelled`, `stale`.
 
 Events to the board: `Snapshot`, `Show {anchor}`, `Toggle {anchor}`,
@@ -148,7 +184,8 @@ Events to the board: `Snapshot`, `Show {anchor}`, `Toggle {anchor}`,
 
 `~/.config/lineside/config.toml`, unknown keys refused with the line that
 has them. `packaging/examples/config.toml` is every key with its default:
-`[shots] dir, clipboard`, `[shim] enabled, dir`, `[lamp] fresh_minutes`,
+`[shots] dir, clipboard`, `[shim] enabled, dir`, `[marks] color`,
+`[lamp] fresh_minutes`,
 `[share] ask, monitor, remember_secs`, `[edit] command`, `[bar] namespace`,
 `[drawer] width, max_height, gap`, `[theme] font`.
 

@@ -7,6 +7,7 @@
 #![cfg(target_os = "linux")]
 
 use lineside_core::geom::Rect;
+use lineside_core::mark::Mark;
 use lineside_core::pick::{Mode, Selection};
 use lineside_core::protocol::{Event, PickSpec, Request};
 use std::io::{BufRead, BufReader, Write};
@@ -197,6 +198,7 @@ fn select(mode: Mode, rect: Rect, monitor: &str) -> Option<Selection> {
         rect,
         monitor: monitor.into(),
         window: None,
+        marks: vec![],
     })
 }
 
@@ -280,6 +282,37 @@ fn shots_go_on_the_shelf_and_answer_asks() {
     assert!(String::from_utf8_lossy(&second.stdout).contains("swappy-1.png"));
     assert_eq!(r.run(&["last", "9"]).status.code(), Some(1));
 
+    // Drawn on before it is taken: the marks are in the picture and, in its
+    // own pixels, on the shelf.
+    assert_eq!(list[0]["marks"], serde_json::json!([]));
+    let shot = r.spawn(&["region", "--json"]);
+    let pick = next_pick(&board);
+    assert_eq!(pick.pen.as_deref(), Some("#ff5a4f"));
+    let mut sel = select(Mode::Region, Rect::new(215, 20, 100, 60), "RIGHT").unwrap();
+    sel.marks = vec![Mark::Arrow {
+        from: (225, 50),
+        to: (295, 50),
+    }];
+    r.request(&Request::Picked {
+        id: pick.id,
+        selection: Some(sel),
+    });
+    let (code, out, err) = done(shot);
+    assert_eq!(code, Some(0), "{err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let marks = serde_json::json!([{"arrow": {"from": [10, 30], "to": [80, 30]}}]);
+    assert_eq!(v["marks"], marks);
+    let path = PathBuf::from(v["path"].as_str().unwrap());
+    let kept = lineside_core::frame::load_png(&path).unwrap();
+    assert_eq!(kept.pixel(40, 30), Some((0xff, 0x5a, 0x4f)));
+    assert_eq!(kept.pixel(40, 50), Some((128, 128, 128)));
+    // The clipboard got the marked picture, not the plain one.
+    let png = std::fs::read(&path).unwrap();
+    assert!(clipboard(&r, |c| c == png));
+    let last = r.run(&["last", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&last.stdout).unwrap();
+    assert_eq!(v["marks"], marks);
+
     // Esc in the picker: nothing kept, exit 1, nothing on stdout.
     let shot = r.spawn(&["window"]);
     let pick = next_pick(&board);
@@ -290,7 +323,7 @@ fn shots_go_on_the_shelf_and_answer_asks() {
     });
     let (code, out, _) = done(shot);
     assert_eq!((code, out.as_str()), (Some(1), ""));
-    assert_eq!(r.snapshot().kept, 2);
+    assert_eq!(r.snapshot().kept, 3);
 
     // The focused window without the picker.
     let o = r.run(&["window", "--active", "--json"]);
@@ -360,6 +393,7 @@ fn shots_go_on_the_shelf_and_answer_asks() {
     let colour = r.spawn(&["colour"]);
     let pick = next_pick(&board);
     assert_eq!(pick.modes, vec![Mode::Colour]);
+    assert!(pick.pen.is_none());
     r.request(&Request::Picked {
         id: pick.id,
         selection: select(Mode::Colour, Rect::new(300, 50, 1, 1), "RIGHT"),
@@ -372,7 +406,7 @@ fn shots_go_on_the_shelf_and_answer_asks() {
     // The bar line follows.
     let status = r.run(&["status", "--json"]);
     let v: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-    assert_eq!(v["today"], 4);
+    assert_eq!(v["today"], 5);
 }
 
 #[test]
@@ -385,6 +419,7 @@ fn picks_for_logbook_and_the_share_portal() {
     let p = r.spawn(&["pick", "--json"]);
     let pick = next_pick(&board);
     assert!(pick.frame.is_none());
+    assert!(pick.pen.is_none(), "nothing is kept, so nothing is drawn");
     r.request(&Request::Picked {
         id: pick.id,
         selection: select(Mode::Region, Rect::new(5, 6, 70, 40), "LEFT"),
@@ -430,6 +465,7 @@ fn picks_for_logbook_and_the_share_portal() {
             rect: kitty.rect,
             monitor: "RIGHT".into(),
             window: Some(kitty),
+            marks: vec![],
         }),
     });
     assert_eq!(done(first).1, "[SELECTION]/window:7");

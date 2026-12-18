@@ -8,13 +8,27 @@
 //! A window or a monitor takes one click. Space takes the window under the
 //! pointer from any mode, Tab steps to the next mode, a right click takes
 //! back the first corner (or cancels when there is none), Esc cancels.
+//!
+//! A letter (A arrow, C circle, D draw) any time before the pick is made
+//! arms a pen: the pick then stays open on what was picked, and marks are
+//! placed on it the same way a region is, with two clicks or a drag. Space
+//! takes the shot, a right click takes back the last mark. Without a letter
+//! none of this happens.
 
 use crate::geom::{Desk, Rect, Window};
+use crate::mark::{Mark, Tool};
 use serde::{Deserialize, Serialize};
 
 /// How far a press moves before it is a drag, in logical pixels. A click on
 /// a worn switch can move a little while it bounces.
 pub const DRAG: i32 = 6;
+/// How far the pen moves before its line gets another point.
+const STEP: i32 = 3;
+
+/// The larger of how far apart two points are across and down.
+fn apart(a: (i32, i32), b: (i32, i32)) -> i32 {
+    (a.0 - b.0).abs().max((a.1 - b.1).abs())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -65,6 +79,9 @@ pub struct Selection {
     pub monitor: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<Window>,
+    /// What was drawn on it, in layout coordinates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<Mark>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,10 +95,13 @@ pub enum Input {
     Back,
     /// Tab (or Shift+Tab, backwards).
     NextMode(bool),
-    /// Space: the window under the pointer.
+    /// Space: the window under the pointer, or the shot once it is marked.
     SnapWindow,
-    /// Enter: the thing under the pointer, or the region's second corner.
+    /// Enter: the thing under the pointer, or the region's second corner,
+    /// or the shot while marking.
     Enter,
+    /// A, C or D: what to draw with.
+    Tool(Tool),
     /// A digit: that monitor, counting from the left.
     Number(usize),
 }
@@ -89,7 +109,7 @@ pub enum Input {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     Pending,
-    Done(Selection),
+    Done(Box<Selection>),
     Cancelled,
 }
 
@@ -97,6 +117,26 @@ pub enum Outcome {
 struct Held {
     at: (i32, i32),
     dragging: bool,
+}
+
+/// A mark whose first point is down.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Placing {
+    pub tool: Tool,
+    /// The first click; for a drawn line, every point so far.
+    pub points: Vec<(i32, i32)>,
+    /// The pointer has left the first click, so a press near it (closing a
+    /// loop) is not the switch bouncing.
+    left: bool,
+}
+
+/// The last press or release that finished something. Until the pointer
+/// leaves it, a press there is the switch bouncing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Settled {
+    at: (i32, i32),
+    /// It ended a dragged line, which the bounce carries on.
+    line: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +147,14 @@ pub struct Picker {
     first: Option<(i32, i32)>,
     held: Option<Held>,
     pointer: Option<(i32, i32)>,
+    /// Marks can be drawn: a picture comes of this pick.
+    pen: bool,
+    tool: Option<Tool>,
+    /// What was picked, while it is being marked.
+    picked: Option<Selection>,
+    marks: Vec<Mark>,
+    placing: Option<Placing>,
+    settled: Option<Settled>,
 }
 
 impl Picker {
@@ -124,7 +172,47 @@ impl Picker {
             first: None,
             held: None,
             pointer: None,
+            pen: false,
+            tool: None,
+            picked: None,
+            marks: vec![],
+            placing: None,
+            settled: None,
         }
+    }
+
+    /// Lets the letters draw on what is picked.
+    pub fn with_pen(mut self, pen: bool) -> Picker {
+        self.pen = pen && self.mode != Mode::Colour;
+        self
+    }
+
+    pub fn has_pen(&self) -> bool {
+        self.pen
+    }
+
+    /// The pen that is armed, or in hand while marking.
+    pub fn tool(&self) -> Option<Tool> {
+        self.tool
+    }
+
+    /// What was picked and is being marked.
+    pub fn marking(&self) -> Option<&Selection> {
+        self.picked.as_ref()
+    }
+
+    pub fn marks(&self) -> &[Mark] {
+        &self.marks
+    }
+
+    pub fn placing(&self) -> Option<&Placing> {
+        self.placing.as_ref()
+    }
+
+    /// The mark being placed, as a click at the pointer would leave it.
+    pub fn preview(&self) -> Option<Mark> {
+        let p = self.placing.as_ref()?;
+        self.mark_to(p, self.pointer?)
     }
 
     pub fn mode(&self) -> Mode {
@@ -146,6 +234,9 @@ impl Picker {
     /// What would be taken now: the region so far, the window or the
     /// monitor under the pointer.
     pub fn hover(&self) -> Option<Rect> {
+        if let Some(s) = &self.picked {
+            return Some(s.rect);
+        }
         let (x, y) = self.pointer?;
         match self.mode {
             Mode::Region => self.first.map(|f| Rect::from_corners(f, (x, y))),
@@ -166,7 +257,7 @@ impl Picker {
             .flatten()
     }
 
-    fn done(&self, mode: Mode, rect: Rect, window: Option<Window>) -> Outcome {
+    fn done(&mut self, mode: Mode, rect: Rect, window: Option<Window>) -> Outcome {
         let rect = self.desk.visible(&rect);
         if rect.is_empty() {
             return Outcome::Pending;
@@ -176,24 +267,33 @@ impl Picker {
             .main_monitor(&rect)
             .map(|m| m.name.clone())
             .unwrap_or_default();
-        Outcome::Done(Selection {
+        let sel = Selection {
             mode,
             rect,
             monitor,
             window,
-        })
+            marks: vec![],
+        };
+        if self.tool.is_none() {
+            return Outcome::Done(Box::new(sel));
+        }
+        // A pen is armed: stay, and draw on it.
+        self.held = None;
+        self.settled = self.pointer.map(|at| Settled { at, line: false });
+        self.picked = Some(sel);
+        Outcome::Pending
     }
 
-    fn take_window(&self, x: i32, y: i32) -> Outcome {
-        match self.desk.window_at(x, y) {
-            Some(w) => self.done(Mode::Window, w.rect, Some(w.clone())),
+    fn take_window(&mut self, x: i32, y: i32) -> Outcome {
+        match self.desk.window_at(x, y).cloned() {
+            Some(w) => self.done(Mode::Window, w.rect, Some(w)),
             None => Outcome::Pending,
         }
     }
 
-    fn take_monitor(&self, x: i32, y: i32) -> Outcome {
-        match self.desk.monitor_at(x, y) {
-            Some(m) => self.done(Mode::Monitor, m.rect, None),
+    fn take_monitor(&mut self, x: i32, y: i32) -> Outcome {
+        match self.desk.monitor_at(x, y).map(|m| m.rect) {
+            Some(rect) => self.done(Mode::Monitor, rect, None),
             None => Outcome::Pending,
         }
     }
@@ -215,6 +315,9 @@ impl Picker {
     }
 
     pub fn input(&mut self, i: Input) -> Outcome {
+        if self.picked.is_some() {
+            return self.draw(i);
+        }
         match i {
             Input::Motion(x, y) => {
                 self.pointer = Some((x, y));
@@ -296,12 +399,158 @@ impl Picker {
                 }
                 let mut mons: Vec<&crate::geom::Monitor> = self.desk.monitors.iter().collect();
                 mons.sort_by_key(|m| (m.rect.x, m.rect.y));
-                match mons.get(n - 1) {
-                    Some(m) => self.done(Mode::Monitor, m.rect, None),
+                match mons.get(n - 1).map(|m| m.rect) {
+                    Some(rect) => self.done(Mode::Monitor, rect, None),
                     None => Outcome::Pending,
                 }
             }
+            Input::Tool(t) => {
+                if self.pen {
+                    self.tool = (self.tool != Some(t)).then_some(t);
+                }
+                Outcome::Pending
+            }
         }
+    }
+
+    /// A point inside what is being marked.
+    fn inside(&self, (x, y): (i32, i32)) -> (i32, i32) {
+        match &self.picked {
+            Some(s) if !s.rect.is_empty() => (
+                x.clamp(s.rect.x, s.rect.right() - 1),
+                y.clamp(s.rect.y, s.rect.bottom() - 1),
+            ),
+            _ => (x, y),
+        }
+    }
+
+    /// The mark a second click at `p` makes, or `None` when it would be a
+    /// speck: the switch bounced.
+    fn mark_to(&self, placing: &Placing, p: (i32, i32)) -> Option<Mark> {
+        let first = *placing.points.first()?;
+        let far = apart(first, p) > DRAG;
+        match placing.tool {
+            Tool::Arrow => far.then_some(Mark::Arrow { from: first, to: p }),
+            Tool::Circle => far.then(|| Mark::circle(first, p)),
+            Tool::Draw => (far || placing.left).then(|| {
+                let mut points = placing.points.clone();
+                if points.last() != Some(&p) {
+                    points.push(p);
+                }
+                Mark::Draw(points)
+            }),
+        }
+    }
+
+    /// Puts down the mark being placed, if a click at `p` ends it.
+    fn place(&mut self, p: (i32, i32), dragged: bool) {
+        let Some(mark) = self.placing.as_ref().and_then(|pl| self.mark_to(pl, p)) else {
+            return;
+        };
+        self.settled = Some(Settled {
+            at: p,
+            line: dragged && matches!(mark, Mark::Draw(_)),
+        });
+        self.marks.push(mark);
+        self.placing = None;
+    }
+
+    fn finish(&mut self) -> Outcome {
+        match self.picked.take() {
+            Some(s) => Outcome::Done(Box::new(Selection {
+                marks: std::mem::take(&mut self.marks),
+                ..s
+            })),
+            None => Outcome::Pending,
+        }
+    }
+
+    /// Inputs once something is picked and a pen is in hand.
+    fn draw(&mut self, i: Input) -> Outcome {
+        match i {
+            Input::Motion(x, y) => {
+                let p = self.inside((x, y));
+                self.pointer = Some(p);
+                if self.settled.is_some_and(|s| apart(s.at, p) > DRAG) {
+                    self.settled = None;
+                }
+                if let Some(h) = &mut self.held
+                    && apart(h.at, p) > DRAG
+                {
+                    h.dragging = true;
+                }
+                if let Some(pl) = &mut self.placing {
+                    pl.left |= pl.points.first().is_some_and(|f| apart(*f, p) > DRAG);
+                    if pl.tool == Tool::Draw
+                        && pl.points.last().is_some_and(|l| apart(*l, p) >= STEP)
+                    {
+                        pl.points.push(p);
+                    }
+                }
+            }
+            Input::Press(x, y) => {
+                let p = self.inside((x, y));
+                self.pointer = Some(p);
+                if self.placing.is_some() {
+                    self.held = None;
+                    self.place(p, false);
+                } else if let Some(s) = self.settled.filter(|s| apart(s.at, p) <= DRAG) {
+                    if s.line
+                        && let Some(Mark::Draw(points)) =
+                            self.marks.pop_if(|m| matches!(m, Mark::Draw(_)))
+                    {
+                        // The contact dropped mid-line: carry the line on.
+                        self.placing = Some(Placing {
+                            tool: Tool::Draw,
+                            points,
+                            left: true,
+                        });
+                        self.held = Some(Held {
+                            at: p,
+                            dragging: true,
+                        });
+                        self.settled = None;
+                    }
+                } else if let Some(tool) = self.tool {
+                    self.placing = Some(Placing {
+                        tool,
+                        points: vec![p],
+                        left: false,
+                    });
+                    self.held = Some(Held {
+                        at: p,
+                        dragging: false,
+                    });
+                }
+            }
+            Input::Release(x, y) => {
+                let p = self.inside((x, y));
+                self.pointer = Some(p);
+                if self.held.take().is_some_and(|h| h.dragging) {
+                    self.place(p, true);
+                }
+            }
+            Input::Cancel => return Outcome::Cancelled,
+            Input::Back => {
+                self.held = None;
+                self.settled = None;
+                if self.placing.take().is_none() && self.marks.pop().is_none() {
+                    // Nothing drawn: back to picking, the corner kept.
+                    self.picked = None;
+                }
+            }
+            Input::Tool(t) => {
+                self.tool = Some(t);
+                self.placing = None;
+                self.held = None;
+            }
+            // Not on a bare shot: the Space that took the window may still
+            // be bouncing.
+            Input::SnapWindow if self.marks.is_empty() => {}
+            Input::SnapWindow | Input::Enter => return self.finish(),
+            Input::NextMode(_) | Input::Number(_) => {}
+        }
+        Outcome::Pending
     }
 }
 
@@ -320,7 +569,7 @@ mod tests {
 
     fn done(o: Outcome) -> Selection {
         match o {
-            Outcome::Done(s) => s,
+            Outcome::Done(s) => *s,
             other => panic!("not done: {other:?}"),
         }
     }
@@ -428,6 +677,179 @@ mod tests {
         // Nothing under the pointer in the gap above the windows.
         p.input(Input::Motion(2565, 10));
         assert_eq!(p.input(Input::Enter), Outcome::Pending);
+    }
+
+    /// A click: the pointer gets there, the switch closes and opens.
+    fn click(p: &mut Picker, x: i32, y: i32) -> Outcome {
+        p.input(Input::Motion(x, y));
+        let o = p.input(Input::Press(x, y));
+        if o != Outcome::Pending {
+            return o;
+        }
+        p.input(Input::Release(x, y))
+    }
+
+    /// A 400 by 300 region picked with a pen in hand.
+    fn marking(tool: Tool) -> Picker {
+        let mut p = region().with_pen(true);
+        click(&mut p, 100, 100);
+        p.input(Input::Tool(tool));
+        assert_eq!(click(&mut p, 499, 399), Outcome::Pending);
+        assert_eq!(p.marking().unwrap().rect, Rect::new(100, 100, 400, 300));
+        p
+    }
+
+    #[test]
+    fn a_pen_changes_nothing_until_its_letter() {
+        let mut p = region().with_pen(true);
+        click(&mut p, 100, 100);
+        assert_eq!(done(click(&mut p, 300, 250)).marks, vec![]);
+        // Pressed twice, it is put away again.
+        let mut p = region().with_pen(true);
+        p.input(Input::Tool(Tool::Arrow));
+        p.input(Input::Tool(Tool::Circle));
+        assert_eq!(p.tool(), Some(Tool::Circle));
+        p.input(Input::Tool(Tool::Circle));
+        click(&mut p, 100, 100);
+        assert!(matches!(click(&mut p, 300, 250), Outcome::Done(_)));
+        // A pick that keeps no picture has no pen.
+        let mut p = region();
+        p.input(Input::Tool(Tool::Arrow));
+        click(&mut p, 100, 100);
+        assert!(matches!(click(&mut p, 300, 250), Outcome::Done(_)));
+        assert!(
+            !Picker::new(desk(), Mode::Colour, &[])
+                .with_pen(true)
+                .has_pen()
+        );
+    }
+
+    #[test]
+    fn an_arrow_and_a_circle_are_two_clicks_each() {
+        let mut p = marking(Tool::Arrow);
+        click(&mut p, 150, 150);
+        p.input(Input::Motion(250, 200));
+        let arrow = Mark::Arrow {
+            from: (150, 150),
+            to: (250, 200),
+        };
+        assert_eq!(p.preview(), Some(arrow.clone()));
+        click(&mut p, 250, 200);
+        p.input(Input::Tool(Tool::Circle));
+        click(&mut p, 300, 220);
+        click(&mut p, 260, 200);
+        let s = done(p.input(Input::SnapWindow));
+        assert_eq!(s.rect, Rect::new(100, 100, 400, 300));
+        assert_eq!(s.mode, Mode::Region);
+        assert_eq!(s.marks, vec![arrow, Mark::circle((260, 200), (300, 220))]);
+    }
+
+    #[test]
+    fn a_bounce_places_nothing() {
+        let mut p = marking(Tool::Arrow);
+        // On the corner that was just clicked, then at the arrow's tail,
+        // then at its tip.
+        click(&mut p, 498, 398);
+        assert_eq!(p.placing(), None);
+        click(&mut p, 150, 150);
+        click(&mut p, 152, 149);
+        assert!(p.placing().is_some());
+        click(&mut p, 250, 200);
+        click(&mut p, 251, 200);
+        assert_eq!((p.marks().len(), p.placing()), (1, None));
+        // Having moved away and back, it is a click again.
+        p.input(Input::Motion(300, 300));
+        click(&mut p, 251, 200);
+        assert!(p.placing().is_some());
+    }
+
+    #[test]
+    fn a_line_is_drawn_between_two_clicks_and_can_close() {
+        let mut p = marking(Tool::Draw);
+        click(&mut p, 200, 200);
+        for (x, y) in [(220, 200), (221, 200), (220, 230), (200, 230)] {
+            p.input(Input::Motion(x, y));
+        }
+        click(&mut p, 201, 201);
+        let points = vec![(200, 200), (220, 200), (220, 230), (200, 230), (201, 201)];
+        assert_eq!(p.marks(), &[Mark::Draw(points)]);
+    }
+
+    #[test]
+    fn marks_can_be_dragged() {
+        let mut p = marking(Tool::Arrow);
+        p.input(Input::Motion(150, 150));
+        p.input(Input::Press(150, 150));
+        p.input(Input::Motion(250, 200));
+        p.input(Input::Release(250, 200));
+        assert_eq!(p.marks().len(), 1);
+        // A contact that drops mid-line carries on as the same line.
+        p.input(Input::Tool(Tool::Draw));
+        p.input(Input::Motion(200, 300));
+        p.input(Input::Press(200, 300));
+        p.input(Input::Motion(240, 300));
+        p.input(Input::Release(241, 300));
+        p.input(Input::Press(243, 300));
+        p.input(Input::Motion(280, 300));
+        p.input(Input::Release(280, 300));
+        assert_eq!(p.marks().len(), 2);
+        let Mark::Draw(line) = &p.marks()[1] else {
+            panic!("{:?}", p.marks());
+        };
+        assert_eq!(line.first(), Some(&(200, 300)));
+        assert_eq!(line.last(), Some(&(280, 300)));
+        assert_eq!(p.placing(), None);
+    }
+
+    #[test]
+    fn marks_stay_inside_what_was_picked() {
+        let mut p = marking(Tool::Arrow);
+        click(&mut p, 10, 150);
+        click(&mut p, 2000, 1200);
+        assert_eq!(
+            p.marks(),
+            &[Mark::Arrow {
+                from: (100, 150),
+                to: (499, 399)
+            }]
+        );
+    }
+
+    #[test]
+    fn back_undoes_marks_then_the_corner() {
+        let mut p = marking(Tool::Arrow);
+        click(&mut p, 150, 150);
+        click(&mut p, 250, 200);
+        click(&mut p, 300, 300);
+        p.input(Input::Back);
+        assert_eq!((p.marks().len(), p.placing()), (1, None));
+        p.input(Input::Back);
+        assert!(p.marks().is_empty() && p.marking().is_some());
+        p.input(Input::Back);
+        assert!(p.marking().is_none());
+        assert_eq!(p.first_corner(), Some((100, 100)));
+        // The pen stays armed for the corner clicked next.
+        assert_eq!(click(&mut p, 300, 300), Outcome::Pending);
+        assert_eq!(p.marking().unwrap().rect, Rect::new(100, 100, 201, 201));
+        assert_eq!(p.input(Input::Cancel), Outcome::Cancelled);
+    }
+
+    #[test]
+    fn a_window_can_be_marked_and_enter_takes_it_bare() {
+        let mut p = region().with_pen(true);
+        p.input(Input::Tool(Tool::Circle));
+        p.input(Input::Motion(2700, 200));
+        assert_eq!(p.input(Input::SnapWindow), Outcome::Pending);
+        // A second Space with nothing drawn is the key bouncing.
+        assert_eq!(p.input(Input::SnapWindow), Outcome::Pending);
+        let s = done(p.input(Input::Enter));
+        assert_eq!(s.window.unwrap().class, "kitty");
+        assert!(s.marks.is_empty());
+        // Tab and digits are for picking, not for marking.
+        let mut p = marking(Tool::Draw);
+        p.input(Input::NextMode(false));
+        assert_eq!(p.input(Input::Number(1)), Outcome::Pending);
+        assert!(p.marking().is_some());
     }
 
     #[test]

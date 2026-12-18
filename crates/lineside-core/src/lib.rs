@@ -8,6 +8,7 @@ pub mod colour;
 pub mod config;
 pub mod frame;
 pub mod geom;
+pub mod mark;
 pub mod meta;
 pub mod model;
 pub mod paths;

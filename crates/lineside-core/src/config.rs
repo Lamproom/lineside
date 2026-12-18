@@ -11,6 +11,7 @@ use std::path::PathBuf;
 pub struct Config {
     pub shots: ShotsConfig,
     pub shim: ShimConfig,
+    pub marks: MarksConfig,
     pub lamp: LampConfig,
     pub share: ShareConfig,
     pub edit: EditConfig,
@@ -71,6 +72,32 @@ impl ShimConfig {
             return PathBuf::from(d);
         }
         crate::paths::expand(&self.dir)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct MarksConfig {
+    /// The colour of arrows, circles and lines drawn on a shot, `#rrggbb`.
+    #[serde(deserialize_with = "hex_colour")]
+    pub color: String,
+}
+
+impl Default for MarksConfig {
+    fn default() -> Self {
+        MarksConfig {
+            color: "#ff5a4f".into(),
+        }
+    }
+}
+
+fn hex_colour<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    match crate::colour::parse(&s) {
+        Some(_) => Ok(s),
+        None => Err(serde::de::Error::custom(format!(
+            "`{s}` is not a color such as #ff5a4f"
+        ))),
     }
 }
 
@@ -202,12 +229,15 @@ mod tests {
     #[test]
     fn the_example_parses() {
         let text = include_str!("../../../packaging/examples/config.toml");
-        Config::parse(text).unwrap();
+        assert_eq!(Config::parse(text).unwrap().marks, MarksConfig::default());
     }
 
     #[test]
     fn unknown_keys_are_errors() {
         assert!(Config::parse("[shots]\nfolder = \"x\"").is_err());
+        assert!(Config::parse("[marks]\ncolor = \"red\"").is_err());
+        let c = Config::parse("[marks]\ncolor = \"#88c0d0\"").unwrap();
+        assert_eq!(c.marks.color, "#88c0d0");
         let c = Config::parse("[share]\nask = false\nmonitor = \"DP-3\"").unwrap();
         assert!(!c.share.ask);
         assert_eq!(c.share.monitor, "DP-3");

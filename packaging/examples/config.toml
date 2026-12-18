@@ -14,6 +14,10 @@ clipboard = true
 enabled = true
 dir = "~/Downloads"
 
+[marks]
+# The arrows, circles and lines you draw on a shot while taking it.
+color = "#ff5a4f"
+
 [lamp]
 # Minutes the lamp stays frost after a shot. Opening the drawer ends it.
 fresh_minutes = 10

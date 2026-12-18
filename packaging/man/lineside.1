@@ -1,4 +1,4 @@
-.TH LINESIDE 1 "2026-12-17" "lineside" "User Commands"
+.TH LINESIDE 1 "2026-12-18" "lineside" "User Commands"
 .SH NAME
 lineside \- screenshots for waybar, with a lamp, a picker and a shelf
 .SH SYNOPSIS
@@ -25,6 +25,13 @@ Space takes the window under the pointer, Tab cycles region, window and
 monitor, right-click or Backspace undoes the first corner, a digit picks that
 monitor and Esc cancels.
 .PP
+To draw on a shot before it is taken, press A (arrow), C (circle) or D (draw)
+any time before the click that would take it.
+The picker stays open on the selection and each mark is two clicks, or a drag:
+an arrow's tail and tip, two corners of the thing to circle, where a line
+starts and ends.
+Space takes the shot, right-click or Backspace takes back the last mark.
+.PP
 One binary is the daemon, the waybar module and the command line.
 Every command that needs the daemon starts it when it is not running.
 .SH COMMANDS
@@ -33,7 +40,10 @@ Every command that needs the daemon starts it when it is not running.
 .IR secs ] " " [ \-\-json ]
 Pick a region and keep it.
 Prints the shot's path, or every field with
-.BR \-\-json .
+.BR \-\-json ,
+among them
+.BR marks :
+the arrows, circles and lines drawn on it, in its own pixels.
 .B \-\-delay
 waits before freezing the screen, to open a menu first.
 .TP
@@ -110,7 +120,7 @@ A pick also answers the portal's next ask for a minute, since Chrome asks
 twice per share.
 The portal passes
 .B \-\-allow\-token
-when the app may keep a restore token; Lineside 0.1 accepts it and never asks
+when the app may keep a restore token; Lineside accepts it and never asks
 the portal to restore a share.
 .TP
 .BR toggle " [" \-\-center ]
@@ -142,7 +152,8 @@ cancelled share.
 .SH FILES
 .TP
 .I ~/.config/lineside/config.toml
-Where shots go, the clipboard, the compatibility links, the lamp, the share
+Where shots go, the clipboard, the compatibility links, the color marks are
+drawn in, the lamp, the share
 picker, the editor, the drawer's size.
 .TP
 .I ~/.config/lineside/style.css
