@@ -139,6 +139,15 @@ the one before, for prompts and scripts that read them.
 
 ## Install
 
+**On Arch**, add [Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds#install) to your paru config once, then:
+
+```sh
+paru -Sy --pkgbuilds && paru -S lamproom-lineside-bin
+systemctl --user enable --now lineside.service
+```
+
+The package also has the unit, so skip to the keys below.
+
 Lineside is at 0.2. It runs on Hyprland: it asks Hyprland where the
 monitors and windows are, and the share picker answers
 xdg-desktop-portal-hyprland. Grab a tarball from the
