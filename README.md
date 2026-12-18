@@ -19,7 +19,7 @@
 <p align="center">
   <a href="https://github.com/Lamproom/lineside/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/lineside/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/Lamproom/lineside/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/lineside?color=88c0d0&amp;label=release" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/status-early%20(0.1)-ebcb8b" alt="Early, version 0.1">
+  <img src="https://img.shields.io/badge/status-early%20(0.2)-ebcb8b" alt="Early, version 0.2">
   <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
@@ -139,7 +139,7 @@ the one before, for prompts and scripts that read them.
 
 ## Install
 
-Lineside is at 0.1. It runs on Hyprland: it asks Hyprland where the
+Lineside is at 0.2. It runs on Hyprland: it asks Hyprland where the
 monitors and windows are, and the share picker answers
 xdg-desktop-portal-hyprland. Grab a tarball from the
 [releases](https://github.com/Lamproom/lineside/releases) (each one also
