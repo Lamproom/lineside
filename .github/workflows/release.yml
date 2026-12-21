@@ -26,16 +26,34 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          passed=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main \
-            --commit "$GITHUB_SHA" --json conclusion -q '[.[] | select(.conclusion == "success")] | length')
-          if [ "$passed" = 0 ]; then
+          set -euo pipefail
+          while :; do
+            runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main \
+              --commit "$GITHUB_SHA" --json status,conclusion)
+            if jq -e 'any(.[]; .conclusion == "success")' <<<"$runs" >/dev/null; then
+              echo "CI passed on main at $GITHUB_SHA."
+              exit 0
+            fi
+            if jq -e 'any(.[]; .status != "completed")' <<<"$runs" >/dev/null; then
+              echo "CI on $GITHUB_SHA is still running; waiting 20s..."
+              sleep 20
+              continue
+            fi
+            # If CI just failed with an unstarted job, give rerun-unstarted a moment to kick off a rerun.
+            reruns=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow rerun-unstarted.yml \
+              --json status -L 5)
+            if jq -e 'any(.[]; .status != "completed")' <<<"$reruns" >/dev/null; then
+              echo "Rerun unstarted jobs is active; waiting 20s..."
+              sleep 20
+              continue
+            fi
             echo "error: CI has not passed on main at $GITHUB_SHA; wait for it, then run this again" >&2
             exit 1
-          fi
+          done
 
   release:
     needs: check
-    uses: Lamproom/bar-anchor/.github/workflows/release.yml@v0.4.2
+    uses: Lamproom/bar-anchor/.github/workflows/release.yml@v0.4.3
     permissions:
       contents: write
     with:
