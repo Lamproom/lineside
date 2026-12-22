@@ -2,7 +2,7 @@
 //! is the question you are asking when you check a drawer against the
 //! suite's palette.
 
-use bar_anchor::palette::{Rgb, TOKENS};
+use bar_anchor::palette::{self, Rgb};
 
 pub fn hex(c: Rgb) -> String {
     format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2)
@@ -23,11 +23,12 @@ pub fn parse(s: &str) -> Option<Rgb> {
 /// off it is: 0 is an exact match. Distance is in plain RGB, which is
 /// enough to tell "this is frost" from "this is near frost".
 pub fn nearest(c: Rgb) -> (&'static str, f64) {
-    TOKENS
-        .iter()
+    palette::active()
+        .tokens()
+        .into_iter()
         .map(|(name, t)| {
             let d = |a: u8, b: u8| (a as f64 - b as f64).powi(2);
-            (*name, (d(c.0, t.0) + d(c.1, t.1) + d(c.2, t.2)).sqrt())
+            (name, (d(c.0, t.0) + d(c.1, t.1) + d(c.2, t.2)).sqrt())
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .expect("the palette has tokens")
@@ -69,7 +70,7 @@ mod tests {
     #[test]
     fn exact_near_and_far() {
         assert_eq!(hex((0x88, 0xc0, 0xd0)), "#88c0d0");
-        let frost = bar_anchor::palette::FROST;
+        let frost = bar_anchor::palette::active().frost;
         assert_eq!(nearest(frost).1, 0.0);
         assert!(describe(frost).ends_with("exact"), "{}", describe(frost));
         assert!(describe((0x8f, 0xbc, 0xbb)).contains("near "));

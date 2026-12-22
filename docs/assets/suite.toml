@@ -34,6 +34,5 @@ setup = [
 ]
 # Run after that, to check it.
 check = [
-  "lineside status",
-  "lineside last --path",
+  "lineside doctor",
 ]

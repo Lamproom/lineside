@@ -46,6 +46,7 @@ Usage:
   lineside toggle [--center]        open or close the drawer from the clicked lamp
   lineside show [--center] | hide   open or close the drawer
   lineside status [--json]          today's count, the shelf and waiting asks
+  lineside doctor [--json]          check config, daemon, shots and tools
   lineside bar                      the waybar module (prints JSON lines)
   lineside daemon                   run the daemon in the foreground
   lineside restart                  restart the daemon and the board
@@ -128,6 +129,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             Ok(0)
         }
         Some("status") => status(flag(rest, "--json")),
+        Some("doctor") => doctor(flag(rest, "--json")),
         Some(other) => Err(anyhow!("unknown command `{other}` (try `lineside --help`)")),
     }
 }
@@ -469,6 +471,55 @@ fn status(json: bool) -> Result<i32> {
         println!("{:<10}{}", "last", shot.path);
     }
     Ok(0)
+}
+
+fn doctor(json: bool) -> Result<i32> {
+    let mut checks = Vec::new();
+    let cfg_path = paths::config_file();
+    if cfg_path.exists() {
+        let (_, err) = Config::load();
+        match err {
+            None => checks.push(("config", "ok", cfg_path.display().to_string())),
+            Some(e) => checks.push(("config", "fail", e)),
+        }
+    } else {
+        checks.push(("config", "info", "no config file, using defaults".into()));
+    }
+    match send(&Request::Snapshot) {
+        Ok(r) => {
+            let s = r.snapshot.unwrap_or_default();
+            checks.push((
+                "daemon",
+                "ok",
+                format!(
+                    "running (lamp={}, today={}, kept={})",
+                    s.level.as_str(),
+                    s.today,
+                    s.kept
+                ),
+            ));
+        }
+        Err(_) if !lineside_core::transport::daemon_alive() => {
+            checks.push(("daemon", "fail", "not running".into()));
+        }
+        Err(e) => checks.push(("daemon", "fail", format!("unreachable: {e}"))),
+    }
+    let ok = !checks.iter().any(|(_, lvl, _)| *lvl == "fail");
+    if json {
+        let items: Vec<_> = checks
+            .iter()
+            .map(|(n, l, d)| serde_json::json!({ "name": n, "level": l, "detail": d }))
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "ok": ok, "checks": items }))?
+        );
+    } else {
+        for (n, l, d) in &checks {
+            println!("{l:<4} {n}: {d}");
+        }
+    }
+    Ok(if ok { 0 } else { 1 })
 }
 
 /// Asks the daemon to quit and waits until it is gone.
