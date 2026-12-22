@@ -306,7 +306,7 @@ RESET = 12.4  # the desk goes back to how the loop starts
 STILL = 6.6  # reduced motion: the drawer open on today's shots
 
 ALT = (
-    "A dark desktop under a floating waybar of frosted pills. A Firefox window shows a settings page with a new "
+    "A dark desktop under a floating Gantry bar of frosted pills. A Firefox window shows a settings page with a new "
     "toggle ringed in amber, and beside it in kitty an agent runs lineside request for the settings page with the "
     "new toggle: Lineside's camera in the bar turns amber with 1?. Super+P freezes the screen and the picker dims "
     "it, with a banner at the top that reads: An agent in plos-origins asked for: the settings page with the new "

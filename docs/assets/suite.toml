@@ -5,7 +5,7 @@
 name = "Lineside"
 repo = "https://github.com/Lamproom/lineside"
 language = "Rust"
-# Its module in packages/waybar/.config/waybar/config.jsonc.
+# Its lamp in Gantry's suite layout.
 module = "custom/lineside"
 # "Lineside for <purpose>" in the README's list of the suite.
 purpose = "screenshots"
