@@ -167,7 +167,8 @@ fn snapshot(st: &State) -> Snapshot {
 /// lets the clock see the lamp's next change.
 fn refresh(d: &Shared, st: &mut State) {
     let snap = snapshot(st);
-    let line = serde_json::to_string(&lineside_core::bar::line(&snap)).unwrap_or_default();
+    let line =
+        serde_json::to_string(&lineside_core::bar::line(&snap, &st.cfg.bar)).unwrap_or_default();
     if line != st.last_bar {
         broadcast(&mut st.bars, &line);
         st.last_bar = line;
@@ -255,8 +256,9 @@ fn subscribe(d: &Shared, kind: SubKind, w: Stream) -> Option<u64> {
             ok.then(|| st.boards.push(sub))?;
         }
         SubKind::Bar => {
-            let line = serde_json::to_string(&lineside_core::bar::line(&snapshot(&st)))
-                .unwrap_or_default();
+            let line =
+                serde_json::to_string(&lineside_core::bar::line(&snapshot(&st), &st.cfg.bar))
+                    .unwrap_or_default();
             sub.send(&line).then(|| st.bars.push(sub))?;
         }
     }

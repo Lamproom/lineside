@@ -153,12 +153,15 @@ pub struct EditConfig {
 pub struct BarConfig {
     /// The layer-shell namespace of the bar surface, used to find its edge.
     pub namespace: String,
+    /// Show today's shot count (or pending ask count) beside the camera glyph.
+    pub show_count: bool,
 }
 
 impl Default for BarConfig {
     fn default() -> Self {
         BarConfig {
             namespace: "waybar".into(),
+            show_count: true,
         }
     }
 }

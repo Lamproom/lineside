@@ -143,7 +143,8 @@ records it as `asked`.
 | amber | an ask waits | `amber` | the camera and `N?` |
 
 `picking` is added while the picker is open, and `offline` is the class
-when no daemon answers. The tooltip says today's count, the shelf's size
+when no daemon answers. With `[bar] show_count = false`, only the camera
+glyph is shown. The tooltip says today's count, the shelf's size
 and where asks came from, never a title.
 
 ## The share picker
@@ -186,7 +187,7 @@ Events to the board: `Snapshot`, `Show {anchor}`, `Toggle {anchor}`,
 has them. `packaging/examples/config.toml` is every key with its default:
 `[shots] dir, clipboard`, `[shim] enabled, dir`, `[marks] color`,
 `[lamp] fresh_minutes`,
-`[share] ask, monitor, remember_secs`, `[edit] command`, `[bar] namespace`,
+`[share] ask, monitor, remember_secs`, `[edit] command`, `[bar] namespace, show_count`,
 `[drawer] width, max_height, gap`, `[theme] font`.
 
 ## After 0.1

@@ -39,6 +39,8 @@ remember_secs = 60
 [bar]
 # The bar's layer-shell namespace, to find the edge it sits on.
 namespace = "waybar"
+# Show today's shot count (or pending ask count) beside the camera glyph.
+show_count = true
 
 [drawer]
 width = 460.0

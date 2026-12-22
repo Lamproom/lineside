@@ -22,12 +22,16 @@ pub struct BarLine {
 /// A camera.
 pub const CAMERA: &str = "\u{f0100}";
 
-pub fn line(s: &Snapshot) -> BarLine {
-    let text = match (s.asks.len(), s.today) {
-        (0, 0) => CAMERA.to_string(),
-        (0, n) => format!("{CAMERA} {n}"),
-        // While an agent waits, the count is of the agents.
-        (n, _) => format!("{CAMERA} {n}?"),
+pub fn line(s: &Snapshot, cfg: &crate::config::BarConfig) -> BarLine {
+    let text = if !cfg.show_count {
+        CAMERA.to_string()
+    } else {
+        match (s.asks.len(), s.today) {
+            (0, 0) => CAMERA.to_string(),
+            (0, n) => format!("{CAMERA} {n}"),
+            // While an agent waits, the count is of the agents.
+            (n, _) => format!("{CAMERA} {n}?"),
+        }
     };
     let mut class = vec![s.level.as_str().to_string()];
     if s.picking {
@@ -97,7 +101,7 @@ mod tests {
 
     #[test]
     fn quiet() {
-        let l = line(&Snapshot::default());
+        let l = line(&Snapshot::default(), &crate::config::BarConfig::default());
         assert_eq!(l.text, CAMERA);
         assert_eq!(l.class, vec!["quiet"]);
         assert_eq!(l.tooltip, "Lineside \u{b7} 0 today \u{b7} 0 kept");
@@ -105,6 +109,11 @@ mod tests {
 
     #[test]
     fn counts_and_asks() {
+        let cfg = crate::config::BarConfig::default();
+        let hidden = crate::config::BarConfig {
+            show_count: false,
+            ..cfg.clone()
+        };
         let mut s = Snapshot {
             level: Level::Frost,
             today: 4,
@@ -117,11 +126,12 @@ mod tests {
             }],
             ..Default::default()
         };
-        let l = line(&s);
+        let l = line(&s, &cfg);
         assert_eq!(l.text, format!("{CAMERA} 4"));
         assert_eq!(l.class, vec!["frost"]);
         assert!(l.tooltip.contains("Last: kitty at"));
         assert!(!l.tooltip.contains("secret"));
+        assert_eq!(line(&s, &hidden).text, CAMERA);
         s.level = Level::Amber;
         s.picking = true;
         s.asks = vec![Ask {
@@ -129,10 +139,11 @@ mod tests {
             cwd: "/home/n/Sites/a<b".into(),
             ..Default::default()
         }];
-        let l = line(&s);
+        let l = line(&s, &cfg);
         assert_eq!(l.text, format!("{CAMERA} 1?"));
         assert_eq!(l.class, vec!["amber", "picking"]);
         assert!(l.tooltip.contains("An agent in a&lt;b asked"));
         assert!(!l.tooltip.contains("private"));
+        assert_eq!(line(&s, &hidden).text, CAMERA);
     }
 }
