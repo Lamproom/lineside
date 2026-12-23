@@ -22,3 +22,18 @@
 .shot .name { font-size: 12px; }
 .shot .sub { font-size: 10.5px; font-feature-settings: "tnum"; }
 .shot .actions button { font-size: 10.5px; padding: 1px 7px; min-height: 0; }
+
+/* ---- bar-anchor v0.7.0 scale presets ---- */
+window.drawer.scale-comfort .count { font-size: 12.5px; }
+window.drawer.scale-comfort .ask .name { font-size: 15px; }
+window.drawer.scale-comfort .ask .what,
+window.drawer.scale-comfort .shot .name { font-size: 14px; }
+window.drawer.scale-comfort .shot .sub,
+window.drawer.scale-comfort .shot .actions button { font-size: 12px; }
+
+window.drawer.scale-large .count { font-size: 13.5px; }
+window.drawer.scale-large .ask .name { font-size: 16px; }
+window.drawer.scale-large .ask .what,
+window.drawer.scale-large .shot .name { font-size: 15px; }
+window.drawer.scale-large .shot .sub,
+window.drawer.scale-large .shot .actions button { font-size: 13px; }
