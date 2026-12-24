@@ -10,6 +10,10 @@
   <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating Gantry bar of frosted pills. A Firefox window shows a settings page with a new toggle ringed in amber, and beside it in kitty an agent runs lineside request for the settings page with the new toggle: Lineside's camera in the bar turns amber with 1?. Super+P freezes the screen and the picker dims it, with a banner at the top that reads: An agent in plos-origins asked for: the settings page with the new toggle, then Region, Window and Monitor, the letters A Arrow, C Circle and D Draw, and click one corner, then the other. One click on the panel's top left corner marks it in amber; a second click on its bottom right takes it in a frost frame. The picker closes, kitty prints the shot's path, and the camera turns frost with 4. A click on the camera opens the Lineside drawer out of it: 4 today and 731 kept, tabs for Today, This week and Shelf, and today's shots two to a row as thumbnails, each with its app and what it shows (Firefox, Settings, sent to plos-origins; kitty; Chrome, Switchyard history; Godot, detour-33) and Copy, Path and Edit buttons. A click on This week shows two more from Monday, and a click outside closes the drawer.">
 </p>
 
+<!-- docs -->
+<p align="center"><a href="https://lamproom.github.io/lineside/"><b>Docs</b></a>: setup, every command and every config key, on one page.</p>
+<!-- /docs -->
+
 <p align="center">
   <b>Screenshots that know what they are of.</b><br>
   Freeze the screen, take a region in two clicks, and find it again by the app it shows.<br>
