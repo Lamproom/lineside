@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "lineside"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bar-anchor",
@@ -663,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "lineside-board"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "async-channel",
  "bar-anchor",
@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "lineside-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bar-anchor",
