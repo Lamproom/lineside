@@ -47,6 +47,7 @@ _lineside() {
             _arguments \
                 '--since[only this recent, such as 2h]:span:(30m 2h 1d 1w)' \
                 '--app[only this app]:app:_lineside_apps' \
+                '--text[only shots showing these words]:words:' \
                 '--limit[at most this many]:count:' \
                 $json
             ;;

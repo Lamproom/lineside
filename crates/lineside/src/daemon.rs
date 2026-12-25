@@ -69,6 +69,8 @@ pub struct Daemon {
     state: Mutex<State>,
     /// Wakes the clock thread when the lamp's next change moves.
     cv: Condvar,
+    /// Wakes the text reader: a new shot, or shots that joined the shelf.
+    reader: Condvar,
     /// Starts `lineside-board`; off in tests (`LINESIDE_NO_BOARD=1`).
     board: bool,
 }
@@ -597,6 +599,7 @@ fn keep(
     // The board redraws with the thumbnail in place.
     let mut st = d.lock();
     refresh(d, &mut st);
+    d.reader.notify_all();
     Ok(shot)
 }
 
@@ -940,6 +943,56 @@ fn clock(d: Shared) {
 }
 
 /// `lineside daemon`.
+/// Reads the text in shots that have none yet, newest first, one at a time
+/// at the lowest priority: a new shot within seconds, the rest of the shelf
+/// when the machine has nothing better to do.
+fn read_texts(d: Shared) {
+    // How long to wait before looking again when there is nothing to read
+    // (shots that join from the folder do not wake it), and after
+    // tesseract could not be run.
+    const IDLE: Duration = Duration::from_secs(600);
+    const MISSING: Duration = Duration::from_secs(3600);
+    loop {
+        let next = {
+            let st = d.lock();
+            if st.cfg.shots.read_text {
+                st.store.unread_text().unwrap_or_else(|e| {
+                    eprintln!("lineside: text: {e:#}");
+                    None
+                })
+            } else {
+                None
+            }
+        };
+        let Some((id, path)) = next else {
+            let st = d.lock();
+            let _ = d.reader.wait_timeout(st, IDLE);
+            continue;
+        };
+        let text = match frame::load_png(std::path::Path::new(&path)) {
+            Ok(img) => match crate::ocr::read(&img, true) {
+                Ok(t) => t,
+                Err(e) if crate::ocr::missing(&e) => {
+                    eprintln!("lineside: not reading text in shots: {e:#}");
+                    let st = d.lock();
+                    let _ = d.reader.wait_timeout(st, MISSING);
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("lineside: text of {}: {e:#}", paths::tilde(std::path::Path::new(&path)));
+                    String::new()
+                }
+            },
+            // Gone or not a PNG we read: nothing to find in it.
+            Err(_) => String::new(),
+        };
+        if let Err(e) = d.lock().store.set_text(id, &text) {
+            eprintln!("lineside: text: {e:#}");
+            std::thread::sleep(IDLE);
+        }
+    }
+}
+
 pub fn run() -> Result<i32> {
     let (cfg, cfg_error) = Config::load();
     if let Some(e) = cfg_error {
@@ -985,6 +1038,7 @@ pub fn run() -> Result<i32> {
             share: Memory::default(),
         }),
         cv: Condvar::new(),
+        reader: Condvar::new(),
         board,
     });
     let listener = Listener::bind_locked(lock)?;
@@ -997,6 +1051,10 @@ pub fn run() -> Result<i32> {
     {
         let d = d.clone();
         std::thread::spawn(move || clock(d));
+    }
+    {
+        let d = d.clone();
+        std::thread::spawn(move || read_texts(d));
     }
     // The picker needs the board; start it now inside a Wayland session,
     // so the first Super+P does not wait for GTK.

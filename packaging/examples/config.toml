@@ -10,6 +10,10 @@ clipboard = true
 # Apps asked to hide their popups and now-playing title while the frame is
 # taken (Telegraph, Tannoy). An empty list takes the desk as it is.
 hide = ["telegraph", "tannoy"]
+# Read the text in every shot (tesseract, in the background at the lowest
+# priority), so the drawer's search and `lineside ls --text` find shots by
+# what they show.
+read_text = true
 
 [shim]
 # Keep current.png (the newest shot) and last.png (the one before) as links

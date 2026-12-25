@@ -24,7 +24,7 @@ _lineside() {
         colour | color) COMPREPLY=($(compgen -W "--notify" -- "$cur")) ;;
         text) COMPREPLY=($(compgen -W "--active --focused --notify" -- "$cur")) ;;
         last) COMPREPLY=($(compgen -W "--path --json" -- "$cur")) ;;
-        ls | list) COMPREPLY=($(compgen -W "--since --app --limit --json" -- "$cur")) ;;
+        ls | list) COMPREPLY=($(compgen -W "--since --app --text --limit --json" -- "$cur")) ;;
         request) COMPREPLY=($(compgen -W "--timeout --json" -- "$cur")) ;;
         pick) COMPREPLY=($(compgen -W "--mode --prompt --json" -- "$cur")) ;;
         share-pick) COMPREPLY=($(compgen -W "--allow-token" -- "$cur")) ;;

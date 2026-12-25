@@ -32,6 +32,10 @@ pub struct ShotsConfig {
     /// (`hide_for_capture` on `$XDG_RUNTIME_DIR/<app>/<app>.sock`). Empty
     /// turns clean capture off.
     pub hide: Vec<String>,
+    /// Read the text in every shot with tesseract, in the background at the
+    /// lowest priority, so the drawer's search and `ls --text` find shots by
+    /// what they show.
+    pub read_text: bool,
 }
 
 impl Default for ShotsConfig {
@@ -40,6 +44,7 @@ impl Default for ShotsConfig {
             dir: "~/Pictures/Screenshots".into(),
             clipboard: true,
             hide: vec!["telegraph".into(), "tannoy".into()],
+            read_text: true,
         }
     }
 }

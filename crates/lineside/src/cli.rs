@@ -33,9 +33,10 @@ Usage:
                                     what was copied
   lineside last [N] [--path | --json]
                                     the Nth newest shot (1, the default, is the last)
-  lineside ls [--since SPAN] [--app NAME] [--limit N] [--json]
+  lineside ls [--since SPAN] [--app NAME] [--text WORDS] [--limit N] [--json]
                                     the shelf, newest first; SPAN is 45s, 30m, 2h,
-                                    1d or 2w
+                                    1d or 2w; WORDS must each be in a shot's text
+                                    (read by tesseract), title or app
   lineside request WHAT [--timeout SPAN] [--json]
                                     ask for a shot and wait: the lamp turns amber,
                                     the next shot (or one sent from the drawer)
@@ -374,15 +375,29 @@ fn ls(args: &[String]) -> Result<i32> {
     let q = Query {
         since,
         app: option(args, "--app")?.map(String::from),
+        text: option(args, "--text")?.map(String::from),
         limit,
     };
-    let shots = match open_store()? {
+    let store = open_store()?;
+    let shots = match &store {
         Some(s) => s.query(&q)?,
         None => vec![],
     };
     let mut out = std::io::stdout().lock();
     if json {
-        let list: Vec<serde_json::Value> = shots.iter().map(shot_json).collect();
+        let list: Vec<serde_json::Value> = shots
+            .iter()
+            .map(|s| {
+                let mut v = shot_json(s);
+                // A search says what each shot reads, so the match can be seen.
+                if q.text.is_some()
+                    && let Some(t) = store.as_ref().and_then(|st| st.text(s.id).ok().flatten())
+                {
+                    v["text"] = t.into();
+                }
+                v
+            })
+            .collect();
         writeln!(out, "{}", serde_json::to_string_pretty(&list)?)?;
         return Ok(0);
     }
@@ -565,6 +580,28 @@ fn doctor(json: bool) -> Result<i32> {
             checks.push(("daemon", "fail", "not running".into()));
         }
         Err(e) => checks.push(("daemon", "fail", format!("unreachable: {e}"))),
+    }
+    match open_store() {
+        Ok(Some(store)) => {
+            let (read, all) = store.read_count().unwrap_or((0, 0));
+            let tool = std::process::Command::new("tesseract")
+                .arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            checks.push(if tool {
+                ("text", "ok", format!("read in {read} of {all} shots"))
+            } else {
+                (
+                    "text",
+                    "info",
+                    "tesseract is not installed: no text search, no lineside text".into(),
+                )
+            });
+        }
+        Ok(None) => {}
+        Err(e) => checks.push(("shelf", "fail", format!("{e:#}"))),
     }
     let ok = !checks.iter().any(|(_, lvl, _)| *lvl == "fail");
     if json {
@@ -767,6 +804,10 @@ mod tests {
         let a = words(&["--app", "godot", "--since=2h", "--json"]);
         assert_eq!(option(&a, "--app").unwrap(), Some("godot"));
         assert_eq!(option(&a, "--since").unwrap(), Some("2h"));
+        assert_eq!(
+            option(&words(&["--text", "cargo test"]), "--text").unwrap(),
+            Some("cargo test")
+        );
         assert_eq!(option(&a, "--limit").unwrap(), None);
         assert!(flag(&a, "--json"));
         assert!(option(&words(&["--app"]), "--app").is_err());
@@ -822,6 +863,7 @@ mod tests {
             "--path",
             "--since",
             "--app",
+            "--text",
             "--limit",
             "--timeout",
             "--mode",

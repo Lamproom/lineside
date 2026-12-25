@@ -33,6 +33,7 @@ complete -c lineside -n "__fish_seen_subcommand_from text" -l notify -d 'say wha
 complete -c lineside -n "__fish_seen_subcommand_from last" -l path -d 'print only the path'
 complete -c lineside -n "__fish_seen_subcommand_from ls list" -l since -x -a "30m 2h 1d 1w" -d 'only this recent'
 complete -c lineside -n "__fish_seen_subcommand_from ls list" -l app -x -a "(__lineside_apps)" -d 'only this app'
+complete -c lineside -n "__fish_seen_subcommand_from ls list" -l text -x -d 'only shots showing these words'
 complete -c lineside -n "__fish_seen_subcommand_from ls list" -l limit -x -d 'at most this many'
 complete -c lineside -n "__fish_seen_subcommand_from request" -l timeout -x -a "30m 2h 1d" -d 'give up after this long'
 complete -c lineside -n "__fish_seen_subcommand_from pick" -l mode -x -a "region window monitor" -d 'what to pick'

@@ -12,6 +12,9 @@ pub struct Store {
     conn: Connection,
     /// What a listing selects.
     columns: String,
+    /// The index has the `text` column (a daemon from before 0.5 never
+    /// added it; the CLI may be newer).
+    has_text: bool,
 }
 
 /// Which shots a listing wants, newest first.
@@ -21,6 +24,8 @@ pub struct Query {
     pub since: Option<u64>,
     /// The app's class or short name, any case, part of it.
     pub app: Option<String>,
+    /// Words that must each be in the shot's text, title or app, any case.
+    pub text: Option<String>,
     pub limit: usize,
 }
 
@@ -48,13 +53,26 @@ CREATE INDEX IF NOT EXISTS shots_at ON shots(at);
 
 const COLUMNS: &str = "id, path, at, width, height, mode, app, title, workspace, monitor, cwd, repo, git_commit, windows, asked";
 
-fn has_marks(conn: &Connection) -> Result<bool> {
+fn has_column(conn: &Connection, name: &str) -> Result<bool> {
     let n: i64 = conn.query_row(
-        "SELECT count(*) FROM pragma_table_info('shots') WHERE name = 'marks'",
-        [],
+        "SELECT count(*) FROM pragma_table_info('shots') WHERE name = ?1",
+        params![name],
         |r| r.get(0),
     )?;
     Ok(n > 0)
+}
+
+/// `%word%` for LIKE, with LIKE's own characters taken literally.
+fn like(word: &str) -> String {
+    let mut s = String::from("%");
+    for c in word.to_lowercase().chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            s.push('\\');
+        }
+        s.push(c);
+    }
+    s.push('%');
+    s
 }
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Shot> {
@@ -89,13 +107,18 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(3))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
-        // An index from before 0.2 has no marks.
-        if !has_marks(&conn)? {
+        // An index from before 0.2 has no marks, one from before 0.5 no
+        // text (NULL: not read yet).
+        if !has_column(&conn, "marks")? {
             conn.execute_batch("ALTER TABLE shots ADD COLUMN marks TEXT NOT NULL DEFAULT '[]'")?;
+        }
+        if !has_column(&conn, "text")? {
+            conn.execute_batch("ALTER TABLE shots ADD COLUMN text TEXT")?;
         }
         Ok(Store {
             conn,
             columns: format!("{COLUMNS}, marks"),
+            has_text: true,
         })
     }
 
@@ -108,10 +131,16 @@ impl Store {
             .with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(3))?;
         // The CLI can be newer than the daemon that last opened it.
-        let marks = if has_marks(&conn)? { "marks" } else { "'[]'" };
+        let marks = if has_column(&conn, "marks")? {
+            "marks"
+        } else {
+            "'[]'"
+        };
+        let has_text = has_column(&conn, "text")?;
         Ok(Some(Store {
             conn,
             columns: format!("{COLUMNS}, {marks}"),
+            has_text,
         }))
     }
 
@@ -169,25 +198,83 @@ impl Store {
     }
 
     pub fn query(&self, q: &Query) -> Result<Vec<Shot>> {
-        let mut sql = format!("SELECT {} FROM shots WHERE at >= ?1", self.columns);
-        if q.app.is_some() {
-            sql.push_str(" AND lower(app) LIKE ?2");
+        let mut sql = format!("SELECT {} FROM shots WHERE at >= ?", self.columns);
+        let mut args: Vec<rusqlite::types::Value> = vec![(q.since.unwrap_or(0) as i64).into()];
+        if let Some(app) = &q.app {
+            sql.push_str(" AND lower(app) LIKE ?");
+            args.push(format!("%{}%", app.to_lowercase()).into());
+        }
+        let text = if self.has_text {
+            "lower(coalesce(text, '')) LIKE ? ESCAPE '\\' OR "
+        } else {
+            ""
+        };
+        for word in q.text.iter().flat_map(|t| t.split_whitespace()) {
+            sql.push_str(&format!(
+                " AND ({text}lower(title) LIKE ? ESCAPE '\\' OR lower(app) LIKE ? ESCAPE '\\')"
+            ));
+            let n = if self.has_text { 3 } else { 2 };
+            for _ in 0..n {
+                args.push(like(word).into());
+            }
         }
         sql.push_str(" ORDER BY at DESC, id DESC LIMIT ");
         sql.push_str(&q.limit.max(1).to_string());
         let mut st = self.conn.prepare(&sql)?;
-        let since = q.since.unwrap_or(0) as i64;
-        let rows = match &q.app {
-            Some(app) => {
-                let like = format!("%{}%", app.to_lowercase());
-                st.query_map(params![since, like], row)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-            }
-            None => st
-                .query_map(params![since], row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?,
-        };
+        let rows = st
+            .query_map(rusqlite::params_from_iter(args), row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// The newest shot whose text has not been read yet, with its path.
+    pub fn unread_text(&self) -> Result<Option<(u64, String)>> {
+        if !self.has_text {
+            return Ok(None);
+        }
+        let mut st = self.conn.prepare_cached(
+            "SELECT id, path FROM shots WHERE text IS NULL ORDER BY at DESC, id DESC LIMIT 1",
+        )?;
+        let mut rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// Records the text read out of a shot (empty: it has none).
+    pub fn set_text(&self, id: u64, text: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE shots SET text = ?1 WHERE id = ?2",
+            params![text, id as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The text read out of a shot, `None` while it has not been read.
+    pub fn text(&self, id: u64) -> Result<Option<String>> {
+        if !self.has_text {
+            return Ok(None);
+        }
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT text FROM shots WHERE id = ?1",
+                params![id as i64],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap_or(None))
+    }
+
+    /// Shots whose text is read, and all of them.
+    pub fn read_count(&self) -> Result<(u64, u64)> {
+        let all = self.count()?;
+        if !self.has_text {
+            return Ok((0, all));
+        }
+        let read: i64 =
+            self.conn
+                .query_row("SELECT count(*) FROM shots WHERE text IS NOT NULL", [], |r| {
+                    r.get(0)
+                })?;
+        Ok((read as u64, all))
     }
 
     pub fn count_since(&self, since: u64) -> Result<u32> {
@@ -288,6 +375,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn text_is_read_newest_first_and_searched() {
+        let d = tmp("text");
+        let s = Store::open(&d.join("shelf.db")).unwrap();
+        for (i, (app, title)) in [("kitty", "make test"), ("Slack", "general"), ("kitty", "nvim")]
+            .iter()
+            .enumerate()
+        {
+            s.insert(&Shot {
+                path: d.join(format!("{i}.png")).display().to_string(),
+                at: 1000 + i as u64,
+                app: app.to_string(),
+                title: title.to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        assert_eq!(s.read_count().unwrap(), (0, 3));
+        assert_eq!(s.text(3).unwrap(), None);
+        // Newest first, so a new shot is read before the backlog.
+        let (id, _) = s.unread_text().unwrap().unwrap();
+        assert_eq!(id, 3);
+        s.set_text(3, "error[E0308]: mismatched types\n100% done").unwrap();
+        assert_eq!(s.unread_text().unwrap().unwrap().0, 2);
+        s.set_text(2, "").unwrap();
+        s.set_text(1, "test result: ok. 12 passed").unwrap();
+        assert!(s.unread_text().unwrap().is_none());
+        assert_eq!(s.read_count().unwrap(), (3, 3));
+        assert_eq!(s.text(2).unwrap().as_deref(), Some(""));
+
+        let find = |text: &str| -> Vec<u64> {
+            s.query(&Query {
+                text: Some(text.into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap()
+            .iter()
+            .map(|x| x.id)
+            .collect()
+        };
+        assert_eq!(find("MISMATCHED"), [3]);
+        // Every word, anywhere: the text, the title or the app.
+        assert_eq!(find("passed make"), [1]);
+        assert_eq!(find("kitty"), [3, 1]);
+        assert_eq!(find("slack general"), [2]);
+        assert!(find("passed nvim").is_empty());
+        // LIKE's own characters are only themselves.
+        assert_eq!(find("100%"), [3]);
+        assert!(find("1_0").is_empty());
+        assert_eq!(find("  "), [3, 2, 1]);
+
+        // An index the daemon has not upgraded is still searched by title.
+        drop(s);
+        let conn = Connection::open(d.join("old.db")).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO shots (path, at, app, title) VALUES ('/x.png', 1, 'kitty', 'make test')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let old = Store::open_read(&d.join("old.db")).unwrap().unwrap();
+        let q = Query {
+            text: Some("make".into()),
+            limit: 5,
+            ..Default::default()
+        };
+        assert_eq!(old.query(&q).unwrap().len(), 1);
+        assert!(old.unread_text().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

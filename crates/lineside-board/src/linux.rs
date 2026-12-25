@@ -14,7 +14,8 @@ pub fn main() -> glib::ExitCode {
         return glib::ExitCode::SUCCESS;
     }
     let app = boot::application("io.github.nathanielinman.Lineside");
-    // `--shot <png> <snapshot.json> [today|week|shelf]`: draws the drawer
+    // `--shot <png> <snapshot.json> [today|week|shelf] [search words]`
+    // (the search reads the shelf index under LINESIDE_STATE_DIR): draws the drawer
     // for a saved snapshot into a PNG and exits, in a plain window, without
     // the daemon.
     let args: Vec<String> = std::env::args().collect();
@@ -56,6 +57,9 @@ pub fn main() -> glib::ExitCode {
             board.load(snap);
             board.set_view(View::parse(what).unwrap_or(View::Today));
             board.show(None);
+            if let Some(words) = a.get(3) {
+                board.search_for(words);
+            }
             board.shoot(out.into(), app.clone());
             let keep = board.clone();
             boot::run_loop(rx, (), move |msg| keep.handle(msg));

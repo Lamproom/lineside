@@ -46,6 +46,11 @@ pub enum Msg {
         kept: u64,
         shots: Vec<Shot>,
     },
+    /// The shots a search finds, read off the GTK thread.
+    Found {
+        query: String,
+        shots: Vec<Shot>,
+    },
 }
 
 /// Lineside's own widgets, over bar-anchor's look.
@@ -108,6 +113,11 @@ pub struct Board {
     asks: gtk::Box,
     tabs: Tabs<View>,
     view: Cell<View>,
+    search: gtk::SearchEntry,
+    /// The search typed, trimmed; empty shows the tab.
+    query: RefCell<String>,
+    /// What the last search found, and the search it answers.
+    found: RefCell<(String, Vec<Shot>)>,
     count: gtk::Label,
     take: gtk::Button,
     scroll: gtk::ScrolledWindow,
@@ -180,6 +190,12 @@ impl Board {
         let tabs = Tabs::new(&items, false);
         tabs.select(View::Today);
 
+        let search = gtk::SearchEntry::new();
+        search.set_placeholder_text(Some("Search the shelf by the words in shots"));
+        search.add_css_class("search");
+        search.set_hexpand(true);
+        search.update_property(&[gtk::accessible::Property::Label("Search")]);
+
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let count = label("", &["dim", "count"]);
         count.set_hexpand(true);
@@ -213,7 +229,7 @@ impl Board {
             ("p", "path"),
             ("e", "edit"),
             ("o", "open"),
-            ("t", "take"),
+            ("/", "search"),
             ("Esc", ""),
         ]);
 
@@ -223,6 +239,7 @@ impl Board {
         panel.append(notice.widget());
         panel.append(&asks);
         panel.append(tabs.widget());
+        panel.append(&search);
         panel.append(&line);
         panel.append(&scroll);
         panel.append(footer.widget());
@@ -262,6 +279,9 @@ impl Board {
             asks,
             tabs,
             view: Cell::new(View::Today),
+            search,
+            query: RefCell::new(String::new()),
+            found: RefCell::new((String::new(), vec![])),
             count,
             take,
             scroll,
@@ -285,6 +305,28 @@ impl Board {
         self.tabs.connect_selected(move |v| {
             if let Some(b) = w.upgrade() {
                 b.set_view(v);
+            }
+        });
+        let w = Rc::downgrade(self);
+        self.search.connect_search_changed(move |e| {
+            if let Some(b) = w.upgrade() {
+                b.set_query(e.text().trim().to_string());
+            }
+        });
+        let w = Rc::downgrade(self);
+        self.search.connect_stop_search(move |e| {
+            e.set_text("");
+            if let Some(b) = w.upgrade() {
+                GtkWindowExt::set_focus(b.drawer.window(), None::<&gtk::Widget>);
+            }
+        });
+        // Enter in the search copies the first shot it found.
+        let w = Rc::downgrade(self);
+        self.search.connect_activate(move |_| {
+            if let Some(b) = w.upgrade()
+                && let Some(s) = b.selected_shot()
+            {
+                b.copy(&s);
             }
         });
         let w = Rc::downgrade(self);
@@ -343,6 +385,13 @@ impl Board {
                 self.queued.borrow_mut().remove(&id);
                 if let Some(t) = self.tiles.borrow().iter().find(|t| t.id == id) {
                     t.pic.set_filename(Some(&path));
+                }
+            }
+            Msg::Found { query, shots } => {
+                if query == *self.query.borrow() {
+                    *self.found.borrow_mut() = (query, shots);
+                    self.selected.set(None);
+                    self.render();
                 }
             }
             Msg::Shelf { kept, shots } => {
@@ -416,8 +465,56 @@ impl Board {
         self.render();
     }
 
-    /// The shots the current view shows, newest first.
+    /// A new search: the whole shelf is read for it off the GTK thread.
+    fn set_query(self: &Rc<Self>, query: String) {
+        if *self.query.borrow() == query {
+            return;
+        }
+        *self.query.borrow_mut() = query.clone();
+        self.selected.set(None);
+        self.scroll.vadjustment().set_value(0.0);
+        if query.is_empty() {
+            self.render();
+            return;
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let shots =
+                match lineside_core::store::Store::open_read(&lineside_core::paths::db_file()) {
+                    Ok(Some(store)) => store
+                        .query(&lineside_core::store::Query {
+                            text: Some(query.clone()),
+                            limit: SHELF_ROWS,
+                            ..Default::default()
+                        })
+                        .unwrap_or_default(),
+                    _ => vec![],
+                };
+            let _ = tx.send_blocking(Msg::Found { query, shots });
+        });
+    }
+
+    /// Types `words` into the search, for screenshots.
+    pub fn search_for(&self, words: &str) {
+        self.search.set_text(words);
+    }
+
+    fn search_active(&self) -> bool {
+        self.search.has_focus() || !self.search.text().is_empty()
+    }
+
+    /// The shots the current view shows, newest first: a search's, while
+    /// one is typed.
     fn shown(&self) -> Vec<Shot> {
+        let query = self.query.borrow().clone();
+        if !query.is_empty() {
+            let found = self.found.borrow();
+            return if found.0 == query {
+                found.1.clone()
+            } else {
+                vec![]
+            };
+        }
         let snap = self.snap.borrow();
         let Some(s) = snap.as_ref() else {
             return vec![];
@@ -482,13 +579,23 @@ impl Board {
         self.tabs
             .set_badge(View::Today, (today > 0).then_some(today), false);
         let shown = self.shown();
+        let query = self.query.borrow().clone();
+        let searched = !query.is_empty() && self.found.borrow().0 == query;
+        let quoted = format!("\u{201c}{query}\u{201d}");
         self.count.set_text(&match (self.view.get(), shown.len()) {
+            (_, 0) if searched => format!("No shot shows {quoted}"),
+            (_, 0) if !query.is_empty() => "Searching\u{2026}".into(),
+            (_, 1) if searched => format!("1 shot shows {quoted}"),
+            (_, n) if searched && n >= SHELF_ROWS => {
+                format!("The newest {n} shots showing {quoted}")
+            }
+            (_, n) if searched => format!("{n} shots show {quoted}"),
             (_, 0) => String::new(),
             (View::Shelf, n) if (n as u64) < s.kept => format!("The newest {n} of {}", s.kept),
             (_, 1) => "1 shot".into(),
             (_, n) => format!("{n} shots"),
         });
-        let mut sig = format!("{:?}|{}|", self.view.get(), s.asks.len());
+        let mut sig = format!("{:?}|{}|{}|", self.view.get(), s.asks.len(), query);
         for x in &shown {
             sig.push_str(&format!("{}:{}:{:?},", x.id, x.at, x.asked));
         }
@@ -825,8 +932,8 @@ impl Board {
     fn nav_keys(&self) -> NavKeys {
         NavKeys {
             tabs: View::ALL.len(),
-            filter: false,
-            nested: false,
+            filter: true,
+            nested: self.search_active(),
             typing: false,
         }
     }
@@ -834,6 +941,10 @@ impl Board {
     fn key(self: &Rc<Self>, press: Press) -> glib::Propagation {
         if let Some(nav) = press.nav(self.nav_keys()) {
             match nav {
+                Nav::Back if self.search_active() => {
+                    self.search.set_text("");
+                    GtkWindowExt::set_focus(self.drawer.window(), None::<&gtk::Widget>);
+                }
                 Nav::Close | Nav::Back => {
                     self.drawer.close(Close::Escape);
                 }
@@ -848,9 +959,20 @@ impl Board {
                         self.set_view(v);
                     }
                 }
-                Nav::Filter => {}
+                Nav::Filter => {
+                    self.search.grab_focus();
+                }
             }
             return glib::Propagation::Stop;
+        }
+        // Typing in the search: letters are words, Down goes to the shots.
+        if press.in_entry {
+            if press.key == gdk::Key::Down {
+                GtkWindowExt::set_focus(self.drawer.window(), None::<&gtk::Widget>);
+                self.step(0);
+                return glib::Propagation::Stop;
+            }
+            return glib::Propagation::Proceed;
         }
         let shot = || self.selected_shot();
         match press.key {

@@ -142,6 +142,22 @@ the index with the folder: PNGs it doesn't know join as mode `file` with
 their modification time, and rows whose file is gone are dropped. Lineside
 never deletes or renames a file you made.
 
+Each shot's text is read once, in the background: a thread in the daemon
+takes the newest shot whose `text` is NULL, runs `nice -n 19 tesseract`
+over it (one thread, prepared as in Text above) and stores what it read
+(empty for none, or for a file it cannot read). A new shot wakes it, so it
+is searchable within seconds; the rest of the shelf, and shots that join
+from the folder, follow when nothing else is waiting, and it looks again
+every 10 minutes. Without tesseract it says so once an hour and reads
+nothing. `[shots] read_text = false` turns it off; `lineside doctor` says
+how many shots are read.
+
+A search (the drawer's box, `/` to focus it, and `lineside ls --text`)
+keeps shots where every word, any case, is in the text, the title or the
+app, newest first, across the whole shelf. The drawer reads it off the GTK
+thread; Enter in the box copies the first shot found, Down goes to the
+shots, Esc clears it.
+
 Thumbnails (480 by 270, cover) are made by the board on a thread of its own
 into `~/.cache/lineside/thumbs/<id>.png` and remade when the shot is newer.
 
@@ -212,7 +228,7 @@ Events to the board: `Snapshot`, `Show {anchor}`, `Toggle {anchor}`,
 
 `~/.config/lineside/config.toml`, unknown keys refused with the line that
 has them. `packaging/examples/config.toml` is every key with its default:
-`[shots] dir, clipboard, hide`, `[shim] enabled, dir`, `[marks] color`,
+`[shots] dir, clipboard, hide, read_text`, `[shim] enabled, dir`, `[marks] color`,
 `[lamp] fresh_minutes`,
 `[share] ask, monitor, remember_secs, restore`, `[edit] command`, `[bar] namespace, show_count`,
 `[drawer] width, max_height, gap`, `[theme] font`.
@@ -221,7 +237,6 @@ has them. `packaging/examples/config.toml` is every key with its default:
 
 Filed as tasks in Waybill project `lineside`:
 
-- Text in shots (OCR) and search over it, in the drawer and `ls`.
 - Retake the last region (Super+Shift+P), and pairs: before and after of
   the same region side by side.
 - Redaction of secrets Signal Box knows, before a shot leaves the shelf.

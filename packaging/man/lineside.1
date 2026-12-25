@@ -90,9 +90,18 @@ prints only its path.
 .TP
 .BR ls " [" \-\-since
 .IR span ] " " [ \-\-app
-.IR name ] " " [ \-\-limit
+.IR name ] " " [ \-\-text
+.IR words ] " " [ \-\-limit
 .IR n "] [" \-\-json ]
 The shelf, newest first.
+.B \-\-text
+keeps shots that show each of the
+.I words
+(any case) in their text, read by tesseract, or in their title or app;
+with
+.B \-\-json
+each carries its
+.BR text .
 .I span
 is a number and a unit:
 .BR 45s ,

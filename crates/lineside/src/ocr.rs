@@ -6,6 +6,14 @@ use lineside_core::ocr;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+/// The error says tesseract could not be started at all (not installed),
+/// rather than that it failed on one picture.
+pub fn missing(e: &anyhow::Error) -> bool {
+    e.to_string().starts_with(CANNOT_RUN)
+}
+
+const CANNOT_RUN: &str = "cannot run tesseract";
+
 /// The text in `img`, tidied; empty when there is none. `idle` runs
 /// tesseract at the lowest CPU priority, for reading the shelf in the
 /// background.
@@ -27,7 +35,7 @@ pub fn read(img: &Image, idle: bool) -> Result<String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| {
-            anyhow!("cannot run tesseract ({e}); install tesseract and tesseract-data-eng")
+            anyhow!("{CANNOT_RUN} ({e}); install tesseract and tesseract-data-eng")
         })?;
     let mut stdin = child.stdin.take().expect("piped");
     // Written on a thread: tesseract may start answering before it has
