@@ -635,7 +635,10 @@ impl Board {
         });
         let mut sig = format!("{:?}|{}|{}|", self.view.get(), s.asks.len(), query);
         for x in &shown {
-            sig.push_str(&format!("{}:{}:{:?},", x.id, x.at, x.asked));
+            sig.push_str(&format!(
+                "{}:{}:{:?}:{}:{:?},",
+                x.id, x.at, x.asked, x.keep, x.pair
+            ));
         }
         if *self.rendered.borrow() != sig {
             *self.rendered.borrow_mut() = sig;
@@ -1026,15 +1029,22 @@ impl Board {
         self.drawer.close(Close::Asked);
     }
 
-    /// Flips a shot's keep mark; the daemon's next snapshot shows it.
-    fn keep(&self, s: &Shot) {
-        act::send(
-            &self.errors,
-            Request::Keep {
-                id: s.id,
-                on: !s.keep,
-            },
-        );
+    /// Flips a shot's keep mark; refreshes the shelf and search results so
+    /// the label updates immediately.
+    fn keep(self: &Rc<Self>, s: &Shot) {
+        let on = !s.keep;
+        act::send(&self.errors, Request::Keep { id: s.id, on });
+        self.shelf_at.set(None);
+        let mut changed = false;
+        for x in self.found.borrow_mut().1.iter_mut() {
+            if x.id == s.id {
+                x.keep = on;
+                changed = true;
+            }
+        }
+        if changed && !self.query.borrow().is_empty() {
+            self.render();
+        }
         let msg = if s.keep {
             format!("#{} is no longer kept", s.id)
         } else {
