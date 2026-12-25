@@ -7,6 +7,9 @@
 dir = "~/Pictures/Screenshots"
 # Copy each new shot to the clipboard as a picture.
 clipboard = true
+# Apps asked to hide their popups and now-playing title while the frame is
+# taken (Telegraph, Tannoy). An empty list takes the desk as it is.
+hide = ["telegraph", "tannoy"]
 
 [shim]
 # Keep current.png (the newest shot) and last.png (the one before) as links

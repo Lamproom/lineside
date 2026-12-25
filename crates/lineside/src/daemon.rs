@@ -402,7 +402,7 @@ fn capture(
 ) -> Result<Reply> {
     let _busy = Busy::claim(d)?;
     // The drawer is not in the picture: close it and let it go.
-    let (wait, prompt, pen) = {
+    let (wait, prompt, pen, hide) = {
         let mut st = d.lock();
         if session.is_some() {
             st.session = session;
@@ -422,9 +422,14 @@ fn capture(
             },
             prompt,
             st.cfg.marks.color.clone(),
+            st.cfg.shots.hide.clone(),
         )
     };
     capture::pause(wait + delay);
+    // Clean capture: other apps' popups and titles leave the frame.
+    if !capture::hide_for_capture(&hide, capture::HIDE_MS, capture::HIDE_WAIT).is_empty() {
+        capture::pause(capture::HIDE_SETTLE);
+    }
     let desk = capture::read_desk()?;
     let frame_file = paths::frame_path();
     paths::private_dir(&paths::runtime_dir())?;

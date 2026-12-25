@@ -56,6 +56,7 @@ impl Rig {
             "shots",
             "downloads",
             "home",
+            "xdg",
         ] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
@@ -96,6 +97,10 @@ impl Rig {
             .env("LINESIDE_SHIM_DIR", r.join("downloads"))
             .env("LINESIDE_DESK", r.join("desk.json"))
             .env("LINESIDE_NO_BOARD", "1")
+            // Clean capture must never reach the desktop's Telegraph or Tannoy.
+            .env("XDG_RUNTIME_DIR", r.join("xdg"))
+            .env_remove("TELEGRAPH_RUNTIME_DIR")
+            .env_remove("TANNOY_RUNTIME_DIR")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
             .env_remove("XDPH_WINDOW_SHARING_LIST");
@@ -515,6 +520,60 @@ fn a_pick_with_no_board_gives_up() {
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
+}
+
+#[test]
+fn a_capture_asks_the_apps_to_hide_first() {
+    use std::os::unix::net::UnixListener;
+    let mut r = Rig::new("clean", "");
+    // grim notes whether the popups were hidden when it ran.
+    let marker = r.root.join("hidden");
+    let seen = r.root.join("grim-saw-hidden");
+    let grim = std::fs::read_to_string(r.root.join("bin/grim")).unwrap();
+    script(
+        &r.root.join("bin/grim"),
+        &grim.replacen(
+            "#!/bin/sh\n",
+            &format!(
+                "#!/bin/sh\n[ -e '{}' ] && touch '{}'\n",
+                marker.display(),
+                seen.display()
+            ),
+            1,
+        ),
+    );
+    // A Telegraph that says yes and remembers being asked.
+    std::fs::create_dir_all(r.root.join("xdg/telegraph")).unwrap();
+    let l = UnixListener::bind(r.root.join("xdg/telegraph/telegraph.sock")).unwrap();
+    let asked = std::thread::spawn({
+        let marker = marker.clone();
+        move || {
+            let (s, _) = l.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&s).read_line(&mut line).unwrap();
+            std::fs::write(&marker, "").unwrap();
+            (&s).write_all(b"{\"ok\":true}\n").unwrap();
+            line
+        }
+    });
+    r.up();
+    let o = r.run(&["monitor", "--focused", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        asked.join().unwrap(),
+        "{\"cmd\":\"hide_for_capture\",\"ms\":400}\n"
+    );
+    assert!(seen.exists(), "grim ran after Telegraph hid its popups");
+
+    // With the list empty nobody is asked.
+    let mut r = Rig::new("unclean", "[shots]\nhide = []\n");
+    std::fs::create_dir_all(r.root.join("xdg/telegraph")).unwrap();
+    let l = UnixListener::bind(r.root.join("xdg/telegraph/telegraph.sock")).unwrap();
+    l.set_nonblocking(true).unwrap();
+    r.up();
+    let o = r.run(&["monitor", "--focused", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(l.accept().is_err(), "hide = [] asks no app");
 }
 
 /// Waits up to 3 s for the fake clipboard to hold what `ok` wants.

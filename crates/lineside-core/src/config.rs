@@ -28,6 +28,10 @@ pub struct ShotsConfig {
     pub dir: String,
     /// Copy each new shot to the clipboard as a picture.
     pub clipboard: bool,
+    /// Lamproom apps asked to hide their popups and titles for the frame
+    /// (`hide_for_capture` on `$XDG_RUNTIME_DIR/<app>/<app>.sock`). Empty
+    /// turns clean capture off.
+    pub hide: Vec<String>,
 }
 
 impl Default for ShotsConfig {
@@ -35,6 +39,7 @@ impl Default for ShotsConfig {
         ShotsConfig {
             dir: "~/Pictures/Screenshots".into(),
             clipboard: true,
+            hide: vec!["telegraph".into(), "tannoy".into()],
         }
     }
 }

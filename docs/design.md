@@ -27,7 +27,16 @@ runs no processes and has no GTK, so every rule below has a test there.
 ## A shot
 
 1. **Hide.** If the drawer is open, the daemon closes it and waits 350 ms
-   for it to leave the screen. `--delay` waits after that.
+   for it to leave the screen. `--delay` waits after that. Then the apps
+   in `[shots] hide` (Telegraph and Tannoy by default) get
+   `{"cmd":"hide_for_capture","ms":400}` on their sockets
+   (`<APP>_RUNTIME_DIR/<app>.sock`, else `$XDG_RUNTIME_DIR/<app>/<app>.sock`):
+   Telegraph takes its popups off screen and Tannoy hides its title and
+   cover for 400 ms. The daemon waits at most 150 ms for their `{"ok":true}`
+   and, when any said yes, 100 ms more for the bar and compositor to draw
+   it. An app that is not running or too old to know the request costs
+   nothing and stays in the shot. Hyprland's `no_screen_share` layer rule
+   would only black those layers out, so the apps hide themselves.
 2. **Read the desk.** Monitors and windows from Hyprland's socket
    (`j/monitors`, `j/clients`), topmost first. `LINESIDE_DESK` (a file
    with both lists) stands in for tests.
@@ -185,7 +194,7 @@ Events to the board: `Snapshot`, `Show {anchor}`, `Toggle {anchor}`,
 
 `~/.config/lineside/config.toml`, unknown keys refused with the line that
 has them. `packaging/examples/config.toml` is every key with its default:
-`[shots] dir, clipboard`, `[shim] enabled, dir`, `[marks] color`,
+`[shots] dir, clipboard, hide`, `[shim] enabled, dir`, `[marks] color`,
 `[lamp] fresh_minutes`,
 `[share] ask, monitor, remember_secs`, `[edit] command`, `[bar] namespace, show_count`,
 `[drawer] width, max_height, gap`, `[theme] font`.
@@ -197,8 +206,6 @@ Filed as tasks in Waybill project `lineside`:
 - Text in shots (OCR) and search over it, in the drawer and `ls`.
 - Retake the last region (Super+Shift+P), and pairs: before and after of
   the same region side by side.
-- Clean capture: Telegraph's popups and Tannoy's title hidden for the
-  frame, through hooks in those apps.
 - Redaction of secrets Signal Box knows, before a shot leaves the shelf.
 - Pin a shot on screen above everything.
 - Snap a region's edges to window edges with Shift.

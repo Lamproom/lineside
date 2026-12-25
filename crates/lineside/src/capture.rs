@@ -3,8 +3,19 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use lineside_core::geom::{self, Desk};
-use std::path::Path;
-use std::time::Duration;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// How long the apps hide for: enough for grim, short enough that a title
+/// is back before anyone looks for it.
+pub const HIDE_MS: u64 = 400;
+/// How long to wait for the apps' answers before taking the frame anyway.
+pub const HIDE_WAIT: Duration = Duration::from_millis(150);
+/// After an answer, a few frames for the bar and the compositor to draw
+/// the hidden state.
+pub const HIDE_SETTLE: Duration = Duration::from_millis(100);
 
 /// The monitors and the windows they show. `LINESIDE_DESK` names a JSON
 /// file with `monitors` and `clients` (what `hyprctl -j` prints), for tests
@@ -49,6 +60,60 @@ pub fn grab(out: &Path) -> Result<()> {
         bail!("grim wrote nothing");
     }
     Ok(())
+}
+
+/// An app's socket: `<APP>_RUNTIME_DIR/<app>.sock` when that is set (each
+/// Lamproom app honours it), else `$XDG_RUNTIME_DIR/<app>/<app>.sock`.
+/// `None` for a name that is not a plain app name.
+pub fn app_socket(app: &str) -> Option<PathBuf> {
+    let plain = !app.is_empty()
+        && app
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !plain {
+        return None;
+    }
+    let var = format!("{}_RUNTIME_DIR", app.to_ascii_uppercase().replace('-', "_"));
+    let dir = match std::env::var_os(&var).filter(|v| !v.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => {
+            PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?).join(app)
+        }
+    };
+    Some(dir.join(format!("{app}.sock")))
+}
+
+/// Asks each app to hide its popups and titles for `ms` milliseconds and
+/// waits at most `wait` for their answers. The apps that said yes: an app
+/// that is not running, too old to know the request, or slow is left as it
+/// is, and the frame is taken anyway.
+pub fn hide_for_capture(apps: &[String], ms: u64, wait: Duration) -> Vec<String> {
+    let deadline = Instant::now() + wait;
+    let asks: Vec<_> = apps
+        .iter()
+        .filter_map(|a| Some((a.clone(), app_socket(a)?)))
+        .map(|(app, sock)| std::thread::spawn(move || ask_hide(&sock, ms, deadline).then_some(app)))
+        .collect();
+    asks.into_iter()
+        .filter_map(|h| h.join().ok().flatten())
+        .collect()
+}
+
+fn ask_hide(sock: &Path, ms: u64, deadline: Instant) -> bool {
+    let ask = || -> std::io::Result<bool> {
+        let s = UnixStream::connect(sock)?;
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        s.set_read_timeout(Some(left))?;
+        s.set_write_timeout(Some(left))?;
+        (&s).write_all(format!("{{\"cmd\":\"hide_for_capture\",\"ms\":{ms}}}\n").as_bytes())?;
+        let mut line = String::new();
+        BufReader::new(&s).read_line(&mut line)?;
+        Ok(serde_json::from_str::<serde_json::Value>(&line)
+            .is_ok_and(|v| v["ok"] == serde_json::Value::Bool(true)))
+    };
+    ask().unwrap_or(false)
 }
 
 /// Puts a PNG on the clipboard. wl-copy stays behind to serve it; it is
@@ -101,6 +166,57 @@ pub fn pause(d: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_sockets_are_plain_names_only() {
+        assert!(app_socket("../etc").is_none());
+        assert!(app_socket("").is_none());
+        assert!(app_socket("Telegraph").is_none());
+        let p = app_socket("tannoy");
+        if let Some(p) = p {
+            assert!(p.ends_with("tannoy.sock"));
+        }
+    }
+
+    #[test]
+    fn hiding_asks_each_app_and_skips_the_silent_ones() {
+        use std::os::unix::net::UnixListener;
+        let d = std::env::temp_dir().join(format!("lineside-hide-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // One app answers yes, one says it does not know the request, one
+        // never answers.
+        let serve = |path: PathBuf, reply: Option<&'static str>| {
+            let l = UnixListener::bind(&path).unwrap();
+            std::thread::spawn(move || {
+                let (s, _) = l.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&s).read_line(&mut line).unwrap();
+                assert_eq!(line, "{\"cmd\":\"hide_for_capture\",\"ms\":400}\n");
+                match reply {
+                    Some(r) => (&s).write_all(r.as_bytes()).unwrap(),
+                    None => std::thread::sleep(Duration::from_secs(2)),
+                }
+            });
+        };
+        serve(d.join("yes.sock"), Some("{\"ok\":true}\n"));
+        serve(
+            d.join("old.sock"),
+            Some("{\"ok\":false,\"error\":\"bad request\"}\n"),
+        );
+        serve(d.join("slow.sock"), None);
+        let deadline = Instant::now() + Duration::from_millis(150);
+        let t = Instant::now();
+        assert!(ask_hide(&d.join("yes.sock"), 400, deadline));
+        assert!(!ask_hide(&d.join("old.sock"), 400, deadline));
+        assert!(!ask_hide(&d.join("slow.sock"), 400, deadline));
+        assert!(!ask_hide(&d.join("gone.sock"), 400, deadline));
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "the wait is capped"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn shim_links_follow_the_shots() {
