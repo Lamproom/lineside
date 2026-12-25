@@ -1076,7 +1076,10 @@ fn read_texts(d: Shared) {
                     continue;
                 }
                 Err(e) => {
-                    eprintln!("lineside: text of {}: {e:#}", paths::tilde(std::path::Path::new(&path)));
+                    eprintln!(
+                        "lineside: text of {}: {e:#}",
+                        paths::tilde(std::path::Path::new(&path))
+                    );
                     String::new()
                 }
             },

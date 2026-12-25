@@ -559,7 +559,12 @@ fn a_capture_asks_the_apps_to_hide_first() {
     });
     r.up();
     let o = r.run(&["monitor", "--focused", "--json"]);
-    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
     assert_eq!(
         asked.join().unwrap(),
         "{\"cmd\":\"hide_for_capture\",\"ms\":400}\n"
@@ -573,7 +578,12 @@ fn a_capture_asks_the_apps_to_hide_first() {
     l.set_nonblocking(true).unwrap();
     r.up();
     let o = r.run(&["monitor", "--focused", "--json"]);
-    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
     assert!(l.accept().is_err(), "hide = [] asks no app");
 }
 
@@ -588,7 +598,12 @@ fn text_is_read_and_copied_not_kept() {
     r.up();
     let kept = r.snapshot().kept;
     let o = r.run(&["text", "--focused"]);
-    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&o.stdout), "cargo test\n\nok\n");
     assert!(clipboard(&r, |c| c == b"cargo test\n\nok"));
     assert_eq!(r.snapshot().kept, kept, "nothing goes on the shelf");

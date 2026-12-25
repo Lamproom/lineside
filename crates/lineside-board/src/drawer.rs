@@ -451,7 +451,10 @@ impl Board {
             Event::EndPick { id } => self.picker.end(id),
             // The daemon is going away: so does everything it drew.
             Event::Pin { path, monitor } => {
-                if let Err(e) = self.pins.open(std::path::Path::new(&path), monitor.as_deref()) {
+                if let Err(e) = self
+                    .pins
+                    .open(std::path::Path::new(&path), monitor.as_deref())
+                {
                     self.notice.flash(&e, Tone::Error, Tone::Error.lasts());
                 }
             }
@@ -934,9 +937,10 @@ impl Board {
         let (tx, after, after_path) = (self.tx.clone(), s.id, s.path_buf());
         std::thread::spawn(move || {
             let result = (|| -> Result<PathBuf, String> {
-                let store = lineside_core::store::Store::open_read(&lineside_core::paths::db_file())
-                    .map_err(|e| format!("{e:#}"))?
-                    .ok_or("no shelf yet")?;
+                let store =
+                    lineside_core::store::Store::open_read(&lineside_core::paths::db_file())
+                        .map_err(|e| format!("{e:#}"))?
+                        .ok_or("no shelf yet")?;
                 let b = store
                     .get(before)
                     .map_err(|e| format!("{e:#}"))?

@@ -280,11 +280,11 @@ impl Store {
         if !self.has_text {
             return Ok((0, all));
         }
-        let read: i64 =
-            self.conn
-                .query_row("SELECT count(*) FROM shots WHERE text IS NOT NULL", [], |r| {
-                    r.get(0)
-                })?;
+        let read: i64 = self.conn.query_row(
+            "SELECT count(*) FROM shots WHERE text IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
         Ok((read as u64, all))
     }
 
@@ -392,9 +392,13 @@ mod tests {
     fn text_is_read_newest_first_and_searched() {
         let d = tmp("text");
         let s = Store::open(&d.join("shelf.db")).unwrap();
-        for (i, (app, title)) in [("kitty", "make test"), ("Slack", "general"), ("kitty", "nvim")]
-            .iter()
-            .enumerate()
+        for (i, (app, title)) in [
+            ("kitty", "make test"),
+            ("Slack", "general"),
+            ("kitty", "nvim"),
+        ]
+        .iter()
+        .enumerate()
         {
             s.insert(&Shot {
                 path: d.join(format!("{i}.png")).display().to_string(),
@@ -410,7 +414,8 @@ mod tests {
         // Newest first, so a new shot is read before the backlog.
         let (id, _) = s.unread_text().unwrap().unwrap();
         assert_eq!(id, 3);
-        s.set_text(3, "error[E0308]: mismatched types\n100% done").unwrap();
+        s.set_text(3, "error[E0308]: mismatched types\n100% done")
+            .unwrap();
         assert_eq!(s.unread_text().unwrap().unwrap().0, 2);
         s.set_text(2, "").unwrap();
         s.set_text(1, "test result: ok. 12 passed").unwrap();
@@ -514,7 +519,10 @@ mod tests {
     fn an_older_index_learns_about_marks() {
         let d = tmp("marks");
         let db = d.join("shelf.db");
-        let old = SCHEMA.replace(",\n    marks TEXT NOT NULL DEFAULT '[]',\n    pair INTEGER", "");
+        let old = SCHEMA.replace(
+            ",\n    marks TEXT NOT NULL DEFAULT '[]',\n    pair INTEGER",
+            "",
+        );
         assert_ne!(old, SCHEMA);
         let c = Connection::open(&db).unwrap();
         c.execute_batch(&old).unwrap();

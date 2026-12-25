@@ -34,9 +34,7 @@ pub fn read(img: &Image, idle: bool) -> Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| {
-            anyhow!("{CANNOT_RUN} ({e}); install tesseract and tesseract-data-eng")
-        })?;
+        .map_err(|e| anyhow!("{CANNOT_RUN} ({e}); install tesseract and tesseract-data-eng"))?;
     let mut stdin = child.stdin.take().expect("piped");
     // Written on a thread: tesseract may start answering before it has
     // read everything.
