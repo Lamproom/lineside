@@ -27,6 +27,10 @@ Usage:
                                     with focus without asking
   lineside colour [--notify]        pick a pixel: its hex (copied) and the nearest
                                     suite token
+  lineside text [--active | --focused] [--notify]
+                                    drag over words: their text is copied and
+                                    printed (read by tesseract); --notify says
+                                    what was copied
   lineside last [N] [--path | --json]
                                     the Nth newest shot (1, the default, is the last)
   lineside ls [--since SPAN] [--app NAME] [--limit N] [--json]
@@ -116,6 +120,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             shoot(Mode::parse(cmd).unwrap_or_default(), rest)
         }
         Some("colour" | "color") => colour(flag(rest, "--notify")),
+        Some("text") => text(rest),
         Some("last") => last(rest),
         Some("ls" | "list") => ls(rest),
         Some("request") => request(rest),
@@ -230,6 +235,63 @@ fn colour(notify: bool) -> Result<i32> {
             .args(["--app-name=Lineside", "--expire-time=4000", &hex, &said])
             .status();
     }
+    Ok(0)
+}
+
+/// `lineside text`: the words in a selection, on the clipboard.
+fn text(args: &[String]) -> Result<i32> {
+    let (mode, now) = if flag(args, "--active") {
+        (Mode::Window, true)
+    } else if flag(args, "--focused") {
+        (Mode::Monitor, true)
+    } else {
+        (Mode::Region, false)
+    };
+    let req = Request::Text {
+        mode,
+        now,
+        session: Session::current(),
+    };
+    let notify = flag(args, "--notify");
+    let say = |title: &str, body: &str| {
+        if notify {
+            let _ = std::process::Command::new("notify-send")
+                .args(["--app-name=Lineside", "--expire-time=4000", title, body])
+                .status();
+        }
+    };
+    let r = match send_waiting(&req) {
+        Ok(Some(r)) => r,
+        Ok(None) => return Ok(1),
+        Err(e) => {
+            say("Could not read the text", &format!("{e:#}"));
+            return Err(e);
+        }
+    };
+    let text = r.text.unwrap_or_default();
+    if text.is_empty() {
+        eprintln!("lineside: no text found there");
+        say("No text found", "Nothing was copied.");
+        return Ok(1);
+    }
+    println!("{text}");
+    copy_text(&text);
+    let lines = text.lines().count();
+    let first = text.lines().next().unwrap_or_default();
+    say(
+        &if lines == 1 {
+            "Copied 1 line".to_string()
+        } else {
+            format!("Copied {lines} lines")
+        },
+        &first
+            .chars()
+            .take(80)
+            .collect::<String>()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;"),
+    );
     Ok(0)
 }
 

@@ -399,6 +399,7 @@ fn capture(
     delay: Duration,
     answer: Option<u64>,
     session: Option<Session>,
+    read: bool,
 ) -> Result<Reply> {
     let _busy = Busy::claim(d)?;
     // The drawer is not in the picture: close it and let it go.
@@ -409,7 +410,9 @@ fn capture(
         }
         let open = st.drawer_open;
         broadcast(&mut st.boards, &event_line(&Event::Hide));
-        let prompt = if mode == Mode::Colour {
+        let prompt = if read {
+            Some("Text: drag over the words to copy them".into())
+        } else if mode == Mode::Colour {
             None
         } else {
             ask_prompt(&st)
@@ -455,7 +458,7 @@ fn capture(
                 desk: desk.clone(),
                 frame: Some(frame_file.display().to_string()),
                 prompt,
-                pen: (mode != Mode::Colour).then(|| pen.clone()),
+                pen: (mode != Mode::Colour && !read).then(|| pen.clone()),
             },
         );
         let _ = std::fs::remove_file(&frame_file);
@@ -475,6 +478,12 @@ fn capture(
         });
     }
     let mut img = frame.crop(&sel.rect)?;
+    if read {
+        return Ok(Reply {
+            text: Some(crate::ocr::read(&img, false)?),
+            ..Reply::ok()
+        });
+    }
     let marks: Vec<Mark> = sel
         .marks
         .iter()
@@ -797,6 +806,16 @@ fn handle(d: Shared, stream: Stream) {
                 Duration::from_millis(delay_ms.min(60_000)),
                 answer,
                 session,
+                false,
+            )),
+            Request::Text { mode, now, session } => reply_of(capture(
+                &d,
+                mode,
+                now,
+                Duration::ZERO,
+                None,
+                session,
+                true,
             )),
             Request::Pick {
                 mode,

@@ -100,6 +100,7 @@ lineside region [--delay SECS] [--json]           two clicks; prints the shot's 
 lineside window [--active] [--delay SECS] [--json]
 lineside monitor [--focused] [--delay SECS] [--json]
 lineside colour [--notify]                        a pixel's hex and the nearest suite token
+lineside text [--active | --focused] [--notify]   drag over words, copy their text
 lineside last [N] [--path | --json]               the newest shot, or the Nth newest
 lineside ls [--since SPAN] [--app NAME] [--limit N] [--json]
 lineside request WHAT [--timeout SPAN] [--json]   ask for a shot and wait for it
@@ -161,6 +162,8 @@ configs) or build from source:
 ```sh
 # Arch: the drawer's libraries and the tools it runs
 sudo pacman -S --needed gtk4 gtk4-layer-shell grim wl-clipboard
+# optional: lineside text reads words with tesseract
+sudo pacman -S --needed tesseract tesseract-data-eng
 
 git clone https://github.com/Lamproom/lineside
 cd lineside
@@ -176,7 +179,8 @@ systemctl --user enable --now lineside.service
 
 Then bind the keys (`packaging/examples/hyprland.lua` has mine:
 <kbd>Super</kbd>+<kbd>P</kbd> for a region, with <kbd>Ctrl</kbd> for the
-monitor, <kbd>Super</kbd>+<kbd>I</kbd> for a colour) and point the portal at
+monitor, <kbd>Super</kbd>+<kbd>I</kbd> for a colour, <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>T</kbd>
+for text) and point the portal at
 the share picker:
 
 ```

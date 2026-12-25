@@ -1,7 +1,8 @@
 //! Everything Lineside knows that is not a window or a socket thread: where
 //! files live, the config, the desk Hyprland describes, the picker's rules,
 //! frames and PNGs, what a shot was of, the shelf index, the socket
-//! protocol, the bar line and the share picker's answers.
+//! protocol, the bar line, the share picker's answers and the text read
+//! out of shots.
 
 pub mod bar;
 pub mod colour;
@@ -11,6 +12,7 @@ pub mod geom;
 pub mod mark;
 pub mod meta;
 pub mod model;
+pub mod ocr;
 pub mod paths;
 pub mod pick;
 pub mod protocol;

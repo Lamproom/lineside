@@ -121,6 +121,19 @@ the workspace, the monitor, the shell's directory, the repository and its
 commit, every window in the shot with how much of it each covers, the marks
 drawn on it, and who the shot was sent to.
 
+## Text
+
+`lineside text` is a shot that keeps nothing: the same freeze and picker
+(region first, Tab for a window or a monitor; `--active` and `--focused`
+skip it), then the crop goes to `tesseract stdin stdout` (one thread,
+`OMP_THREAD_LIMIT=1`) and the reply carries its text, which the CLI prints
+and copies. `lineside_core::ocr` prepares the picture: gray, turned over
+when its mean is dark (terminals), scaled up bilinearly 3x below 533 px
+and 2x below 800 px on its long side, with a white margin, sent as an
+8-bit PGM. Tesseract's answer loses page breaks, trailing spaces and runs
+of blank lines. No text exits 1; `--notify` says what was copied or that
+nothing was.
+
 ## The shelf
 
 `~/.local/state/lineside/shelf.db` (SQLite) indexes the PNGs in
@@ -183,13 +196,14 @@ reply line, except `Subscribe`, which keeps the connection and gets events.
 
 Requests: `Ping`, `Snapshot`, `Subscribe {kind: bar|board}`, `Toggle`,
 `Show`, `Hide`, `Capture {mode, now, delay_ms, answer, session}`,
+`Text {mode, now, session}`,
 `Pick {mode, modes, prompt, session}`, `Picked {id, selection}`,
 `Ask {what, cwd, timeout_ms}`, `Answer {ask, shot}`, `Decline {ask}`,
 `Share {windows, allow_token, session}`, `Presence {open}`, `Quit`.
 
 A selection has its mode, rectangle, monitor, window and `marks` (in layout
 coordinates). A reply has `ok` and, as needed, `error`, `snapshot`, `version`, `shot`,
-`selection`, `colour`, `line`, `cancelled`, `stale`.
+`selection`, `colour`, `text`, `line`, `cancelled`, `stale`.
 
 Events to the board: `Snapshot`, `Show {anchor}`, `Toggle {anchor}`,
 `Hide`, `Pick {spec}`, `EndPick {id}`, `Quit`. The bar gets its line only.
@@ -216,4 +230,3 @@ Filed as tasks in Waybill project `lineside`:
 - Shots Switchyard asks for at the end of a task, and frame grabs from
   Logbook's recordings.
 - Tidy rules: archive or delete old shots by age and app.
-- Restore tokens for the share picker.

@@ -577,6 +577,32 @@ fn a_capture_asks_the_apps_to_hide_first() {
     assert!(l.accept().is_err(), "hide = [] asks no app");
 }
 
+#[test]
+fn text_is_read_and_copied_not_kept() {
+    let mut r = Rig::new("text", "");
+    // A tesseract that checks it got a PGM and says two lines.
+    script(
+        &r.root.join("bin/tesseract"),
+        "#!/bin/sh\n[ \"$1 $2\" = 'stdin stdout' ] || exit 2\nhead -c 2 | grep -q P5 || exit 3\ncat > /dev/null\nprintf 'cargo test  \\n\\n\\n\\nok\\n\\f'\n",
+    );
+    r.up();
+    let kept = r.snapshot().kept;
+    let o = r.run(&["text", "--focused"]);
+    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "cargo test\n\nok\n");
+    assert!(clipboard(&r, |c| c == b"cargo test\n\nok"));
+    assert_eq!(r.snapshot().kept, kept, "nothing goes on the shelf");
+
+    // Nothing read: exit 1, nothing printed.
+    script(
+        &r.root.join("bin/tesseract"),
+        "#!/bin/sh\ncat > /dev/null\nprintf '  \\n\\f'\n",
+    );
+    let o = r.run(&["text", "--focused"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(o.stdout.is_empty());
+}
+
 /// Waits up to 3 s for the fake clipboard to hold what `ok` wants.
 fn clipboard(r: &Rig, ok: impl Fn(&[u8]) -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(3);

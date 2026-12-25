@@ -66,6 +66,21 @@ palette;
 .B \-\-notify
 also sends that as a notification.
 .TP
+.BR text " [" \-\-active " | " \-\-focused "] [" \-\-notify ]
+Drag over some words: tesseract reads them, and the text is printed and
+copied instead of a picture.
+Light text on a dark background is turned over and small crops are scaled up
+first.
+.B \-\-active
+reads the window with focus and
+.B \-\-focused
+the monitor with focus, without asking.
+.B \-\-notify
+says what was copied (its first line), or that no text was found, in a
+notification.
+Nothing goes on the shelf.
+Exits 1 when no text was found.
+.TP
 .BR last " [" \fIn\fR "] [" \-\-path " | " \-\-json ]
 The
 .IR n th

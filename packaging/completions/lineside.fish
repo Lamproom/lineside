@@ -3,13 +3,14 @@ function __lineside_apps
     lineside ls --json --limit 300 2>/dev/null | string match -r -g '"app": *"([^"]*)"' | sort -u
 end
 
-set -l commands region window monitor colour color last ls list request pick share-pick toggle show hide status bar daemon restart help
+set -l commands region window monitor colour color text last ls list request pick share-pick toggle show hide status bar daemon restart help
 complete -c lineside -f
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -l version -d 'print the version'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a region -d 'pick a region with two clicks and keep it'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a window -d 'one click on a window'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a monitor -d 'one click on a monitor'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a colour -d 'pick a pixel and copy its hex'
+complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a text -d 'drag over words and copy their text'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a last -d 'the newest shot (or the Nth newest)'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a ls -d 'the shelf, newest first'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a request -d 'ask for a shot and wait for it'
@@ -26,6 +27,9 @@ complete -c lineside -n "__fish_seen_subcommand_from region window monitor" -l d
 complete -c lineside -n "__fish_seen_subcommand_from window" -l active -d 'the window with focus, no asking'
 complete -c lineside -n "__fish_seen_subcommand_from monitor" -l focused -d 'the monitor with focus, no asking'
 complete -c lineside -n "__fish_seen_subcommand_from colour color" -l notify -d 'also send it as a notification'
+complete -c lineside -n "__fish_seen_subcommand_from text" -l active -d 'the window with focus, no asking'
+complete -c lineside -n "__fish_seen_subcommand_from text" -l focused -d 'the monitor with focus, no asking'
+complete -c lineside -n "__fish_seen_subcommand_from text" -l notify -d 'say what was copied in a notification'
 complete -c lineside -n "__fish_seen_subcommand_from last" -l path -d 'print only the path'
 complete -c lineside -n "__fish_seen_subcommand_from ls list" -l since -x -a "30m 2h 1d 1w" -d 'only this recent'
 complete -c lineside -n "__fish_seen_subcommand_from ls list" -l app -x -a "(__lineside_apps)" -d 'only this app'

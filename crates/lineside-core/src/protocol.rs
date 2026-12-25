@@ -43,6 +43,15 @@ pub enum Request {
         session: Option<Session>,
     },
     Hide,
+    /// Reads the text in a selection (`lineside text`): the same picker as
+    /// a shot, but nothing is kept; the reply carries the text.
+    Text {
+        mode: Mode,
+        #[serde(default)]
+        now: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<Session>,
+    },
     /// Takes a shot (or, in colour mode, a colour) and answers when it is
     /// on the shelf. The reply waits for the pick.
     Capture {
@@ -167,6 +176,9 @@ pub struct Reply {
     /// `#rrggbb`, from a colour pick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colour: Option<String>,
+    /// The text read out of a selection; empty when it had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
     /// The share picker's line for the portal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<String>,

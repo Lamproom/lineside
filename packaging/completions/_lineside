@@ -14,6 +14,7 @@ _lineside() {
         'window:one click on a window'
         'monitor:one click on a monitor'
         'colour:pick a pixel and copy its hex'
+        'text:drag over words and copy their text'
         'last:the newest shot (or the Nth newest)'
         'ls:the shelf, newest first'
         'request:ask for a shot and wait for it'
@@ -40,6 +41,7 @@ _lineside() {
         window) _arguments '--active[the window with focus, no asking]' $delay $json ;;
         monitor) _arguments '--focused[the monitor with focus, no asking]' $delay $json ;;
         colour|color) _arguments '--notify[also send it as a notification]' ;;
+        text) _arguments '--active[the window with focus, no asking]' '--focused[the monitor with focus, no asking]' '--notify[say what was copied in a notification]' ;;
         last) _arguments '--path[print only the path]' $json ;;
         ls|list)
             _arguments \
