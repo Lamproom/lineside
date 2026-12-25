@@ -473,9 +473,10 @@ fn picks_for_logbook_and_the_share_portal() {
             marks: vec![],
         }),
     });
-    assert_eq!(done(first).1, "[SELECTION]/window:7");
+    // The portal allowed a restore token: the line carries the r flag.
+    assert_eq!(done(first).1, "[SELECTION]r/window:7");
     let second = done(share(&r));
-    assert_eq!(second.1, "[SELECTION]/window:7");
+    assert_eq!(second.1, "[SELECTION]r/window:7");
     let third = share(&r);
     let pick = next_pick(&board);
     r.request(&Request::Picked {

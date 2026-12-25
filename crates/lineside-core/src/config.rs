@@ -132,6 +132,10 @@ pub struct ShareConfig {
     /// Seconds a pick answers the next portal request too. Chrome asks
     /// twice per share (its preview, then Share); 0 asks every time.
     pub remember_secs: u32,
+    /// When the app asks for it (the portal's `--allow-token`), let the
+    /// portal hand it a restore token, so its next share of the same source
+    /// starts without the picker.
+    pub restore: bool,
 }
 
 impl Default for ShareConfig {
@@ -140,6 +144,7 @@ impl Default for ShareConfig {
             ask: true,
             monitor: "leftmost".into(),
             remember_secs: 60,
+            restore: true,
         }
     }
 }

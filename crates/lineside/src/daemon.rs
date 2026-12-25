@@ -623,17 +623,28 @@ fn live_pick(
     Ok((desk, sel))
 }
 
-fn share_line(d: &Shared, windows: &str, session: Option<Session>) -> Result<Reply> {
-    let (remember, ask, want) = {
+fn share_line(
+    d: &Shared,
+    windows: &str,
+    allow_token: bool,
+    session: Option<Session>,
+) -> Result<Reply> {
+    let (remember, ask, want, restore) = {
         let mut st = d.lock();
         let secs = st.cfg.share.remember_secs;
+        let restore = allow_token && st.cfg.share.restore;
         if let Some(line) = st.share.recall(now_ms(), secs) {
             return Ok(Reply {
-                line: Some(line),
+                line: Some(share::restorable(&line, restore)),
                 ..Reply::ok()
             });
         }
-        (secs, st.cfg.share.ask, st.cfg.share.monitor.clone())
+        (
+            secs,
+            st.cfg.share.ask,
+            st.cfg.share.monitor.clone(),
+            restore,
+        )
     };
     let line = if ask {
         let (desk, sel) = live_pick(
@@ -657,7 +668,7 @@ fn share_line(d: &Shared, windows: &str, session: Option<Session>) -> Result<Rep
         d.lock().share.remember(&line, now_ms());
     }
     Ok(Reply {
-        line: Some(line),
+        line: Some(share::restorable(&line, restore)),
         ..Reply::ok()
     })
 }
@@ -851,8 +862,10 @@ fn handle(d: Shared, stream: Stream) {
                 }
             }
             Request::Share {
-                windows, session, ..
-            } => reply_of(share_line(&d, &windows, session)),
+                windows,
+                allow_token,
+                session,
+            } => reply_of(share_line(&d, &windows, allow_token, session)),
         };
         if !send_line(
             &mut writer,

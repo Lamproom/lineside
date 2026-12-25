@@ -33,6 +33,9 @@ monitor = "leftmost"
 # Seconds a pick also answers the portal's next ask (Chrome asks twice per
 # share). 0 asks every time.
 remember_secs = 60
+# When the app asks to remember the share, let the portal give it a restore
+# token, so its next share of the same source skips the picker.
+restore = true
 
 [edit]
 # The editor `e` opens a shot in; {file} is the shot. Unset: satty, else

@@ -104,6 +104,16 @@ pub fn default_monitor(desk: &Desk, want: &str) -> Option<String> {
     Some(format!("[SELECTION]/screen:{}", m.name))
 }
 
+/// The line with the restore flag (`[SELECTION]r/...`) when `restore`:
+/// the portal then gives the app a restore token, and the app's next share
+/// of the same source starts without asking.
+pub fn restorable(line: &str, restore: bool) -> String {
+    match line.strip_prefix("[SELECTION]/") {
+        Some(rest) if restore => format!("[SELECTION]r/{rest}"),
+        _ => line.to_string(),
+    }
+}
+
 /// The last answer, for the portal's second ask.
 #[derive(Debug, Clone, Default)]
 pub struct Memory {
@@ -198,6 +208,19 @@ mod tests {
             default_monitor(&d, "HDMI-A-9").unwrap(),
             "[SELECTION]/screen:DP-3"
         );
+    }
+
+    #[test]
+    fn the_restore_flag_goes_before_the_slash() {
+        assert_eq!(
+            restorable("[SELECTION]/screen:DP-2", true),
+            "[SELECTION]r/screen:DP-2"
+        );
+        assert_eq!(
+            restorable("[SELECTION]/window:7", false),
+            "[SELECTION]/window:7"
+        );
+        assert_eq!(restorable("odd", true), "odd");
     }
 
     #[test]

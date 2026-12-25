@@ -120,8 +120,12 @@ A pick also answers the portal's next ask for a minute, since Chrome asks
 twice per share.
 The portal passes
 .B \-\-allow\-token
-when the app may keep a restore token; Lineside accepts it and never asks
-the portal to restore a share.
+when the app asked to keep a restore token; Lineside then adds the
+.B r
+flag, so the app's next share of the same source starts without the picker
+(unless
+.B share.restore
+is false).
 .TP
 .BR toggle " [" \-\-center ]
 Open or close the drawer next to the lamp that was clicked (waybar runs this).

@@ -169,8 +169,12 @@ With `share.ask = false` it prints `share.monitor` (`leftmost`, `focused`
 or a connector name) without opening anything. Otherwise it opens the
 picker with window and monitor modes. Either way the line is remembered
 for `share.remember_secs` and answers the portal's next request once:
-Chrome asks twice per share. The portal's `--allow-token` is accepted and
-ignored, so no share is restored without asking.
+Chrome asks twice per share. When the portal passes `--allow-token` (the
+app asked to persist the share) and `share.restore` is on (the default),
+the line carries the `r` flag (`[SELECTION]r/screen:DP-3`): the portal
+hands the app a restore token, and its next share of the same source
+starts without the picker. `share.restore = false` keeps every share
+asking.
 
 ## Protocol
 
@@ -196,7 +200,7 @@ Events to the board: `Snapshot`, `Show {anchor}`, `Toggle {anchor}`,
 has them. `packaging/examples/config.toml` is every key with its default:
 `[shots] dir, clipboard, hide`, `[shim] enabled, dir`, `[marks] color`,
 `[lamp] fresh_minutes`,
-`[share] ask, monitor, remember_secs`, `[edit] command`, `[bar] namespace, show_count`,
+`[share] ask, monitor, remember_secs, restore`, `[edit] command`, `[bar] namespace, show_count`,
 `[drawer] width, max_height, gap`, `[theme] font`.
 
 ## After 0.1
