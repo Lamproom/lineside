@@ -58,6 +58,14 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<Session>,
     },
+    /// Pins a shot on screen above everything (`lineside pin`): the newest
+    /// when `id` is left out.
+    Pin {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<Session>,
+    },
     /// Takes a shot (or, in colour mode, a colour) and answers when it is
     /// on the shelf. The reply waits for the pick.
     Capture {
@@ -263,6 +271,13 @@ pub enum Event {
     /// Closes the picker: the pick was answered or given up.
     EndPick {
         id: u64,
+    },
+    /// Pins a shot on screen: its path, and the monitor to put it on
+    /// (the focused one).
+    Pin {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monitor: Option<String>,
     },
     /// The daemon is going away for good: the board exits too.
     Quit,

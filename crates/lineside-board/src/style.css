@@ -40,3 +40,21 @@ window.drawer.scale-large .ask .what,
 window.drawer.scale-large .shot .name { font-size: 15px; }
 window.drawer.scale-large .shot .sub,
 window.drawer.scale-large .shot .actions button { font-size: 13px; }
+
+/* A pinned shot: the picture, a hairline, and its x. */
+window.lineside-pin { background: transparent; }
+window.lineside-pin .pinned {
+  border: 1px solid alpha(@ba_fg, 0.25);
+  box-shadow: 0 6px 24px alpha(black, 0.45);
+}
+window.lineside-pin button.close {
+  margin: 6px;
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0;
+  border-radius: 11px;
+  background: alpha(black, 0.55);
+  color: white;
+  opacity: 0.85;
+}
+window.lineside-pin button.close:hover { opacity: 1; background: alpha(black, 0.75); }

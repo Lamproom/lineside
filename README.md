@@ -103,6 +103,7 @@ lineside window [--active] [--delay SECS] [--json]
 lineside monitor [--focused] [--delay SECS] [--json]
 lineside colour [--notify]                        a pixel's hex and the nearest suite token
 lineside text [--active | --focused] [--notify]   drag over words, copy their text
+lineside pin [ID]                                 a shot on screen above everything
 lineside last [N] [--path | --json]               the newest shot, or the Nth newest
 lineside ls [--since SPAN] [--app NAME] [--text WORDS] [--limit N] [--json]
 lineside request WHAT [--timeout SPAN] [--json]   ask for a shot and wait for it

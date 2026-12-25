@@ -6,7 +6,7 @@ _lineside_apps() {
 _lineside() {
     local cur=${COMP_WORDS[COMP_CWORD]}
     local prev=${COMP_WORDS[COMP_CWORD-1]}
-    local commands="region retake window monitor colour text last ls request pick share-pick toggle show hide status bar daemon restart help --version"
+    local commands="region retake window monitor colour text pin last ls request pick share-pick toggle show hide status bar daemon restart help --version"
     if [[ $COMP_CWORD -eq 1 ]]; then
         COMPREPLY=($(compgen -W "$commands" -- "$cur"))
         return

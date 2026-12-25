@@ -10,6 +10,7 @@
 
 use crate::act::{self, Errors, describe, set_class};
 use crate::picker::Picker;
+use crate::pin::Pins;
 use bar_anchor::Anchor;
 use bar_anchor::drawer::{Close, Drawer, Opening, Options, Presence, ToggleAction};
 use bar_anchor::keys::{self, Nav, NavKeys, Press};
@@ -109,6 +110,7 @@ struct Tile {
 pub struct Board {
     pub drawer: Rc<Drawer>,
     pub picker: Rc<Picker>,
+    pins: Rc<Pins>,
     tx: async_channel::Sender<Msg>,
     errors: Errors,
     snap: RefCell<Option<Snapshot>>,
@@ -272,10 +274,12 @@ impl Board {
             }));
         }
         let picker = Picker::new(app, etx.clone());
+        let pins = Pins::new(app);
 
         let b = Rc::new(Board {
             drawer,
             picker,
+            pins,
             tx,
             errors: etx,
             snap: RefCell::new(None),
@@ -446,8 +450,14 @@ impl Board {
             }
             Event::EndPick { id } => self.picker.end(id),
             // The daemon is going away: so does everything it drew.
+            Event::Pin { path, monitor } => {
+                if let Err(e) = self.pins.open(std::path::Path::new(&path), monitor.as_deref()) {
+                    self.notice.flash(&e, Tone::Error, Tone::Error.lasts());
+                }
+            }
             Event::Quit => {
                 self.picker.end_any();
+                self.pins.close_all();
                 self.drawer.exit(0);
             }
         }
@@ -823,6 +833,11 @@ impl Board {
             ),
             ("Path", "Copy its path (p)", Box::new(|b, s| b.copy_path(s))),
             ("Edit", "Edit it (e)", Box::new(|b, s| b.edit(s))),
+            (
+                "Pin",
+                "Pin it on screen above everything (n)",
+                Box::new(|b, s| b.pin(s)),
+            ),
         ];
         if s.pair.is_some() {
             buttons.insert(
@@ -991,6 +1006,19 @@ impl Board {
         }
     }
 
+    /// Pins a shot through the daemon, which picks the focused monitor; the
+    /// drawer closes so the pin is seen.
+    fn pin(&self, s: &Shot) {
+        act::send(
+            &self.errors,
+            Request::Pin {
+                id: Some(s.id),
+                session: None,
+            },
+        );
+        self.drawer.close(Close::Asked);
+    }
+
     fn copy(&self, s: &Shot) {
         act::copy_image(&self.errors, &s.path_buf());
         self.footer
@@ -1127,6 +1155,11 @@ impl Board {
             gdk::Key::b => {
                 if let Some(s) = shot() {
                     self.copy_pair(&s);
+                }
+            }
+            gdk::Key::n => {
+                if let Some(s) = shot() {
+                    self.pin(&s);
                 }
             }
             gdk::Key::o => {

@@ -153,6 +153,20 @@ picture is cached in `~/.cache/lineside/pairs/<before>-<after>.png` and
 remade when either shot is newer. A pair whose before is gone copies
 nothing and says so.
 
+## Pins
+
+`lineside pin [ID]` (the drawer's Pin button, `n`) asks the daemon, which
+looks the shot up (the newest without an ID) and sends the board
+`Pin {path, monitor}` with the focused monitor, starting the board if it is
+not running. The board opens a layer-shell window per pin on the overlay
+layer (namespace `lineside-pin`), anchored top left and placed by its
+margins, 48 px in from the monitor's top right, each further pin 32 px down
+and left. It starts at most 45% of the monitor either way (never larger than
+the shot's logical size); the wheel scales it from 10% to 200%. A drag
+moves its margins. Its keyboard is on demand: Esc closes it once it has
+been clicked, the x always. Pins live in the board process and go when the
+daemon quits.
+
 ## The shelf
 
 `~/.local/state/lineside/shelf.db` (SQLite) indexes the PNGs in
@@ -232,7 +246,7 @@ reply line, except `Subscribe`, which keeps the connection and gets events.
 Requests: `Ping`, `Snapshot`, `Subscribe {kind: bar|board}`, `Toggle`,
 `Show`, `Hide`, `Capture {mode, now, delay_ms, answer, session}`,
 `Text {mode, now, session}`,
-`Pick {mode, modes, prompt, session}`, `Picked {id, selection}`,
+`Pick {mode, modes, prompt, session}`, `Picked {id, selection}`, `Pin {id, session}`,
 `Ask {what, cwd, timeout_ms}`, `Answer {ask, shot}`, `Decline {ask}`,
 `Share {windows, allow_token, session}`, `Presence {open}`, `Quit`.
 
@@ -241,7 +255,7 @@ coordinates). A reply has `ok` and, as needed, `error`, `snapshot`, `version`, `
 `selection`, `colour`, `text`, `line`, `cancelled`, `stale`.
 
 Events to the board: `Snapshot`, `Show {anchor}`, `Toggle {anchor}`,
-`Hide`, `Pick {spec}`, `EndPick {id}`, `Quit`. The bar gets its line only.
+`Hide`, `Pick {spec}`, `EndPick {id}`, `Pin {path, monitor}`, `Quit`. The bar gets its line only.
 
 ## Config
 
@@ -257,7 +271,6 @@ has them. `packaging/examples/config.toml` is every key with its default:
 Filed as tasks in Waybill project `lineside`:
 
 - Redaction of secrets Signal Box knows, before a shot leaves the shelf.
-- Pin a shot on screen above everything.
 - Shots Switchyard asks for at the end of a task, and frame grabs from
   Logbook's recordings.
 - Tidy rules: archive or delete old shots by age and app.

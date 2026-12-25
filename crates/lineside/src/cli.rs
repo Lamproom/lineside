@@ -33,6 +33,9 @@ Usage:
                                     drag over words: their text is copied and
                                     printed (read by tesseract); --notify says
                                     what was copied
+  lineside pin [ID]                 pin a shot on screen above everything (the newest
+                                    when ID is left out): drag to move, scroll to
+                                    resize, Esc or its x to close
   lineside last [N] [--path | --json]
                                     the Nth newest shot (1, the default, is the last)
   lineside ls [--since SPAN] [--app NAME] [--text WORDS] [--limit N] [--json]
@@ -125,6 +128,7 @@ pub fn run(args: &[String]) -> Result<i32> {
         Some("retake") => retake(flag(rest, "--json")),
         Some("colour" | "color") => colour(flag(rest, "--notify")),
         Some("text") => text(rest),
+        Some("pin") => pin(rest),
         Some("last") => last(rest),
         Some("ls" | "list") => ls(rest),
         Some("request") => request(rest),
@@ -214,6 +218,26 @@ fn retake(json: bool) -> Result<i32> {
     };
     let shot = r.shot.ok_or_else(|| anyhow!("the daemon kept no shot"))?;
     print_shot(&shot, json)?;
+    Ok(0)
+}
+
+fn pin(args: &[String]) -> Result<i32> {
+    let id = match positional(args, &[]).first() {
+        Some(s) => Some(
+            s.trim_start_matches('#')
+                .parse::<u64>()
+                .map_err(|_| anyhow!("`lineside pin ID` takes a shot number, not `{s}`"))?,
+        ),
+        None => None,
+    };
+    ensure_daemon()?;
+    let r = send(&Request::Pin {
+        id,
+        session: Session::current(),
+    })?;
+    if let Some(shot) = r.shot {
+        println!("{}", shot.path);
+    }
     Ok(0)
 }
 
@@ -868,6 +892,7 @@ mod tests {
             "hide",
             "status",
             "retake",
+            "pin",
             "bar",
             "daemon",
             "restart",

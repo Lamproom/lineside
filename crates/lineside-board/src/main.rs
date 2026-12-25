@@ -18,6 +18,8 @@ mod drawer;
 mod linux;
 #[cfg(target_os = "linux")]
 mod picker;
+#[cfg(target_os = "linux")]
+mod pin;
 
 #[cfg(target_os = "linux")]
 fn main() -> gtk::glib::ExitCode {

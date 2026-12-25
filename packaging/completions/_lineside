@@ -16,6 +16,7 @@ _lineside() {
         'monitor:one click on a monitor'
         'colour:pick a pixel and copy its hex'
         'text:drag over words and copy their text'
+        'pin:pin a shot on screen above everything'
         'last:the newest shot (or the Nth newest)'
         'ls:the shelf, newest first'
         'request:ask for a shot and wait for it'

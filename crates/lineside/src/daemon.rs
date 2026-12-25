@@ -855,6 +855,7 @@ fn handle(d: Shared, stream: Stream) {
                 session,
                 false,
             )),
+            Request::Pin { id, session } => reply_of(pin(&d, id, session)),
             Request::Capture {
                 mode,
                 now,
@@ -959,6 +960,43 @@ fn handle(d: Shared, stream: Stream) {
 
 /// A click on the lamp: the drawer opens, the lamp's frost ends, and the
 /// shelf catches up with the folder.
+/// Sends a shot to the board to pin, on the focused monitor.
+fn pin(d: &Shared, id: Option<u64>, session: Option<Session>) -> Result<Reply> {
+    let shot = {
+        let st = d.lock();
+        match id {
+            Some(id) => st.store.get(id)?,
+            None => st.store.nth_latest(1)?,
+        }
+    };
+    let shot = shot.ok_or_else(|| match id {
+        Some(id) => anyhow!("no shot #{id} on the shelf"),
+        None => anyhow!("the shelf is empty"),
+    })?;
+    if !shot.path_buf().exists() {
+        return Err(anyhow!("#{} is gone from {}", shot.id, shot.path));
+    }
+    let monitor = capture::read_desk()
+        .ok()
+        .and_then(|desk| desk.focused_monitor().map(|m| m.name.clone()));
+    let mut st = d.lock();
+    if session.is_some() {
+        st.session = session;
+    }
+    to_board(
+        d,
+        &mut st,
+        Event::Pin {
+            path: shot.path.clone(),
+            monitor,
+        },
+    );
+    Ok(Reply {
+        shot: Some(Box::new(shot)),
+        ..Reply::ok()
+    })
+}
+
 fn open(d: &Shared, ev: Event, session: Option<Session>) {
     {
         let mut st = d.lock();
