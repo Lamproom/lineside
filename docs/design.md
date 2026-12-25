@@ -66,6 +66,7 @@ runs no processes and has no GTK, so every rule below has a test there.
 | Space | the window under the pointer | | |
 | A, C, D | arm the pen (arrow, circle, draw); the same letter again puts it away | the same | the same |
 | Right-click, Backspace | forget the first corner, else cancel | cancel | cancel |
+| Shift held | corners snap to the nearest edge of a window shown on that monitor, or of the monitor, within 12 px, across and down on their own; letting go puts the corner back under the pointer | | |
 | Tab | next mode of those offered | | |
 | 1 to 9 | that monitor, in the order Hyprland lists them | | |
 | Esc | cancel | | |
@@ -241,7 +242,6 @@ Filed as tasks in Waybill project `lineside`:
   the same region side by side.
 - Redaction of secrets Signal Box knows, before a shot leaves the shelf.
 - Pin a shot on screen above everything.
-- Snap a region's edges to window edges with Shift.
 - Shots Switchyard asks for at the end of a task, and frame grabs from
   Logbook's recordings.
 - Tidy rules: archive or delete old shots by age and app.

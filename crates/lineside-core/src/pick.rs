@@ -14,6 +14,10 @@
 //! placed on it the same way a region is, with two clicks or a drag. Space
 //! takes the shot, a right click takes back the last mark. Without a letter
 //! none of this happens.
+//!
+//! While Shift is held, a region's corners snap to the nearest edge of a
+//! window shown on that monitor (or of the monitor) within [`SNAP`]
+//! pixels, across and down on their own.
 
 use crate::geom::{Desk, Rect, Window};
 use crate::mark::{Mark, Tool};
@@ -22,6 +26,9 @@ use serde::{Deserialize, Serialize};
 /// How far a press moves before it is a drag, in logical pixels. A click on
 /// a worn switch can move a little while it bounces.
 pub const DRAG: i32 = 6;
+/// How near an edge a corner must be to snap to it while Shift is held, in
+/// logical pixels.
+pub const SNAP: i32 = 12;
 /// How far the pen moves before its line gets another point.
 const STEP: i32 = 3;
 
@@ -104,6 +111,40 @@ pub enum Input {
     Tool(Tool),
     /// A digit: that monitor, counting from the left.
     Number(usize),
+    /// Shift went down (true) or up: a region's corners snap to edges.
+    Snap(bool),
+}
+
+/// A point moved to the nearest window or monitor edge within [`SNAP`],
+/// across and down on their own. A corner is a pixel inside the shot, so a
+/// window's right and bottom edges are its last column and row.
+pub fn snap(desk: &Desk, (x, y): (i32, i32)) -> (i32, i32) {
+    let Some(mon) = desk.monitor_at(x, y) else {
+        return (x, y);
+    };
+    let mut xs = vec![mon.rect.x, mon.rect.right() - 1];
+    let mut ys = vec![mon.rect.y, mon.rect.bottom() - 1];
+    for w in desk
+        .windows
+        .iter()
+        .filter(|w| w.pinned || mon.workspaces.contains(&w.workspace))
+    {
+        let r = w.rect.intersect(&mon.rect);
+        if r.is_empty() {
+            continue;
+        }
+        xs.extend([r.x, r.right() - 1]);
+        ys.extend([r.y, r.bottom() - 1]);
+    }
+    let near = |v: i32, edges: &[i32]| {
+        edges
+            .iter()
+            .copied()
+            .filter(|e| (e - v).abs() <= SNAP)
+            .min_by_key(|e| (e - v).abs())
+            .unwrap_or(v)
+    };
+    (near(x, &xs), near(y, &ys))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -155,6 +196,10 @@ pub struct Picker {
     marks: Vec<Mark>,
     placing: Option<Placing>,
     settled: Option<Settled>,
+    /// Shift is held: region corners snap to edges.
+    snapping: bool,
+    /// Where the pointer really is, before any snap.
+    raw: Option<(i32, i32)>,
 }
 
 impl Picker {
@@ -178,7 +223,14 @@ impl Picker {
             marks: vec![],
             placing: None,
             settled: None,
+            snapping: false,
+            raw: None,
         }
+    }
+
+    /// Shift is held and a region's corners snap.
+    pub fn snapping(&self) -> bool {
+        self.snapping
     }
 
     /// Lets the letters draw on what is picked.
@@ -315,9 +367,42 @@ impl Picker {
     }
 
     pub fn input(&mut self, i: Input) -> Outcome {
+        if let Input::Snap(on) = i {
+            self.snapping = on;
+            // The corner under the pointer moves at once.
+            if let Some(p) = self.raw
+                && self.picked.is_none()
+            {
+                return self.input(Input::Motion(p.0, p.1));
+            }
+            return Outcome::Pending;
+        }
+        if let Input::Motion(x, y) | Input::Press(x, y) | Input::Release(x, y) = i {
+            self.raw = Some((x, y));
+        }
         if self.picked.is_some() {
             return self.draw(i);
         }
+        let i = if self.snapping && self.mode == Mode::Region {
+            let at = |p| snap(&self.desk, p);
+            match i {
+                Input::Motion(x, y) => {
+                    let (x, y) = at((x, y));
+                    Input::Motion(x, y)
+                }
+                Input::Press(x, y) => {
+                    let (x, y) = at((x, y));
+                    Input::Press(x, y)
+                }
+                Input::Release(x, y) => {
+                    let (x, y) = at((x, y));
+                    Input::Release(x, y)
+                }
+                other => other,
+            }
+        } else {
+            i
+        };
         match i {
             Input::Motion(x, y) => {
                 self.pointer = Some((x, y));
@@ -410,6 +495,8 @@ impl Picker {
                 }
                 Outcome::Pending
             }
+            // Taken before the match.
+            Input::Snap(_) => Outcome::Pending,
         }
     }
 
@@ -548,7 +635,7 @@ impl Picker {
             // be bouncing.
             Input::SnapWindow if self.marks.is_empty() => {}
             Input::SnapWindow | Input::Enter => return self.finish(),
-            Input::NextMode(_) | Input::Number(_) => {}
+            Input::NextMode(_) | Input::Number(_) | Input::Snap(_) => {}
         }
         Outcome::Pending
     }
@@ -572,6 +659,41 @@ mod tests {
             Outcome::Done(s) => *s,
             other => panic!("not done: {other:?}"),
         }
+    }
+
+    #[test]
+    fn shift_snaps_corners_to_window_edges() {
+        let d = desk();
+        // kitty spans 2570..=3829 by 50..=1429 on DP-2.
+        assert_eq!(snap(&d, (2575, 58)), (2570, 50));
+        assert_eq!(snap(&d, (3822, 1436)), (3829, 1439));
+        // Too far from any edge across; down meets pavucontrol's top.
+        assert_eq!(snap(&d, (2700, 305)), (2700, 300));
+        assert_eq!(snap(&d, (2700, 600)), (2700, 600));
+        // The monitor's own edge.
+        assert_eq!(snap(&d, (2563, 700)), (2560, 700));
+        // Off every monitor: as it is.
+        assert_eq!(snap(&d, (9000, 9000)), (9000, 9000));
+
+        let mut p = region();
+        p.input(Input::Snap(true));
+        assert!(p.snapping());
+        p.input(Input::Press(2575, 58));
+        p.input(Input::Release(2575, 58));
+        p.input(Input::Motion(3822, 1420));
+        assert_eq!(p.hover(), Some(Rect::new(2570, 50, 1260, 1380)));
+        // Shift up: the corner follows the pointer again.
+        p.input(Input::Snap(false));
+        assert_eq!(p.hover(), Some(Rect::new(2570, 50, 1253, 1371)));
+        p.input(Input::Snap(true));
+        let s = done(p.input(Input::Press(3822, 1420)));
+        assert_eq!(s.rect, Rect::new(2570, 50, 1260, 1380));
+
+        // Other modes take what they take, Shift or not.
+        let mut w = Picker::new(desk(), Mode::Window, &[]);
+        w.input(Input::Snap(true));
+        let s = done(w.input(Input::Press(2575, 58)));
+        assert_eq!(s.window.unwrap().class, "kitty");
     }
 
     #[test]

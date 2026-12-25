@@ -260,8 +260,9 @@ impl Picker {
 
         let motion = gtk::EventControllerMotion::new();
         let w = Rc::downgrade(self);
-        motion.connect_motion(move |_, x, y| {
+        motion.connect_motion(move |c, x, y| {
             if let Some(p) = w.upgrade() {
+                p.shift(c.current_event_state());
                 p.input(Input::Motion(origin.0 + x as i32, origin.1 + y as i32));
             }
         });
@@ -273,6 +274,7 @@ impl Picker {
         click.connect_pressed(move |g, _, x, y| {
             let Some(p) = w.upgrade() else { return };
             let (x, y) = (origin.0 + x as i32, origin.1 + y as i32);
+            p.shift(g.current_event_state());
             match g.current_button() {
                 1 => p.input(Input::Press(x, y)),
                 3 => p.input(Input::Back),
@@ -298,6 +300,7 @@ impl Picker {
                 return glib::Propagation::Stop;
             }
             let input = match key {
+                gdk::Key::Shift_L | gdk::Key::Shift_R => Input::Snap(true),
                 gdk::Key::Escape => Input::Cancel,
                 gdk::Key::Tab | gdk::Key::ISO_Left_Tab => Input::NextMode(
                     key == gdk::Key::ISO_Left_Tab || mods.contains(gdk::ModifierType::SHIFT_MASK),
@@ -319,22 +322,34 @@ impl Picker {
             glib::Propagation::Stop
         });
         let w = Rc::downgrade(self);
-        keys.connect_key_released(move |_, _, code, _| {
-            if let Some(p) = w.upgrade()
-                && p.down.get() == Some(code)
-            {
+        keys.connect_key_released(move |_, key, code, _| {
+            let Some(p) = w.upgrade() else { return };
+            if p.down.get() == Some(code) {
                 p.down.set(None);
+            }
+            if matches!(key, gdk::Key::Shift_L | gdk::Key::Shift_R) {
+                p.input(Input::Snap(false));
             }
         });
         win.add_controller(keys);
         (win, area, banner)
     }
 
+    /// Follows Shift from a pointer event's modifiers, for a Shift pressed
+    /// before the picker had the keyboard.
+    fn shift(self: &Rc<Self>, mods: gdk::ModifierType) {
+        let on = mods.contains(gdk::ModifierType::SHIFT_MASK);
+        let now = self.active.borrow().as_ref().map(|a| a.rules.snapping());
+        if now.is_some_and(|s| s != on) {
+            self.input(Input::Snap(on));
+        }
+    }
+
     fn input(self: &Rc<Self>, i: Input) {
         let (outcome, changed) = {
             let mut guard = self.active.borrow_mut();
             let Some(a) = guard.as_mut() else { return };
-            let shown = |r: &Rules| (r.mode(), r.tool(), r.marking().is_some());
+            let shown = |r: &Rules| (r.mode(), r.tool(), r.marking().is_some(), r.snapping());
             let before = shown(&a.rules);
             let o = a.rules.input(i);
             (o, shown(&a.rules) != before)
@@ -655,8 +670,11 @@ fn banner(rules: &Rules, ink: (u8, u8, u8)) -> (String, String) {
         ));
     }
     let hint = match (mode, rules.tool()) {
+        (Mode::Region, None) if rules.snapping() => {
+            "corners snap to window edges \u{b7} let go of Shift to place freely"
+        }
         (Mode::Region, None) => {
-            "click one corner, then the other \u{b7} Space window \u{b7} right-click undo"
+            "click one corner, then the other \u{b7} Shift snaps \u{b7} Space window \u{b7} right-click undo"
         }
         (Mode::Region, Some(_)) => "click one corner, then the other, then draw on it",
         (Mode::Window, None) => "click a window",

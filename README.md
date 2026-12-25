@@ -80,7 +80,8 @@ shot shows at the top with **Take it**, **Send selected** and **Decline**.
 <kbd>o</kbd> opens, <kbd>a</kbd> sends the selected shot to the agent,
 <kbd>t</kbd> takes a new one and <kbd>Esc</kbd> closes.
 
-In the picker, <kbd>Space</kbd> takes the window under the pointer,
+In the picker, holding <kbd>Shift</kbd> snaps a region's corners to the
+nearest window edge, <kbd>Space</kbd> takes the window under the pointer,
 <kbd>Tab</kbd> switches between region, window and monitor, right-click or
 <kbd>Backspace</kbd> undoes the first corner, a digit takes that monitor and
 <kbd>Esc</kbd> cancels. A loupe shows the pixels under the pointer.
