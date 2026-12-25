@@ -670,8 +670,8 @@ mod tests {
         // Too far from any edge across; down meets pavucontrol's top.
         assert_eq!(snap(&d, (2700, 305)), (2700, 300));
         assert_eq!(snap(&d, (2700, 600)), (2700, 600));
-        // The monitor's own edge.
-        assert_eq!(snap(&d, (2563, 700)), (2560, 700));
+        // The monitor's own edge, away from pavucontrol's bottom at y=699.
+        assert_eq!(snap(&d, (2563, 800)), (2560, 800));
         // Off every monitor: as it is.
         assert_eq!(snap(&d, (9000, 9000)), (9000, 9000));
 
