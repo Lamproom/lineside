@@ -19,6 +19,8 @@ Usage:
                                     mode, Esc: cancel) and keep it; prints its path.
                                     A, C or D before the second click: draw an arrow,
                                     a circle or a line on it, then Space
+  lineside retake [--json]          the last region again, no picker; the shot pairs
+                                    with the one it repeats (before and after)
   lineside window [--active] [--delay SECS] [--json]
                                     one click on a window; --active takes the window
                                     with focus without asking
@@ -120,6 +122,7 @@ pub fn run(args: &[String]) -> Result<i32> {
         Some(cmd @ ("region" | "window" | "monitor")) => {
             shoot(Mode::parse(cmd).unwrap_or_default(), rest)
         }
+        Some("retake") => retake(flag(rest, "--json")),
         Some("colour" | "color") => colour(flag(rest, "--notify")),
         Some("text") => text(rest),
         Some("last") => last(rest),
@@ -199,6 +202,18 @@ fn shoot(mode: Mode, args: &[String]) -> Result<i32> {
     };
     let shot = r.shot.ok_or_else(|| anyhow!("the daemon kept no shot"))?;
     print_shot(&shot, flag(args, "--json"))?;
+    Ok(0)
+}
+
+fn retake(json: bool) -> Result<i32> {
+    let req = Request::Retake {
+        session: Session::current(),
+    };
+    let Some(r) = send_waiting(&req)? else {
+        return Ok(1);
+    };
+    let shot = r.shot.ok_or_else(|| anyhow!("the daemon kept no shot"))?;
+    print_shot(&shot, json)?;
     Ok(0)
 }
 
@@ -852,6 +867,7 @@ mod tests {
             "show",
             "hide",
             "status",
+            "retake",
             "bar",
             "daemon",
             "restart",

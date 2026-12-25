@@ -3,10 +3,11 @@ function __lineside_apps
     lineside ls --json --limit 300 2>/dev/null | string match -r -g '"app": *"([^"]*)"' | sort -u
 end
 
-set -l commands region window monitor colour color text last ls list request pick share-pick toggle show hide status bar daemon restart help
+set -l commands region retake window monitor colour color text last ls list request pick share-pick toggle show hide status bar daemon restart help
 complete -c lineside -f
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -l version -d 'print the version'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a region -d 'pick a region with two clicks and keep it'
+complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a retake -d 'the last region again, paired with it'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a window -d 'one click on a window'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a monitor -d 'one click on a monitor'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a colour -d 'pick a pixel and copy its hex'
@@ -40,4 +41,4 @@ complete -c lineside -n "__fish_seen_subcommand_from pick" -l mode -x -a "region
 complete -c lineside -n "__fish_seen_subcommand_from pick" -l prompt -x -d 'what the selection is for'
 complete -c lineside -n "__fish_seen_subcommand_from share-pick" -l allow-token -d 'the portal allows a restore token (ignored)'
 complete -c lineside -n "__fish_seen_subcommand_from toggle show" -l center -d 'open centered on the screen'
-complete -c lineside -n "__fish_seen_subcommand_from region window monitor last ls list request pick status" -l json -d 'print JSON'
+complete -c lineside -n "__fish_seen_subcommand_from region retake window monitor last ls list request pick status" -l json -d 'print JSON'

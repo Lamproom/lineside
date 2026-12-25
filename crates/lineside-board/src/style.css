@@ -19,6 +19,9 @@
   background: @ba_well;
   min-height: 112px;
 }
+/* A retake: its before on the left, joined at the middle. */
+.shot .pair .before { border-top-right-radius: 0; border-bottom-right-radius: 0; opacity: 0.8; }
+.shot .pair .thumb:not(.before) { border-top-left-radius: 0; border-bottom-left-radius: 0; }
 .shot .name { font-size: 12px; }
 .shot .sub { font-size: 10.5px; font-feature-settings: "tnum"; }
 .shot .actions button { font-size: 10.5px; padding: 1px 7px; min-height: 0; }

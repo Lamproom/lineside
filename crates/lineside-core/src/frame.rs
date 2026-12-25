@@ -217,6 +217,32 @@ pub fn load_png(path: &Path) -> Result<Image> {
     })
 }
 
+/// The background between and around a joined pair (bar-anchor's night).
+pub const PAIR_BG: (u8, u8, u8) = (0x2e, 0x34, 0x40);
+/// The gap between a joined pair, in pixels.
+pub const PAIR_GAP: u32 = 16;
+
+/// Two pictures side by side, `before` on the left, with a gap between and
+/// the shorter one centred down: a before and after in one image.
+pub fn side_by_side(before: &Image, after: &Image) -> Image {
+    let width = before.width + PAIR_GAP + after.width;
+    let height = before.height.max(after.height);
+    let (r, g, b) = PAIR_BG;
+    let mut rgb: Vec<u8> = std::iter::repeat_n([r, g, b], (width * height) as usize)
+        .flatten()
+        .collect();
+    for (img, left) in [(before, 0), (after, before.width + PAIR_GAP)] {
+        let top = (height - img.height) / 2;
+        let row = (img.width * 3) as usize;
+        for y in 0..img.height {
+            let from = (y * img.width * 3) as usize;
+            let to = (((top + y) * width + left) * 3) as usize;
+            rgb[to..to + row].copy_from_slice(&img.rgb[from..from + row]);
+        }
+    }
+    Image { width, height, rgb }
+}
+
 /// A smaller copy at most `max_w` by `max_h`, each pixel the average of
 /// the ones it covers. Never larger than the picture.
 pub fn thumbnail(img: &Image, max_w: u32, max_h: u32) -> Image {
@@ -263,6 +289,22 @@ pub fn thumb_path(id: u64) -> std::path::PathBuf {
     crate::paths::thumbs_dir().join(format!("{id}.png"))
 }
 
+/// A before and after joined side by side, made when missing or older than
+/// either shot.
+pub fn ensure_pair(before: (u64, &Path), after: (u64, &Path)) -> Result<std::path::PathBuf> {
+    let out = crate::paths::pairs_dir().join(format!("{}-{}.png", before.0, after.0));
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if let (Some(t), Some(b), Some(a)) = (modified(&out), modified(before.1), modified(after.1))
+        && t >= b
+        && t >= a
+    {
+        return Ok(out);
+    }
+    let joined = side_by_side(&load_png(before.1)?, &load_png(after.1)?);
+    save_png(&joined, &out)?;
+    Ok(out)
+}
+
 /// The thumbnail for a shot, made from the shot when it is missing or
 /// older than the shot (an edit wrote over it).
 pub fn ensure_thumb(id: u64, shot: &Path) -> Result<std::path::PathBuf> {
@@ -294,6 +336,28 @@ pub fn png_size(path: &Path) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairs_sit_side_by_side_centred() {
+        let before = Image {
+            width: 2,
+            height: 2,
+            rgb: vec![10; 12],
+        };
+        let after = Image {
+            width: 1,
+            height: 4,
+            rgb: vec![200; 12],
+        };
+        let j = side_by_side(&before, &after);
+        assert_eq!((j.width, j.height), (2 + PAIR_GAP + 1, 4));
+        assert_eq!(j.pixel(0, 0), Some(PAIR_BG));
+        assert_eq!(j.pixel(1, 1), Some((10, 10, 10)));
+        assert_eq!(j.pixel(0, 3), Some(PAIR_BG));
+        assert_eq!(j.pixel(2, 1), Some(PAIR_BG));
+        assert_eq!(j.pixel(2 + PAIR_GAP, 0), Some((200, 200, 200)));
+        assert_eq!(j.pixel(2 + PAIR_GAP, 3), Some((200, 200, 200)));
+    }
 
     fn ppm(w: u32, h: u32) -> Vec<u8> {
         let mut b = format!("P6\n# grim\n{w} {h}\n255\n").into_bytes();

@@ -135,6 +135,24 @@ and 2x below 800 px on its long side, with a white margin, sent as an
 of blank lines. No text exits 1; `--notify` says what was copied or that
 nothing was.
 
+## Retakes and pairs
+
+The daemon remembers the last region shot (its rectangle, monitor and
+shot number) in `~/.local/state/lineside/last-region.json`, so it outlives
+a restart. `lineside retake` (Super+Shift+P) freezes the desk and keeps that
+rectangle again with no picker, cut to what the monitors show now; it fails
+with a message when there is no last region or it is off every monitor.
+The new shot's `pair` is the shot it repeats, and it becomes the last
+region's shot, so retakes chain: each pairs with the one before.
+
+A shot with a pair shows in the drawer as both thumbnails side by side,
+before on the left, with "after #N". `b` (or its Pair button) copies the
+two joined into one PNG, `frame::side_by_side`: before, a 16 px gap,
+after, the shorter centred down, on the bar's night colour. The joined
+picture is cached in `~/.cache/lineside/pairs/<before>-<after>.png` and
+remade when either shot is newer. A pair whose before is gone copies
+nothing and says so.
+
 ## The shelf
 
 `~/.local/state/lineside/shelf.db` (SQLite) indexes the PNGs in
@@ -238,8 +256,6 @@ has them. `packaging/examples/config.toml` is every key with its default:
 
 Filed as tasks in Waybill project `lineside`:
 
-- Retake the last region (Super+Shift+P), and pairs: before and after of
-  the same region side by side.
 - Redaction of secrets Signal Box knows, before a shot leaves the shelf.
 - Pin a shot on screen above everything.
 - Shots Switchyard asks for at the end of a task, and frame grabs from

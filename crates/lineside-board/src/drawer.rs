@@ -41,6 +41,11 @@ pub enum Msg {
         id: u64,
         path: PathBuf,
     },
+    /// A before and after joined into one picture, ready to copy.
+    Paired {
+        after: u64,
+        result: Result<PathBuf, String>,
+    },
     /// The whole shelf, read off the GTK thread.
     Shelf {
         kept: u64,
@@ -97,6 +102,8 @@ struct Tile {
     id: u64,
     root: gtk::Box,
     pic: gtk::Picture,
+    /// For a retake: the shot it repeats and its thumbnail, on the left.
+    before: Option<(u64, gtk::Picture)>,
 }
 
 pub struct Board {
@@ -383,8 +390,15 @@ impl Board {
             Msg::Error(e) => self.notice.flash(&e, Tone::Error, Tone::Error.lasts()),
             Msg::Thumb { id, path } => {
                 self.queued.borrow_mut().remove(&id);
-                if let Some(t) = self.tiles.borrow().iter().find(|t| t.id == id) {
-                    t.pic.set_filename(Some(&path));
+                for t in self.tiles.borrow().iter() {
+                    if t.id == id {
+                        t.pic.set_filename(Some(&path));
+                    }
+                    if let Some((b, pic)) = &t.before
+                        && *b == id
+                    {
+                        pic.set_filename(Some(&path));
+                    }
                 }
             }
             Msg::Found { query, shots } => {
@@ -394,6 +408,17 @@ impl Board {
                     self.render();
                 }
             }
+            Msg::Paired { after, result } => match result {
+                Ok(path) => {
+                    act::copy_image(&self.errors, &path);
+                    self.footer.toast(
+                        &format!("Copied #{after} with its before"),
+                        Tone::Info,
+                        widgets::TOAST,
+                    );
+                }
+                Err(e) => self.notice.flash(&e, Tone::Error, Tone::Error.lasts()),
+            },
             Msg::Shelf { kept, shots } => {
                 self.shelf_at.set(Some(kept));
                 *self.shelf.borrow_mut() = shots;
@@ -705,7 +730,7 @@ impl Board {
         self.grid.set_min_children_per_line(2);
         let now = self.snap.borrow().as_ref().map(|s| s.now).unwrap_or(0);
         for s in shown {
-            let (root, pic) = self.tile(s, now, asking);
+            let (root, pic, before) = self.tile(s, now, asking);
             let child = gtk::FlowBoxChild::new();
             child.set_focusable(false);
             child.set_child(Some(&root));
@@ -714,24 +739,57 @@ impl Board {
                 id: s.id,
                 root,
                 pic,
+                before,
             });
         }
     }
 
-    fn tile(self: &Rc<Self>, s: &Shot, now: u64, asking: bool) -> (gtk::Box, gtk::Picture) {
+    fn tile(
+        self: &Rc<Self>,
+        s: &Shot,
+        now: u64,
+        asking: bool,
+    ) -> (gtk::Box, gtk::Picture, Option<(u64, gtk::Picture)>) {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 5);
         root.add_css_class("tile");
         root.add_css_class("shot");
-        let pic = gtk::Picture::new();
-        pic.set_content_fit(gtk::ContentFit::Cover);
-        pic.set_size_request(THUMB_W, THUMB_H);
-        pic.set_can_shrink(true);
-        pic.add_css_class("thumb");
+        let picture = |w: i32| {
+            let pic = gtk::Picture::new();
+            pic.set_content_fit(gtk::ContentFit::Cover);
+            pic.set_size_request(w, THUMB_H);
+            pic.set_can_shrink(true);
+            pic.set_hexpand(true);
+            pic.add_css_class("thumb");
+            pic
+        };
+        // A retake shows the shot it repeats beside it, half and half.
+        let before = s.pair.map(|id| {
+            let pic = picture(THUMB_W / 2);
+            pic.add_css_class("before");
+            pic.set_alternative_text(Some(&format!("Before: #{id}")));
+            self.set_before_thumb(id, &pic);
+            (id, pic)
+        });
+        let pic = picture(if before.is_some() {
+            THUMB_W / 2
+        } else {
+            THUMB_W
+        });
         pic.set_alternative_text(Some(&s.caption()));
         self.set_thumb(s, &pic);
         // Every thumbnail the same shape, whatever the shot's.
         let frame = gtk::AspectFrame::new(0.5, 0.5, THUMB_W as f32 / THUMB_H as f32, false);
-        frame.set_child(Some(&pic));
+        match &before {
+            Some((_, b)) => {
+                let both = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+                both.set_homogeneous(true);
+                both.add_css_class("pair");
+                both.append(b);
+                both.append(&pic);
+                frame.set_child(Some(&both));
+            }
+            None => frame.set_child(Some(&pic)),
+        }
         frame.set_overflow(gtk::Overflow::Hidden);
         root.append(&frame);
         let caption = label(&s.caption(), &["name"]);
@@ -745,6 +803,9 @@ impl Board {
             s.width,
             s.height
         );
+        if let Some(before) = s.pair {
+            sub.push_str(&format!(" \u{b7} after #{before}"));
+        }
         if let Some(to) = &s.asked {
             sub.push_str(&format!(" \u{b7} sent to {to}"));
         }
@@ -763,6 +824,16 @@ impl Board {
             ("Path", "Copy its path (p)", Box::new(|b, s| b.copy_path(s))),
             ("Edit", "Edit it (e)", Box::new(|b, s| b.edit(s))),
         ];
+        if s.pair.is_some() {
+            buttons.insert(
+                1,
+                (
+                    "Pair",
+                    "Copy before and after as one picture (b)",
+                    Box::new(|b, s| b.copy_pair(s)),
+                ),
+            );
+        }
         if asking {
             buttons.push((
                 "Send",
@@ -802,7 +873,65 @@ impl Board {
         });
         pic.add_controller(click);
         pic.add_controller(act::drag_source(s.path_buf()));
-        (root, pic)
+        (root, pic, before)
+    }
+
+    /// The thumbnail of a retake's before: from the shots at hand, else
+    /// the cached one, else read from the index.
+    fn set_before_thumb(&self, id: u64, pic: &gtk::Picture) {
+        let known = {
+            let snap = self.snap.borrow();
+            snap.as_ref()
+                .and_then(|s| s.shots.iter().find(|x| x.id == id).cloned())
+                .or_else(|| self.shelf.borrow().iter().find(|x| x.id == id).cloned())
+        };
+        if let Some(s) = known {
+            self.set_thumb(&s, pic);
+            return;
+        }
+        let thumb = lineside_core::frame::thumb_path(id);
+        if thumb.exists() {
+            pic.set_filename(Some(&thumb));
+            return;
+        }
+        if self.shooting.get() || !self.queued.borrow_mut().insert(id) {
+            return;
+        }
+        let thumbs = self.thumbs.clone();
+        std::thread::spawn(move || {
+            if let Ok(Some(store)) =
+                lineside_core::store::Store::open_read(&lineside_core::paths::db_file())
+                && let Ok(Some(s)) = store.get(id)
+            {
+                let _ = thumbs.send((id, s.path_buf()));
+            }
+        });
+    }
+
+    /// Copies a retake and the shot it repeats as one picture, joined off
+    /// the GTK thread.
+    fn copy_pair(&self, s: &Shot) {
+        let Some(before) = s.pair else {
+            self.notice
+                .flash("That shot is not a retake", Tone::Info, Tone::Info.lasts());
+            return;
+        };
+        let (tx, after, after_path) = (self.tx.clone(), s.id, s.path_buf());
+        std::thread::spawn(move || {
+            let result = (|| -> Result<PathBuf, String> {
+                let store = lineside_core::store::Store::open_read(&lineside_core::paths::db_file())
+                    .map_err(|e| format!("{e:#}"))?
+                    .ok_or("no shelf yet")?;
+                let b = store
+                    .get(before)
+                    .map_err(|e| format!("{e:#}"))?
+                    .filter(|b| b.path_buf().exists())
+                    .ok_or(format!("#{before}, the before, is gone"))?;
+                lineside_core::frame::ensure_pair((before, &b.path_buf()), (after, &after_path))
+                    .map_err(|e| format!("{e:#}"))
+            })();
+            let _ = tx.send_blocking(Msg::Paired { after, result });
+        });
     }
 
     fn set_thumb(&self, s: &Shot, pic: &gtk::Picture) {
@@ -993,6 +1122,11 @@ impl Board {
             gdk::Key::e => {
                 if let Some(s) = shot() {
                     self.edit(&s);
+                }
+            }
+            gdk::Key::b => {
+                if let Some(s) = shot() {
+                    self.copy_pair(&s);
                 }
             }
             gdk::Key::o => {

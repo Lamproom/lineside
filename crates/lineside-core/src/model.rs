@@ -44,6 +44,19 @@ pub struct Shot {
     /// The ask it answered, if an agent asked for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asked: Option<String>,
+    /// For a retake: the shot of the same region it repeats, the "before"
+    /// to this "after".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pair: Option<u64>,
+}
+
+/// The last region shot: where it was, and the shot, so a retake takes the
+/// same rectangle and pairs with it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LastRegion {
+    pub rect: crate::geom::Rect,
+    pub monitor: String,
+    pub shot: u64,
 }
 
 impl Shot {

@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS shots (
     git_commit TEXT,
     windows TEXT NOT NULL DEFAULT '[]',
     asked TEXT,
-    marks TEXT NOT NULL DEFAULT '[]'
+    marks TEXT NOT NULL DEFAULT '[]',
+    pair INTEGER
 );
 CREATE INDEX IF NOT EXISTS shots_at ON shots(at);
 ";
@@ -95,6 +96,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Shot> {
         windows: serde_json::from_str::<Vec<Seen>>(&windows).unwrap_or_default(),
         asked: r.get(14)?,
         marks: serde_json::from_str(&marks).unwrap_or_default(),
+        pair: r.get::<_, Option<i64>>(16)?.map(|p| p as u64),
     })
 }
 
@@ -108,16 +110,19 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
         // An index from before 0.2 has no marks, one from before 0.5 no
-        // text (NULL: not read yet).
+        // text (NULL: not read yet) and no pairs.
         if !has_column(&conn, "marks")? {
             conn.execute_batch("ALTER TABLE shots ADD COLUMN marks TEXT NOT NULL DEFAULT '[]'")?;
+        }
+        if !has_column(&conn, "pair")? {
+            conn.execute_batch("ALTER TABLE shots ADD COLUMN pair INTEGER")?;
         }
         if !has_column(&conn, "text")? {
             conn.execute_batch("ALTER TABLE shots ADD COLUMN text TEXT")?;
         }
         Ok(Store {
             conn,
-            columns: format!("{COLUMNS}, marks"),
+            columns: format!("{COLUMNS}, marks, pair"),
             has_text: true,
         })
     }
@@ -136,10 +141,15 @@ impl Store {
         } else {
             "'[]'"
         };
+        let pair = if has_column(&conn, "pair")? {
+            "pair"
+        } else {
+            "NULL"
+        };
         let has_text = has_column(&conn, "text")?;
         Ok(Some(Store {
             conn,
-            columns: format!("{COLUMNS}, {marks}"),
+            columns: format!("{COLUMNS}, {marks}, {pair}"),
             has_text,
         }))
     }
@@ -147,8 +157,8 @@ impl Store {
     /// Adds a shot and returns its number.
     pub fn insert(&self, s: &Shot) -> Result<u64> {
         self.conn.execute(
-            "INSERT INTO shots (path, at, width, height, mode, app, title, workspace, monitor, cwd, repo, git_commit, windows, asked, marks)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO shots (path, at, width, height, mode, app, title, workspace, monitor, cwd, repo, git_commit, windows, asked, marks, pair)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 s.path,
                 s.at as i64,
@@ -165,6 +175,7 @@ impl Store {
                 serde_json::to_string(&s.windows)?,
                 s.asked,
                 serde_json::to_string(&s.marks)?,
+                s.pair.map(|p| p as i64),
             ],
         )?;
         Ok(self.conn.last_insert_rowid() as u64)
@@ -503,7 +514,7 @@ mod tests {
     fn an_older_index_learns_about_marks() {
         let d = tmp("marks");
         let db = d.join("shelf.db");
-        let old = SCHEMA.replace(",\n    marks TEXT NOT NULL DEFAULT '[]'", "");
+        let old = SCHEMA.replace(",\n    marks TEXT NOT NULL DEFAULT '[]',\n    pair INTEGER", "");
         assert_ne!(old, SCHEMA);
         let c = Connection::open(&db).unwrap();
         c.execute_batch(&old).unwrap();
@@ -521,10 +532,13 @@ mod tests {
                 path: "/b.png".into(),
                 at: 6,
                 marks: marks.clone(),
+                pair: Some(1),
                 ..Default::default()
             })
             .unwrap();
         assert_eq!(s.get(id).unwrap().unwrap().marks, marks);
+        assert_eq!(s.get(id).unwrap().unwrap().pair, Some(1));
+        assert_eq!(s.get(1).unwrap().unwrap().pair, None);
         drop(s);
         // Opening it again changes nothing.
         let s = Store::open(&db).unwrap();

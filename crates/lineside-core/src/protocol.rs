@@ -52,6 +52,12 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<Session>,
     },
+    /// Takes the last region again, with no picker (`lineside retake`); the
+    /// shot pairs with the one it repeats.
+    Retake {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<Session>,
+    },
     /// Takes a shot (or, in colour mode, a colour) and answers when it is
     /// on the shelf. The reply waits for the pick.
     Capture {

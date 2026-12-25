@@ -2,6 +2,7 @@
 -- layer-shell overlay, so no window rule is needed.
 hl.bind("SUPER + P", hl.dsp.exec_cmd("lineside region"))
 hl.bind("SUPER + CTRL + P", hl.dsp.exec_cmd("lineside monitor --focused"))
+hl.bind("SUPER + SHIFT + P", hl.dsp.exec_cmd("lineside retake"))
 hl.bind("SUPER + I", hl.dsp.exec_cmd("lineside colour --notify"))
 hl.bind("SUPER + ALT + T", hl.dsp.exec_cmd("lineside text --notify"))
 

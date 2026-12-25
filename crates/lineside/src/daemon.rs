@@ -19,7 +19,7 @@ use lineside_core::config::Config;
 use lineside_core::frame::{self, Frame};
 use lineside_core::geom::Desk;
 use lineside_core::mark::Mark;
-use lineside_core::model::{Ask, Level, RECENT, Shot, Snapshot};
+use lineside_core::model::{Ask, LastRegion, Level, RECENT, Shot, Snapshot};
 use lineside_core::pick::{Mode, Selection};
 use lineside_core::protocol::{Event, PickSpec, Reply, Request, Session, SubKind};
 use lineside_core::share::{self, Memory};
@@ -63,6 +63,19 @@ pub struct State {
     fresh_until: u64,
     drawer_open: bool,
     share: Memory,
+    /// The last region shot, for a retake.
+    last_region: Option<LastRegion>,
+}
+
+/// How a capture chooses what it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum How {
+    /// The picker.
+    Pick,
+    /// The active window or the focused monitor, no picker.
+    Now,
+    /// The last region again, paired with its shot.
+    Retake,
 }
 
 pub struct Daemon {
@@ -397,13 +410,19 @@ fn answer_ask(st: &mut State, which: Option<u64>, shot: &Shot) -> Option<String>
 fn capture(
     d: &Shared,
     mode: Mode,
-    now: bool,
+    how: How,
     delay: Duration,
     answer: Option<u64>,
     session: Option<Session>,
     read: bool,
 ) -> Result<Reply> {
     let _busy = Busy::claim(d)?;
+    let last = d.lock().last_region.clone();
+    if how == How::Retake && last.is_none() {
+        return Err(anyhow!(
+            "no region to take again yet: take one first (lineside region)"
+        ));
+    }
     // The drawer is not in the picture: close it and let it go.
     let (wait, prompt, pen, hide) = {
         let mut st = d.lock();
@@ -443,7 +462,24 @@ fn capture(
         let bytes = std::fs::read(&frame_file)?;
         Frame::new(frame::read_ppm(&bytes)?, desk.bounds())
     };
-    let sel = if now {
+    let sel = if how == How::Retake {
+        let last = last.as_ref().expect("checked above");
+        let rect = desk.visible(&last.rect);
+        if rect.is_empty() {
+            let _ = std::fs::remove_file(&frame_file);
+            return Err(anyhow!(
+                "the last region ({}) is off every monitor now",
+                last.rect.geometry()
+            ));
+        }
+        Some(Selection {
+            mode: Mode::Region,
+            rect,
+            monitor: last.monitor.clone(),
+            window: None,
+            marks: vec![],
+        })
+    } else if how == How::Now {
         Some(at_once(&desk, mode)?)
     } else {
         let modes = if mode == Mode::Colour {
@@ -493,7 +529,8 @@ fn capture(
         .collect();
     let ink = lineside_core::colour::parse(&pen).unwrap_or(lineside_core::mark::INK);
     lineside_core::mark::paint(&mut img, &marks, ink, frame.scale);
-    let shot = keep(d, &desk, &sel, &img, marks, answer)?;
+    let pair = (how == How::Retake).then(|| last.map(|l| l.shot)).flatten();
+    let shot = keep(d, &desk, &sel, &img, marks, answer, pair)?;
     Ok(Reply {
         shot: Some(Box::new(shot)),
         ..Reply::ok()
@@ -546,8 +583,10 @@ fn keep(
     img: &frame::Image,
     marks: Vec<Mark>,
     answer: Option<u64>,
+    pair: Option<u64>,
 ) -> Result<Shot> {
     let mut shot = meta::describe(desk, &sel.rect, sel.mode.as_str());
+    shot.pair = pair;
     if let Some(w) = &sel.window {
         shot.app = w.class.clone();
         shot.title = w.title.clone();
@@ -572,6 +611,17 @@ fn keep(
     let previous = {
         let mut st = d.lock();
         shot.id = st.store.insert(&shot)?;
+        if sel.mode == Mode::Region {
+            let last = LastRegion {
+                rect: sel.rect,
+                monitor: sel.monitor.clone(),
+                shot: shot.id,
+            };
+            if let Err(e) = save_last_region(&last) {
+                eprintln!("lineside: {e:#}");
+            }
+            st.last_region = Some(last);
+        }
         let previous = st.store.nth_latest(2).ok().flatten().map(|s| s.path);
         if let Some(place) = answer_ask(&mut st, answer, &shot) {
             shot.asked = Some(place);
@@ -796,6 +846,15 @@ fn handle(d: Shared, stream: Stream) {
                 d.lock().drawer_open = open;
                 Reply::ok()
             }
+            Request::Retake { session } => reply_of(capture(
+                &d,
+                Mode::Region,
+                How::Retake,
+                Duration::ZERO,
+                None,
+                session,
+                false,
+            )),
             Request::Capture {
                 mode,
                 now,
@@ -805,7 +864,7 @@ fn handle(d: Shared, stream: Stream) {
             } => reply_of(capture(
                 &d,
                 mode,
-                now,
+                if now { How::Now } else { How::Pick },
                 Duration::from_millis(delay_ms.min(60_000)),
                 answer,
                 session,
@@ -814,7 +873,7 @@ fn handle(d: Shared, stream: Stream) {
             Request::Text { mode, now, session } => reply_of(capture(
                 &d,
                 mode,
-                now,
+                if now { How::Now } else { How::Pick },
                 Duration::ZERO,
                 None,
                 session,
@@ -993,6 +1052,19 @@ fn read_texts(d: Shared) {
     }
 }
 
+fn load_last_region() -> Option<LastRegion> {
+    let text = std::fs::read_to_string(paths::last_region_file()).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn save_last_region(last: &LastRegion) -> Result<()> {
+    let path = paths::last_region_file();
+    let tmp = path.with_extension("json.part");
+    std::fs::write(&tmp, serde_json::to_string(last)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
 pub fn run() -> Result<i32> {
     let (cfg, cfg_error) = Config::load();
     if let Some(e) = cfg_error {
@@ -1036,6 +1108,7 @@ pub fn run() -> Result<i32> {
             fresh_until: 0,
             drawer_open: false,
             share: Memory::default(),
+            last_region: load_last_region(),
         }),
         cv: Condvar::new(),
         reader: Condvar::new(),

@@ -11,6 +11,7 @@ _lineside() {
     local -a commands
     commands=(
         'region:pick a region with two clicks and keep it'
+        'retake:the last region again, paired with it'
         'window:one click on a window'
         'monitor:one click on a monitor'
         'colour:pick a pixel and copy its hex'
@@ -38,6 +39,7 @@ _lineside() {
     local json='--json[print JSON]'
     case $words[2] in
         region) _arguments $delay $json ;;
+        retake) _arguments $json ;;
         window) _arguments '--active[the window with focus, no asking]' $delay $json ;;
         monitor) _arguments '--focused[the monitor with focus, no asking]' $delay $json ;;
         colour|color) _arguments '--notify[also send it as a notification]' ;;

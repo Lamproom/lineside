@@ -98,6 +98,7 @@ Text, boxes and blur are the editor's job: **Edit** in the drawer.
 
 ```
 lineside region [--delay SECS] [--json]           two clicks; prints the shot's path
+lineside retake [--json]                          the last region again, paired with it
 lineside window [--active] [--delay SECS] [--json]
 lineside monitor [--focused] [--delay SECS] [--json]
 lineside colour [--notify]                        a pixel's hex and the nearest suite token
@@ -180,7 +181,8 @@ systemctl --user enable --now lineside.service
 
 Then bind the keys (`packaging/examples/hyprland.lua` has mine:
 <kbd>Super</kbd>+<kbd>P</kbd> for a region, with <kbd>Ctrl</kbd> for the
-monitor, <kbd>Super</kbd>+<kbd>I</kbd> for a colour, <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>T</kbd>
+monitor, <kbd>Super</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> to take the last
+region again, <kbd>Super</kbd>+<kbd>I</kbd> for a colour, <kbd>Super</kbd>+<kbd>Alt</kbd>+<kbd>T</kbd>
 for text) and point the portal at
 the share picker:
 

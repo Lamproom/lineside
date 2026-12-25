@@ -48,6 +48,16 @@ pub fn thumbs_dir() -> PathBuf {
     cache_dir().join("thumbs")
 }
 
+/// Before-and-after pairs joined into one picture, for copying.
+pub fn pairs_dir() -> PathBuf {
+    cache_dir().join("pairs")
+}
+
+/// The last region shot, which `lineside retake` takes again.
+pub fn last_region_file() -> PathBuf {
+    state_dir().join("last-region.json")
+}
+
 /// The socket the daemon, the bar module, the drawer and the CLI share, and
 /// the frozen frame a pick shows.
 pub fn runtime_dir() -> PathBuf {
