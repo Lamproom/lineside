@@ -64,12 +64,16 @@ impl Pins {
             .min(geo.height() as f64 * MOST / sh)
             .min(1.0);
         let size = Rc::new(Cell::new(fit));
-        let (w, h) = ((sw * fit).round() as i32, (sh * fit).round() as i32);
+        let (w, h) = (
+            (sw * fit).round().max(1.0) as i32,
+            (sh * fit).round().max(1.0) as i32,
+        );
 
         let win = gtk::ApplicationWindow::new(&self.app);
         win.set_decorated(false);
         win.set_title(Some("Lineside pin"));
         win.add_css_class("lineside-pin");
+        win.set_default_size(w, h);
         win.init_layer_shell();
         win.set_layer(Layer::Overlay);
         win.set_namespace(Some("lineside-pin"));
@@ -134,10 +138,13 @@ impl Pins {
                 let next =
                     (size.get() * if dy < 0.0 { 1.1 } else { 1.0 / 1.1 }).clamp(SMALLEST, LARGEST);
                 size.set(next);
-                pic.set_size_request((sw * next).round() as i32, (sh * next).round() as i32);
-                // Let the window shrink with it.
+                let (nw, nh) = (
+                    (sw * next).round().max(1.0) as i32,
+                    (sh * next).round().max(1.0) as i32,
+                );
+                pic.set_size_request(nw, nh);
                 if let Some(w) = pic.root().and_downcast::<gtk::Window>() {
-                    w.set_default_size(-1, -1);
+                    w.set_default_size(nw, nh);
                 }
                 glib::Propagation::Stop
             });
