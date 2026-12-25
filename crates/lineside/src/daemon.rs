@@ -16,6 +16,7 @@
 use crate::capture;
 use anyhow::{Result, anyhow};
 use lineside_core::config::Config;
+use lineside_core::config::TidyAction;
 use lineside_core::frame::{self, Frame};
 use lineside_core::geom::Desk;
 use lineside_core::mark::Mark;
@@ -24,6 +25,7 @@ use lineside_core::pick::{Mode, Selection};
 use lineside_core::protocol::{Event, PickSpec, Reply, Request, Session, SubKind};
 use lineside_core::share::{self, Memory};
 use lineside_core::store::{Query, Store};
+use lineside_core::tidy::Tidied;
 use lineside_core::transport::{Listener, Stream};
 use lineside_core::{meta, now_ms, paths, time};
 use std::io::{BufRead, BufReader, Write};
@@ -856,6 +858,21 @@ fn handle(d: Shared, stream: Stream) {
                 false,
             )),
             Request::Pin { id, session } => reply_of(pin(&d, id, session)),
+            Request::Keep { id, on } => {
+                let mut st = d.lock();
+                match st.store.set_keep(id, on) {
+                    Ok(true) => {
+                        refresh(&d, &mut st);
+                        Reply::ok()
+                    }
+                    Ok(false) => Reply::err(format!("no shot #{id} on the shelf")),
+                    Err(e) => Reply::err(format!("{e:#}")),
+                }
+            }
+            Request::Tidy { dry_run } => reply_of(tidy(&d, dry_run).map(|done| Reply {
+                tidied: Some(done),
+                ..Reply::ok()
+            })),
             Request::Capture {
                 mode,
                 now,
@@ -995,6 +1012,76 @@ fn pin(d: &Shared, id: Option<u64>, session: Option<Session>) -> Result<Reply> {
         shot: Some(Box::new(shot)),
         ..Reply::ok()
     })
+}
+
+/// Runs the tidy rules: plans under the lock, moves files without it, then
+/// takes the moved shots off the shelf. A dry run only plans.
+fn tidy(d: &Shared, dry_run: bool) -> Result<Vec<Tidied>> {
+    let plan = {
+        let st = d.lock();
+        let dir = st.cfg.shots.path();
+        let rules = &st.cfg.tidy;
+        if let Some(problem) = lineside_core::tidy::problems(rules, &dir).first() {
+            eprintln!("lineside: {problem}");
+        }
+        let now = now_ms();
+        match lineside_core::tidy::horizon(rules, now) {
+            Some(at) => lineside_core::tidy::plan(rules, &st.store.tidy_candidates(at)?, now, &dir),
+            None => vec![],
+        }
+    };
+    if dry_run || plan.is_empty() {
+        return Ok(plan);
+    }
+    let mut done = vec![];
+    for t in plan {
+        let path = std::path::Path::new(&t.path);
+        let moved = if !path.exists() {
+            // Gone already: only the index has to learn it.
+            Ok(None)
+        } else {
+            match (t.action, &t.to) {
+                (TidyAction::Archive, Some(to)) => {
+                    crate::tidy::archive(path, std::path::Path::new(to)).map(Some)
+                }
+                _ => crate::tidy::trash(path).map(Some),
+            }
+        };
+        match moved {
+            Ok(dest) => {
+                if let Err(e) = d.lock().store.remove(t.id) {
+                    eprintln!("lineside: tidy: {e:#}");
+                }
+                done.push(Tidied {
+                    to: dest.map(|p| p.display().to_string()).or(t.to.clone()),
+                    ..t
+                });
+            }
+            Err(e) => eprintln!("lineside: tidy: {}: {e:#}", paths::tilde(path)),
+        }
+    }
+    let mut st = d.lock();
+    refresh(d, &mut st);
+    Ok(done)
+}
+
+/// Runs the tidy rules ten minutes after the start and then once a day.
+fn tidy_daily(d: Shared) {
+    const FIRST: Duration = Duration::from_secs(600);
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    std::thread::sleep(FIRST);
+    loop {
+        if !d.lock().cfg.tidy.is_empty() {
+            match tidy(&d, false) {
+                Ok(done) if !done.is_empty() => {
+                    eprintln!("lineside: tidy took {} shots off the shelf", done.len())
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("lineside: tidy: {e:#}"),
+            }
+        }
+        std::thread::sleep(DAY);
+    }
 }
 
 fn open(d: &Shared, ev: Event, session: Option<Session>) {
@@ -1169,6 +1256,10 @@ pub fn run() -> Result<i32> {
     {
         let d = d.clone();
         std::thread::spawn(move || read_texts(d));
+    }
+    {
+        let d = d.clone();
+        std::thread::spawn(move || tidy_daily(d));
     }
     // The picker needs the board; start it now inside a Wayland session,
     // so the first Super+P does not wait for GTK.

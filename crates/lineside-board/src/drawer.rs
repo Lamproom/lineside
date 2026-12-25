@@ -822,6 +822,9 @@ impl Board {
         if let Some(to) = &s.asked {
             sub.push_str(&format!(" \u{b7} sent to {to}"));
         }
+        if s.keep {
+            sub.push_str(" \u{b7} kept");
+        }
         let sub = label(&sub, &["sub"]);
         sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
         sub.set_xalign(0.0);
@@ -1023,6 +1026,23 @@ impl Board {
         self.drawer.close(Close::Asked);
     }
 
+    /// Flips a shot's keep mark; the daemon's next snapshot shows it.
+    fn keep(&self, s: &Shot) {
+        act::send(
+            &self.errors,
+            Request::Keep {
+                id: s.id,
+                on: !s.keep,
+            },
+        );
+        let msg = if s.keep {
+            format!("#{} is no longer kept", s.id)
+        } else {
+            format!("Kept #{}: tidy rules pass it by", s.id)
+        };
+        self.footer.toast(&msg, Tone::Info, widgets::TOAST);
+    }
+
     fn copy(&self, s: &Shot) {
         act::copy_image(&self.errors, &s.path_buf());
         self.footer
@@ -1164,6 +1184,11 @@ impl Board {
             gdk::Key::n => {
                 if let Some(s) = shot() {
                     self.pin(&s);
+                }
+            }
+            gdk::Key::K => {
+                if let Some(s) = shot() {
+                    self.keep(&s);
                 }
             }
             gdk::Key::o => {

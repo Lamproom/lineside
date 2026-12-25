@@ -18,6 +18,33 @@ pub struct Config {
     pub bar: BarConfig,
     pub drawer: DrawerConfig,
     pub theme: ThemeConfig,
+    /// `[[tidy]]` rules, first match wins; none by default.
+    pub tidy: Vec<TidyRule>,
+}
+
+/// Moves or trashes old shots: `app` (any when empty or `*`, else the
+/// window class, any case) older than `older_than_days`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TidyRule {
+    #[serde(default)]
+    pub app: String,
+    pub older_than_days: u32,
+    pub action: TidyAction,
+    /// For `archive`: the folder shots move to, keeping their `YYYY/MM`
+    /// folders. Outside the shots folder, or they would join the shelf
+    /// again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TidyAction {
+    /// Move to `to`.
+    Archive,
+    /// Move to the desktop's trash (`$XDG_DATA_HOME/Trash`).
+    Delete,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -248,6 +275,22 @@ mod tests {
     fn the_example_parses() {
         let text = include_str!("../../../packaging/examples/config.toml");
         assert_eq!(Config::parse(text).unwrap().marks, MarksConfig::default());
+    }
+
+    #[test]
+    fn tidy_rules_parse() {
+        let c = Config::parse(
+            "[[tidy]]\napp = \"Slack\"\nolder_than_days = 30\naction = \"archive\"\nto = \"~/Archive\"\n\n[[tidy]]\nolder_than_days = 365\naction = \"delete\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.tidy.len(), 2);
+        assert_eq!(c.tidy[0].action, TidyAction::Archive);
+        assert_eq!(c.tidy[1].app, "");
+        assert!(Config::parse("[[tidy]]\nolder_than_days = 1\naction = \"shred\"").is_err());
+        assert!(
+            Config::parse("[[tidy]]\naction = \"delete\"").is_err(),
+            "days are needed"
+        );
     }
 
     #[test]

@@ -1,13 +1,14 @@
 //! Command-line entry points.
 
 use anyhow::{Result, anyhow};
-use lineside_core::config::Config;
+use lineside_core::config::{Config, TidyAction};
 use lineside_core::model::Shot;
 use lineside_core::pick::Mode;
 use lineside_core::protocol::{Reply, Request, Session, SubKind};
 use lineside_core::store::{Query, Store};
 use lineside_core::{now_ms, paths, time};
 use std::io::Write;
+use std::path::Path;
 use std::time::Duration;
 
 pub const HELP: &str = "\
@@ -36,6 +37,12 @@ Usage:
   lineside pin [ID]                 pin a shot on screen above everything (the newest
                                     when ID is left out): drag to move, scroll to
                                     resize, Esc or its x to close
+  lineside keep ID [--off]          mark a shot to keep: tidy rules pass it by
+                                    (--off: unmark it)
+  lineside tidy [--dry-run] [--json]
+                                    run the [[tidy]] rules now: old shots move to
+                                    their archive or the trash (--dry-run: only
+                                    list them)
   lineside last [N] [--path | --json]
                                     the Nth newest shot (1, the default, is the last)
   lineside ls [--since SPAN] [--app NAME] [--text WORDS] [--limit N] [--json]
@@ -129,6 +136,8 @@ pub fn run(args: &[String]) -> Result<i32> {
         Some("colour" | "color") => colour(flag(rest, "--notify")),
         Some("text") => text(rest),
         Some("pin") => pin(rest),
+        Some("keep") => keep(rest),
+        Some("tidy") => tidy(flag(rest, "--dry-run"), flag(rest, "--json")),
         Some("last") => last(rest),
         Some("ls" | "list") => ls(rest),
         Some("request") => request(rest),
@@ -238,6 +247,58 @@ fn pin(args: &[String]) -> Result<i32> {
     if let Some(shot) = r.shot {
         println!("{}", shot.path);
     }
+    Ok(0)
+}
+
+fn keep(args: &[String]) -> Result<i32> {
+    let Some(s) = positional(args, &[]).first().copied() else {
+        return Err(anyhow!("`lineside keep` takes a shot number"));
+    };
+    let id = s
+        .trim_start_matches('#')
+        .parse::<u64>()
+        .map_err(|_| anyhow!("`lineside keep ID` takes a shot number, not `{s}`"))?;
+    let on = !flag(args, "--off");
+    ensure_daemon()?;
+    send(&Request::Keep { id, on })?;
+    if on {
+        println!("#{id} is kept: tidy rules pass it by");
+    } else {
+        println!("#{id} is no longer kept");
+    }
+    Ok(0)
+}
+
+fn tidy(dry_run: bool, json: bool) -> Result<i32> {
+    ensure_daemon()?;
+    let r = send(&Request::Tidy { dry_run })?;
+    let done = r.tidied.unwrap_or_default();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&done)?);
+        return Ok(0);
+    }
+    if done.is_empty() {
+        println!("nothing to tidy");
+        return Ok(0);
+    }
+    for t in &done {
+        let what = match (&t.action, &t.to) {
+            (TidyAction::Archive, Some(to)) => {
+                format!("archive to {}", paths::tilde(Path::new(to)))
+            }
+            (TidyAction::Archive, None) => "archive".to_string(),
+            (TidyAction::Delete, _) => "trash".to_string(),
+        };
+        println!(
+            "#{:<5} {}  {}  {}",
+            t.id,
+            time::rfc3339(t.at).get(..10).unwrap_or(""),
+            paths::tilde(Path::new(&t.path)),
+            what
+        );
+    }
+    let verb = if dry_run { "would leave" } else { "left" };
+    println!("{} shots {verb} the shelf", done.len());
     Ok(0)
 }
 
@@ -601,6 +662,17 @@ fn doctor(json: bool) -> Result<i32> {
     } else {
         checks.push(("config", "info", "no config file, using defaults".into()));
     }
+    {
+        let (cfg, _) = Config::load();
+        if !cfg.tidy.is_empty() {
+            let problems = lineside_core::tidy::problems(&cfg.tidy, &cfg.shots.path());
+            checks.push(if problems.is_empty() {
+                ("tidy", "ok", format!("{} rules, run daily", cfg.tidy.len()))
+            } else {
+                ("tidy", "fail", problems.join("; "))
+            });
+        }
+    }
     match send(&Request::Snapshot) {
         Ok(r) => {
             let s = r.snapshot.unwrap_or_default();
@@ -893,6 +965,10 @@ mod tests {
             "status",
             "retake",
             "pin",
+            "keep",
+            "tidy",
+            "--off",
+            "--dry-run",
             "bar",
             "daemon",
             "restart",

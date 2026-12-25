@@ -103,6 +103,24 @@ button and
 .B n
 do the same.
 .TP
+.BR keep " \fIid\fR [" \-\-off ]
+Mark a shot to keep: tidy rules pass it by.
+.B \-\-off
+unmarks it.
+The drawer's
+.B K
+does the same, and the shot's line says
+.BR kept .
+.TP
+.BR tidy " [" \-\-dry\-run "] [" \-\-json ]
+Run the
+.B [[tidy]]
+rules now (the daemon also runs them ten minutes after it starts and then
+daily): old shots move to their rule's archive folder, or to the trash, and
+leave the shelf.
+.B \-\-dry\-run
+only lists them.
+.TP
 .BR last " [" \fIn\fR "] [" \-\-path " | " \-\-json ]
 The
 .IR n th

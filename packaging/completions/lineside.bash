@@ -6,7 +6,7 @@ _lineside_apps() {
 _lineside() {
     local cur=${COMP_WORDS[COMP_CWORD]}
     local prev=${COMP_WORDS[COMP_CWORD-1]}
-    local commands="region retake window monitor colour text pin last ls request pick share-pick toggle show hide status bar daemon restart help --version"
+    local commands="region retake window monitor colour text pin keep tidy last ls request pick share-pick toggle show hide status bar daemon restart help --version"
     if [[ $COMP_CWORD -eq 1 ]]; then
         COMPREPLY=($(compgen -W "$commands" -- "$cur"))
         return
@@ -25,6 +25,8 @@ _lineside() {
         colour | color) COMPREPLY=($(compgen -W "--notify" -- "$cur")) ;;
         text) COMPREPLY=($(compgen -W "--active --focused --notify" -- "$cur")) ;;
         last) COMPREPLY=($(compgen -W "--path --json" -- "$cur")) ;;
+        keep) COMPREPLY=($(compgen -W "--off" -- "$cur")) ;;
+        tidy) COMPREPLY=($(compgen -W "--dry-run --json" -- "$cur")) ;;
         ls | list) COMPREPLY=($(compgen -W "--since --app --text --limit --json" -- "$cur")) ;;
         request) COMPREPLY=($(compgen -W "--timeout --json" -- "$cur")) ;;
         pick) COMPREPLY=($(compgen -W "--mode --prompt --json" -- "$cur")) ;;

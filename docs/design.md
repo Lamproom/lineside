@@ -167,6 +167,23 @@ moves its margins. Its keyboard is on demand: Esc closes it once it has
 been clicked, the x always. Pins live in the board process and go when the
 daemon quits.
 
+## Tidy
+
+`[[tidy]]` rules in the config take old shots off the shelf: each has
+`older_than_days`, an optional `app` (the window class, any case; empty or
+`*` for any) and an `action`, `archive` (moved to the rule's `to` folder,
+keeping their `YYYY/MM` folders, never over a file there) or `delete`
+(moved to the desktop's trash, `$XDG_DATA_HOME/Trash` with a `.trashinfo`,
+so a file manager can restore it). A shot goes by the first rule that
+matches. A rule with a problem (archive without `to`, `to` inside the
+shots folder, zero days) is passed by and named in the daemon's log. There
+are no rules by default.
+
+The daemon runs them ten minutes after it starts and then once a day;
+`lineside tidy` runs them now, `--dry-run` only lists what would leave.
+`lineside keep ID` (or `K` in the drawer, which flips it) marks a shot to
+keep (the `keep` column); tidy passes it by and its line says "kept".
+
 ## The shelf
 
 `~/.local/state/lineside/shelf.db` (SQLite) indexes the PNGs in
@@ -264,7 +281,7 @@ has them. `packaging/examples/config.toml` is every key with its default:
 `[shots] dir, clipboard, hide, read_text`, `[shim] enabled, dir`, `[marks] color`,
 `[lamp] fresh_minutes`,
 `[share] ask, monitor, remember_secs, restore`, `[edit] command`, `[bar] namespace, show_count`,
-`[drawer] width, max_height, gap`, `[theme] font`.
+`[drawer] width, max_height, gap`, `[theme] font`, `[[tidy]] app, older_than_days, action, to`.
 
 ## After 0.1
 
@@ -273,4 +290,3 @@ Filed as tasks in Waybill project `lineside`:
 - Redaction of secrets Signal Box knows, before a shot leaves the shelf.
 - Shots Switchyard asks for at the end of a task, and frame grabs from
   Logbook's recordings.
-- Tidy rules: archive or delete old shots by age and app.

@@ -59,3 +59,16 @@ gap = 8.0
 
 [theme]
 # font = "IBM Plex Sans"
+
+# Tidy rules take old shots off the shelf, first match wins; none by
+# default. `lineside tidy --dry-run` lists what they would take, and
+# `lineside keep ID` (K in the drawer) protects a shot from them.
+# [[tidy]]
+# app = "Slack"
+# older_than_days = 30
+# action = "archive"
+# to = "~/Pictures/Screenshots-archive"
+#
+# [[tidy]]
+# older_than_days = 365
+# action = "delete"

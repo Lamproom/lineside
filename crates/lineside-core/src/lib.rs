@@ -18,6 +18,7 @@ pub mod pick;
 pub mod protocol;
 pub mod share;
 pub mod store;
+pub mod tidy;
 pub mod time;
 pub mod transport;
 pub mod waybar;

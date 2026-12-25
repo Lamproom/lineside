@@ -48,6 +48,10 @@ pub struct Shot {
     /// to this "after".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pair: Option<u64>,
+    /// Marked to keep (`lineside keep`, `K` in the drawer): tidy rules pass
+    /// it by.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep: bool,
 }
 
 /// The last region shot: where it was, and the shot, so a retake takes the

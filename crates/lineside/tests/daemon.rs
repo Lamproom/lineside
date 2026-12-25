@@ -57,6 +57,7 @@ impl Rig {
             "downloads",
             "home",
             "xdg",
+            "data",
         ] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
@@ -99,6 +100,8 @@ impl Rig {
             .env("LINESIDE_NO_BOARD", "1")
             // Clean capture must never reach the desktop's Telegraph or Tannoy.
             .env("XDG_RUNTIME_DIR", r.join("xdg"))
+            // Tidy's trash is the rig's, never the desktop's.
+            .env("XDG_DATA_HOME", r.join("data"))
             .env_remove("TELEGRAPH_RUNTIME_DIR")
             .env_remove("TANNOY_RUNTIME_DIR")
             .env_remove("WAYLAND_DISPLAY")
@@ -630,4 +633,118 @@ fn clipboard(r: &Rig, ok: impl Fn(&[u8]) -> bool) -> bool {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn tidy_archives_and_trashes_old_shots_but_not_kept_ones() {
+    let root = std::env::temp_dir().join(format!("lineside-e2e-tidy-{}", std::process::id()));
+    let archive = root.join("archive");
+    let config = format!(
+        "[shots]\nread_text = false\n\n[[tidy]]\napp = \"\"\nolder_than_days = 400\naction = \"delete\"\n\n[[tidy]]\nolder_than_days = 30\naction = \"archive\"\nto = \"{}\"\n",
+        archive.display()
+    );
+    let mut r = Rig::new("tidy", &config);
+    let shots = r.root.join("shots");
+    std::fs::create_dir_all(shots.join("2024/01")).unwrap();
+    for (name, age) in [
+        ("2024/01/ancient.png", "500 days ago"),
+        ("2024/01/kept.png", "500 days ago"),
+        ("2024/01/month.png", "60 days ago"),
+        ("today.png", "1 hour ago"),
+    ] {
+        let p = shots.join(name);
+        std::fs::write(&p, name).unwrap();
+        let ok = Command::new("touch")
+            .args(["-d", age])
+            .arg(&p)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "touch -d {age}");
+    }
+    r.up();
+    let ls = |r: &Rig| -> Vec<serde_json::Value> {
+        let o = r.run(&["ls", "--json"]);
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        serde_json::from_slice(&o.stdout).unwrap()
+    };
+    let shelf = ls(&r);
+    assert_eq!(shelf.len(), 4, "{shelf:?}");
+    let kept = shelf
+        .iter()
+        .find(|s| s["path"].as_str().unwrap().ends_with("kept.png"))
+        .unwrap()["id"]
+        .to_string();
+    let o = r.run(&["keep", &kept]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(ls(&r).iter().any(|s| s["keep"] == true), "the mark shows");
+    assert_ne!(
+        r.run(&["keep", "999"]).status.code(),
+        Some(0),
+        "no such shot"
+    );
+
+    let o = r.run(&["tidy", "--dry-run", "--json"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let plan: Vec<lineside_core::tidy::Tidied> = serde_json::from_slice(&o.stdout).unwrap();
+    let names: Vec<(&str, lineside_core::config::TidyAction)> = plan
+        .iter()
+        .map(|t| (t.path.rsplit('/').next().unwrap(), t.action))
+        .collect();
+    use lineside_core::config::TidyAction::{Archive, Delete};
+    assert_eq!(names, vec![("ancient.png", Delete), ("month.png", Archive)]);
+    assert!(
+        shots.join("2024/01/ancient.png").exists(),
+        "a dry run moves nothing"
+    );
+
+    let o = r.run(&["tidy"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(String::from_utf8_lossy(&o.stdout).contains("2 shots left the shelf"));
+    assert!(!shots.join("2024/01/ancient.png").exists());
+    let trashed = r.root.join("data/Trash/files/ancient.png");
+    assert_eq!(
+        std::fs::read_to_string(&trashed).unwrap(),
+        "2024/01/ancient.png"
+    );
+    let info =
+        std::fs::read_to_string(r.root.join("data/Trash/info/ancient.png.trashinfo")).unwrap();
+    assert!(
+        info.contains("Path=/") && info.contains("/shots/2024/01/ancient.png"),
+        "{info}"
+    );
+    assert!(
+        archive.join("2024/01/month.png").exists(),
+        "archived in its dated folder"
+    );
+    assert!(shots.join("2024/01/kept.png").exists() && shots.join("today.png").exists());
+    assert_eq!(ls(&r).len(), 2, "two shots left the shelf");
+
+    let o = r.run(&["tidy"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("nothing to tidy"));
+    let o = r.run(&["keep", &kept, "--off"]);
+    assert_eq!(o.status.code(), Some(0));
+    let o = r.run(&["tidy", "--dry-run", "--json"]);
+    let plan: Vec<lineside_core::tidy::Tidied> = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(plan.len(), 1, "unkept, it is old enough to go");
 }

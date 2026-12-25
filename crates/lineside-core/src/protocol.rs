@@ -52,6 +52,19 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<Session>,
     },
+    /// Marks a shot to keep (`lineside keep`), or not (`on: false`): tidy
+    /// rules pass a kept shot by.
+    Keep {
+        id: u64,
+        #[serde(default = "yes")]
+        on: bool,
+    },
+    /// Runs the `[[tidy]]` rules now (`lineside tidy`); `dry_run` only
+    /// says what they would do.
+    Tidy {
+        #[serde(default)]
+        dry_run: bool,
+    },
     /// Takes the last region again, with no picker (`lineside retake`); the
     /// shot pairs with the one it repeats.
     Retake {
@@ -193,6 +206,9 @@ pub struct Reply {
     /// The text read out of a selection; empty when it had none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// What a tidy moved or trashed (or, in a dry run, would).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tidied: Option<Vec<crate::tidy::Tidied>>,
     /// The share picker's line for the portal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<String>,
@@ -203,6 +219,10 @@ pub struct Reply {
     /// In a `ping` reply: the daemon's binary was replaced by an upgrade.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Reply {

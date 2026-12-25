@@ -17,6 +17,8 @@ _lineside() {
         'colour:pick a pixel and copy its hex'
         'text:drag over words and copy their text'
         'pin:pin a shot on screen above everything'
+        'keep:mark a shot to keep from tidy rules'
+        'tidy:run the tidy rules now'
         'last:the newest shot (or the Nth newest)'
         'ls:the shelf, newest first'
         'request:ask for a shot and wait for it'
@@ -46,6 +48,8 @@ _lineside() {
         colour|color) _arguments '--notify[also send it as a notification]' ;;
         text) _arguments '--active[the window with focus, no asking]' '--focused[the monitor with focus, no asking]' '--notify[say what was copied in a notification]' ;;
         last) _arguments '--path[print only the path]' $json ;;
+        keep) _arguments '--off[unmark it]' ;;
+        tidy) _arguments '--dry-run[only list what would leave]' $json ;;
         ls|list)
             _arguments \
                 '--since[only this recent, such as 2h]:span:(30m 2h 1d 1w)' \

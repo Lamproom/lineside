@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS shots (
     windows TEXT NOT NULL DEFAULT '[]',
     asked TEXT,
     marks TEXT NOT NULL DEFAULT '[]',
-    pair INTEGER
+    pair INTEGER,
+    keep INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS shots_at ON shots(at);
 ";
@@ -97,6 +98,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Shot> {
         asked: r.get(14)?,
         marks: serde_json::from_str(&marks).unwrap_or_default(),
         pair: r.get::<_, Option<i64>>(16)?.map(|p| p as u64),
+        keep: r.get::<_, i64>(17)? != 0,
     })
 }
 
@@ -110,7 +112,7 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
         // An index from before 0.2 has no marks, one from before 0.5 no
-        // text (NULL: not read yet) and no pairs.
+        // text (NULL: not read yet), no pairs and no keep.
         if !has_column(&conn, "marks")? {
             conn.execute_batch("ALTER TABLE shots ADD COLUMN marks TEXT NOT NULL DEFAULT '[]'")?;
         }
@@ -120,9 +122,12 @@ impl Store {
         if !has_column(&conn, "text")? {
             conn.execute_batch("ALTER TABLE shots ADD COLUMN text TEXT")?;
         }
+        if !has_column(&conn, "keep")? {
+            conn.execute_batch("ALTER TABLE shots ADD COLUMN keep INTEGER NOT NULL DEFAULT 0")?;
+        }
         Ok(Store {
             conn,
-            columns: format!("{COLUMNS}, marks, pair"),
+            columns: format!("{COLUMNS}, marks, pair, keep"),
             has_text: true,
         })
     }
@@ -146,10 +151,15 @@ impl Store {
         } else {
             "NULL"
         };
+        let keep = if has_column(&conn, "keep")? {
+            "keep"
+        } else {
+            "0"
+        };
         let has_text = has_column(&conn, "text")?;
         Ok(Some(Store {
             conn,
-            columns: format!("{COLUMNS}, {marks}, {pair}"),
+            columns: format!("{COLUMNS}, {marks}, {pair}, {keep}"),
             has_text,
         }))
     }
@@ -288,6 +298,34 @@ impl Store {
         Ok((read as u64, all))
     }
 
+    /// Marks a shot to keep, or not; false when there is no such shot.
+    pub fn set_keep(&self, id: u64, on: bool) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE shots SET keep = ?2 WHERE id = ?1",
+            params![id as i64, on as i64],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Shots taken before `at` and not marked to keep, oldest first: what
+    /// tidy rules look at.
+    pub fn tidy_candidates(&self, at: u64) -> Result<Vec<Shot>> {
+        let sql = format!(
+            "SELECT {} FROM shots WHERE at < ?1 AND keep = 0 ORDER BY at, id",
+            self.columns
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map(params![at as i64], row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Takes a shot off the shelf (its file is already moved or gone).
+    pub fn remove(&self, id: u64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM shots WHERE id = ?1", params![id as i64])?;
+        Ok(())
+    }
+
     pub fn count_since(&self, since: u64) -> Result<u32> {
         Ok(self.conn.query_row(
             "SELECT count(*) FROM shots WHERE at >= ?1",
@@ -386,6 +424,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn kept_shots_are_no_tidy_candidates() {
+        let d = tmp("keep");
+        let s = Store::open(&d.join("shelf.db")).unwrap();
+        for at in [1000, 2000, 3000] {
+            s.insert(&Shot {
+                path: d.join(format!("{at}.png")).display().to_string(),
+                at,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        assert!(s.set_keep(1, true).unwrap());
+        assert!(!s.set_keep(9, true).unwrap(), "no such shot");
+        assert!(s.get(1).unwrap().unwrap().keep);
+        let ids = |at| -> Vec<u64> {
+            s.tidy_candidates(at)
+                .unwrap()
+                .iter()
+                .map(|x| x.id)
+                .collect()
+        };
+        assert_eq!(ids(2500), vec![2], "kept and too new pass");
+        assert_eq!(ids(9000), vec![2, 3]);
+        s.set_keep(1, false).unwrap();
+        assert_eq!(ids(9000), vec![1, 2, 3]);
+        s.remove(2).unwrap();
+        assert_eq!(ids(9000), vec![1, 3]);
     }
 
     #[test]
