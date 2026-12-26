@@ -156,22 +156,15 @@ pub fn to_clipboard(path: &Path) {
     }
 }
 
-/// Points `current.png` at the new shot and `last.png` at the one before,
-/// each with a rename so a reader never finds the link missing.
-pub fn shim(dir: &Path, newest: &Path, previous: Option<&Path>) -> Result<()> {
+/// Atomically points one shim link (`current.png` or `last.png`) at `to`.
+pub fn link_one(dir: &Path, name: &str, to: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
-    let link = |name: &str, to: &Path| -> Result<()> {
-        let tmp = dir.join(format!(".{name}.lineside"));
-        let _ = std::fs::remove_file(&tmp);
-        std::os::unix::fs::symlink(to, &tmp)?;
-        std::fs::rename(&tmp, dir.join(name))
-            .with_context(|| format!("linking {}", dir.join(name).display()))?;
-        Ok(())
-    };
-    if let Some(p) = previous {
-        link("last.png", p)?;
-    }
-    link("current.png", newest)
+    let tmp = dir.join(format!(".{name}.lineside"));
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(to, &tmp)?;
+    std::fs::rename(&tmp, dir.join(name))
+        .with_context(|| format!("linking {}", dir.join(name).display()))?;
+    Ok(())
 }
 
 /// Waits a little for a drawer to close or a delay to pass.
@@ -240,13 +233,14 @@ mod tests {
     fn shim_links_follow_the_shots() {
         let d = std::env::temp_dir().join(format!("lineside-shim-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        shim(&d, Path::new("/s/1.png"), None).unwrap();
+        link_one(&d, "current.png", Path::new("/s/1.png")).unwrap();
         assert_eq!(
             std::fs::read_link(d.join("current.png")).unwrap(),
             Path::new("/s/1.png")
         );
         assert!(std::fs::symlink_metadata(d.join("last.png")).is_err());
-        shim(&d, Path::new("/s/2.png"), Some(Path::new("/s/1.png"))).unwrap();
+        link_one(&d, "last.png", Path::new("/s/1.png")).unwrap();
+        link_one(&d, "current.png", Path::new("/s/2.png")).unwrap();
         assert_eq!(
             std::fs::read_link(d.join("current.png")).unwrap(),
             Path::new("/s/2.png")

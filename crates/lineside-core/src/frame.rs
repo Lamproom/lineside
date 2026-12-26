@@ -307,16 +307,30 @@ pub fn encode_png(img: &Image, out: impl Write) -> Result<()> {
 }
 
 fn save_png_with(img: &Image, path: &Path, compression: png::Compression) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    let tmp = path.with_extension("png.part");
-    {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "shot.png".into());
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.png.part", std::process::id()));
+    let write = (|| -> Result<()> {
         let f =
             std::fs::File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
-        encode_png_with(img, std::io::BufWriter::new(f), compression)?;
+        encode_png_with(img, std::io::BufWriter::new(f), compression)
+    })();
+    if let Err(e) = write {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", path.display()));
+    }
     Ok(())
 }
 
@@ -458,18 +472,18 @@ pub fn thumb_path(id: u64) -> std::path::PathBuf {
     crate::paths::thumbs_dir().join(format!("{id}.png"))
 }
 
-/// A before and after joined side by side, made when missing or older than
-/// either shot.
-pub fn ensure_pair(before: (u64, &Path), after: (u64, &Path)) -> Result<std::path::PathBuf> {
-    let out = crate::paths::pairs_dir().join(format!("{}-{}.png", before.0, after.0));
+/// A before and after joined side by side under cache key `key`, made when
+/// missing or older than either input image.
+pub fn ensure_pair_with(key: &str, before: &Path, after: &Path) -> Result<std::path::PathBuf> {
+    let out = crate::paths::pairs_dir().join(format!("{key}.png"));
     let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    if let (Some(t), Some(b), Some(a)) = (modified(&out), modified(before.1), modified(after.1))
+    if let (Some(t), Some(b), Some(a)) = (modified(&out), modified(before), modified(after))
         && t >= b
         && t >= a
     {
         return Ok(out);
     }
-    let joined = side_by_side(&load_png(before.1)?, &load_png(after.1)?);
+    let joined = side_by_side(&load_png(before)?, &load_png(after)?);
     save_cached_png(&joined, &out)?;
     Ok(out)
 }

@@ -17,6 +17,18 @@ pub struct Store {
     has_text: bool,
     /// The index has the FTS5 `shots_fts` trigram table.
     has_fts: bool,
+    /// The index has the `words` and `words_mtime` OCR box columns.
+    has_words: bool,
+    /// The index has the `redactions` column.
+    has_redactions: bool,
+}
+
+/// Cached OCR words, their file mtime (ms), and persisted redaction boxes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanState {
+    pub words: Option<Vec<crate::ocr::Word>>,
+    pub mtime: u64,
+    pub boxes: Vec<crate::redact::RedactBox>,
 }
 
 /// Filesystem diff computed without holding the database lock.
@@ -24,6 +36,13 @@ pub struct Store {
 pub struct SyncPlan {
     gone: Vec<u64>,
     found: Vec<(u64, String, u32, u32)>,
+}
+
+impl SyncPlan {
+    /// Shot IDs removed from disk during this scan.
+    pub fn gone(&self) -> &[u64] {
+        &self.gone
+    }
 }
 
 /// Which shots a listing wants, newest first.
@@ -58,7 +77,10 @@ CREATE TABLE IF NOT EXISTS shots (
     marks TEXT NOT NULL DEFAULT '[]',
     pair INTEGER,
     keep INTEGER NOT NULL DEFAULT 0,
-    source TEXT
+    source TEXT,
+    words TEXT,
+    words_mtime INTEGER NOT NULL DEFAULT 0,
+    redactions TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS shots_at ON shots(at);
 ";
@@ -126,6 +148,10 @@ fn like(word: &str) -> String {
 fn row(r: &rusqlite::Row) -> rusqlite::Result<Shot> {
     let windows: String = r.get(13)?;
     let marks: String = r.get(15)?;
+    let redactions: String = r.get(19)?;
+    let redacted = serde_json::from_str::<Vec<crate::redact::RedactBox>>(&redactions)
+        .map(|v| v.len() as u32)
+        .unwrap_or(0);
     Ok(Shot {
         id: r.get::<_, i64>(0)? as u64,
         path: r.get(1)?,
@@ -146,6 +172,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Shot> {
         pair: r.get::<_, Option<i64>>(16)?.map(|p| p as u64),
         keep: r.get::<_, i64>(17)? != 0,
         from: r.get(18)?,
+        redacted,
     })
 }
 
@@ -175,6 +202,19 @@ impl Store {
         if !has_column(&conn, "source")? {
             conn.execute_batch("ALTER TABLE shots ADD COLUMN source TEXT")?;
         }
+        if !has_column(&conn, "words")? {
+            conn.execute_batch("ALTER TABLE shots ADD COLUMN words TEXT")?;
+        }
+        if !has_column(&conn, "words_mtime")? {
+            conn.execute_batch(
+                "ALTER TABLE shots ADD COLUMN words_mtime INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        if !has_column(&conn, "redactions")? {
+            conn.execute_batch(
+                "ALTER TABLE shots ADD COLUMN redactions TEXT NOT NULL DEFAULT '[]'",
+            )?;
+        }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS shots_unread ON shots(at DESC, id DESC) WHERE text IS NULL;",
         )?;
@@ -187,9 +227,11 @@ impl Store {
         tx.commit()?;
         Ok(Store {
             conn,
-            columns: format!("{COLUMNS}, marks, pair, keep, source"),
+            columns: format!("{COLUMNS}, marks, pair, keep, source, redactions"),
             has_text: true,
             has_fts: true,
+            has_words: true,
+            has_redactions: true,
         })
     }
 
@@ -222,13 +264,18 @@ impl Store {
         } else {
             "NULL"
         };
+        let has_redactions = has_column(&conn, "redactions")?;
+        let redactions = if has_redactions { "redactions" } else { "'[]'" };
         let has_text = has_column(&conn, "text")?;
+        let has_words = has_column(&conn, "words")? && has_column(&conn, "words_mtime")?;
         let has_fts = has_table(&conn, "shots_fts")?;
         Ok(Some(Store {
             conn,
-            columns: format!("{COLUMNS}, {marks}, {pair}, {keep}, {source}"),
+            columns: format!("{COLUMNS}, {marks}, {pair}, {keep}, {source}, {redactions}"),
             has_text,
             has_fts,
+            has_words,
+            has_redactions,
         }))
     }
 
@@ -376,6 +423,64 @@ impl Store {
                 |r| r.get::<_, Option<String>>(0),
             )
             .unwrap_or(None))
+    }
+
+    /// Cached OCR words, their file mtime (ms), and persisted redaction boxes.
+    pub fn scan_state(&self, id: u64) -> Result<Option<ScanState>> {
+        if !self.has_words || !self.has_redactions {
+            return Ok(None);
+        }
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT words, words_mtime, redactions FROM shots WHERE id = ?1")?;
+        let mut rows = st.query_map(params![id as i64], |r| {
+            let words: Option<String> = r.get(0)?;
+            let mtime: i64 = r.get(1)?;
+            let redactions: String = r.get(2)?;
+            Ok((words, mtime.max(0) as u64, redactions))
+        })?;
+        let Some((words_raw, mtime, red_raw)) = rows.next().transpose()? else {
+            return Ok(None);
+        };
+        let words = words_raw.and_then(|s| serde_json::from_str(&s).ok());
+        let boxes = serde_json::from_str(&red_raw).unwrap_or_default();
+        Ok(Some(ScanState {
+            words,
+            mtime,
+            boxes,
+        }))
+    }
+
+    /// Saves OCR text, word bounding boxes (with file mtime), and redaction
+    /// boxes together.
+    pub fn set_scan(
+        &self,
+        id: u64,
+        text: &str,
+        words: &[crate::ocr::Word],
+        mtime_ms: u64,
+        boxes: &[crate::redact::RedactBox],
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE shots SET text = ?1, words = ?2, words_mtime = ?3, redactions = ?4 WHERE id = ?5",
+            params![
+                text,
+                serde_json::to_string(words)?,
+                mtime_ms as i64,
+                serde_json::to_string(boxes)?,
+                id as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Updates a shot's persisted redaction boxes.
+    pub fn set_redactions(&self, id: u64, boxes: &[crate::redact::RedactBox]) -> Result<()> {
+        self.conn.execute(
+            "UPDATE shots SET redactions = ?1 WHERE id = ?2",
+            params![serde_json::to_string(boxes)?, id as i64],
+        )?;
+        Ok(())
     }
 
     /// Shots whose text is read, and all of them.
@@ -817,6 +922,8 @@ mod tests {
                 columns: s.columns.clone(),
                 has_text: true,
                 has_fts: false,
+                has_words: true,
+                has_redactions: true,
             };
             plain
                 .query(&Query {
@@ -956,6 +1063,71 @@ mod tests {
             })
             .unwrap();
         assert_eq!(q[0].from.as_deref(), Some("yard:forge/123"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn scan_and_redactions_round_trip_and_migrate() {
+        let d = tmp("redactions");
+        let db = d.join("shelf.db");
+        let old = SCHEMA
+            .replace(",\n    words TEXT", "")
+            .replace(",\n    words_mtime INTEGER NOT NULL DEFAULT 0", "")
+            .replace(",\n    redactions TEXT NOT NULL DEFAULT '[]'", "");
+        assert_ne!(old, SCHEMA);
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(&old).unwrap();
+        c.execute("INSERT INTO shots (path, at) VALUES ('/old.png', 1)", [])
+            .unwrap();
+        drop(c);
+
+        let r = Store::open_read(&db).unwrap().unwrap();
+        assert_eq!(r.get(1).unwrap().unwrap().redacted, 0);
+        drop(r);
+
+        let s = Store::open(&db).unwrap();
+        let sc = s.scan_state(1).unwrap().unwrap();
+        assert!(sc.words.is_none());
+        assert_eq!(sc.mtime, 0);
+        assert!(sc.boxes.is_empty());
+
+        let w = vec![crate::ocr::Word {
+            text: "ghp_1234567890abcdefghijklmnopqrstuvwx12".into(),
+            x: 1,
+            y: 2,
+            w: 30,
+            h: 10,
+            block: 0,
+            par: 0,
+            line: 0,
+        }];
+        let b = vec![crate::redact::RedactBox {
+            x: 1,
+            y: 2,
+            w: 30,
+            h: 10,
+        }];
+        s.set_scan(1, "ghp_1234567890abcdefghijklmnopqrstuvwx12", &w, 42, &b)
+            .unwrap();
+        assert_eq!(s.get(1).unwrap().unwrap().redacted, 1);
+        assert_eq!(
+            s.scan_state(1).unwrap(),
+            Some(ScanState {
+                words: Some(w),
+                mtime: 42,
+                boxes: b.clone(),
+            })
+        );
+
+        let mut b2 = b;
+        b2.push(crate::redact::RedactBox {
+            x: 50,
+            y: 2,
+            w: 20,
+            h: 10,
+        });
+        s.set_redactions(1, &b2).unwrap();
+        assert_eq!(s.get(1).unwrap().unwrap().redacted, 2);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

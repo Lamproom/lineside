@@ -8,6 +8,24 @@
 //! given a white margin.
 
 use crate::frame::Image;
+use serde::{Deserialize, Serialize};
+
+/// A word recognized by tesseract, mapped back to original image pixels, with
+/// its TSV reading-order line coordinates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Word {
+    pub text: String,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    #[serde(default)]
+    pub block: u32,
+    #[serde(default)]
+    pub par: u32,
+    #[serde(default)]
+    pub line: u32,
+}
 
 /// A gray picture, one byte a pixel.
 #[derive(Debug, Clone, PartialEq)]
@@ -110,6 +128,120 @@ pub fn tidy(text: &str) -> String {
     out
 }
 
+/// Parses `tesseract stdin stdout tsv` output, mapping bounding boxes from
+/// [`prep`]'s upscaled, padded coordinates back to original image pixels, and
+/// reconstructs the tidied text. Returns `None` when the TSV header is absent.
+pub fn parse_tsv_strict(tsv: &str, orig_w: u32, orig_h: u32) -> Option<(String, Vec<Word>)> {
+    let mut lines = tsv.lines();
+    let header = lines.next()?;
+    if !header.starts_with("level\t") {
+        return None;
+    }
+    let ow = orig_w.max(1);
+    let oh = orig_h.max(1);
+    let f = factor(ow, oh);
+    let margin = (10 * f) as i32;
+
+    let mut words = Vec::new();
+    let mut text = String::new();
+    let mut last_par: Option<(&str, &str, &str)> = None;
+    let mut last_line: Option<(&str, &str, &str, &str)> = None;
+
+    for row in lines {
+        let mut fields = row.splitn(12, '\t');
+        let (
+            Some(level),
+            Some(page),
+            Some(block),
+            Some(par),
+            Some(line),
+            Some(_word_num),
+            Some(left),
+            Some(top),
+            Some(width),
+            Some(height),
+            Some(_conf),
+            Some(raw_text),
+        ) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        )
+        else {
+            continue;
+        };
+        if level != "5" {
+            continue;
+        }
+        let word = raw_text.trim();
+        if word.is_empty() {
+            continue;
+        }
+        let (Ok(left), Ok(top), Ok(width), Ok(height)) = (
+            left.parse::<i32>(),
+            top.parse::<i32>(),
+            width.parse::<i32>(),
+            height.parse::<i32>(),
+        ) else {
+            continue;
+        };
+        let par_key = (page, block, par);
+        let line_key = (page, block, par, line);
+        if !text.is_empty() {
+            if last_par != Some(par_key) {
+                text.push_str("\n\n");
+            } else if last_line != Some(line_key) {
+                text.push('\n');
+            } else {
+                text.push(' ');
+            }
+        }
+        text.push_str(word);
+        last_par = Some(par_key);
+        last_line = Some(line_key);
+
+        if width <= 0 || height <= 0 {
+            continue;
+        }
+        let x0 = ((left.saturating_sub(margin)).max(0) as u32 / f).min(orig_w);
+        let y0 = ((top.saturating_sub(margin)).max(0) as u32 / f).min(orig_h);
+        let x1 = ((left.saturating_add(width).saturating_sub(margin)).max(0) as u32)
+            .div_ceil(f)
+            .min(orig_w);
+        let y1 = ((top.saturating_add(height).saturating_sub(margin)).max(0) as u32)
+            .div_ceil(f)
+            .min(orig_h);
+        if x1 > x0 && y1 > y0 {
+            words.push(Word {
+                text: word.to_string(),
+                x: x0,
+                y: y0,
+                w: x1 - x0,
+                h: y1 - y0,
+                block: block.parse().unwrap_or(0),
+                par: par.parse().unwrap_or(0),
+                line: line.parse().unwrap_or(0),
+            });
+        }
+    }
+    Some((tidy(&text), words))
+}
+
+/// Parses `tesseract stdin stdout tsv` output, falling back to plain tidied
+/// text when the input lacks a TSV header.
+pub fn parse_tsv(tsv: &str, orig_w: u32, orig_h: u32) -> (String, Vec<Word>) {
+    parse_tsv_strict(tsv, orig_w, orig_h).unwrap_or_else(|| (tidy(tsv), vec![]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,5 +328,75 @@ mod tests {
             "cargo test\n\nok"
         );
         assert_eq!(tidy(" \n \u{c}"), "");
+    }
+
+    #[test]
+    fn parses_tsv_boxes_at_every_scale_and_falls_back() {
+        let header = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n";
+        // Scale 1 (1600x900, margin=10)
+        let tsv1 = format!(
+            "{header}\
+             1\t1\t0\t0\t0\t0\t0\t0\t1620\t920\t-1\t\n\
+             5\t1\t1\t1\t1\t1\t30\t40\t100\t20\t95.0\texport\n\
+             5\t1\t1\t1\t1\t2\t140\t40\t200\t20\t90.0\tTOKEN=abc\n\
+             5\t1\t1\t1\t2\t1\t30\t70\t60\t20\t95.0\tnext\n\
+             5\t1\t2\t1\t1\t1\t30\t120\t50\t20\t95.0\tpara\n"
+        );
+        let (text, words) = parse_tsv(&tsv1, 1600, 900);
+        assert_eq!(text, "export TOKEN=abc\nnext\n\npara");
+        assert_eq!(words.len(), 4);
+        assert_eq!(
+            words[0],
+            Word {
+                text: "export".into(),
+                x: 20,
+                y: 30,
+                w: 100,
+                h: 20,
+                block: 1,
+                par: 1,
+                line: 1,
+            }
+        );
+
+        // Scale 2 (700x400, margin=20) with rounding outward via div_ceil.
+        let tsv2 = format!("{header}5\t1\t1\t1\t1\t1\t41\t30\t11\t9\t90.0\tsecret\n");
+        let (_, w2) = parse_tsv(&tsv2, 700, 400);
+        assert_eq!(
+            w2[0],
+            Word {
+                text: "secret".into(),
+                x: 10,
+                y: 5,
+                w: 6,
+                h: 5,
+                block: 1,
+                par: 1,
+                line: 1,
+            }
+        );
+
+        // Scale 3 (300x30, margin=30) clamped to original bounds.
+        let tsv3 = format!("{header}5\t1\t1\t1\t1\t1\t25\t33\t950\t20\t90.0\twide\n");
+        let (_, w3) = parse_tsv(&tsv3, 300, 30);
+        assert_eq!(
+            w3[0],
+            Word {
+                text: "wide".into(),
+                x: 0,
+                y: 1,
+                w: 300,
+                h: 7,
+                block: 1,
+                par: 1,
+                line: 1,
+            }
+        );
+
+        // Plain non-TSV fallback and strict rejection.
+        assert!(parse_tsv_strict("hello  \n\n\nworld\n", 400, 200).is_none());
+        let (plain, pw) = parse_tsv("hello  \n\n\nworld\n", 400, 200);
+        assert_eq!(plain, "hello\n\nworld");
+        assert!(pw.is_empty());
     }
 }

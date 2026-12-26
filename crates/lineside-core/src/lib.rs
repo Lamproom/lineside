@@ -16,6 +16,7 @@ pub mod ocr;
 pub mod paths;
 pub mod pick;
 pub mod protocol;
+pub mod redact;
 pub mod share;
 pub mod store;
 pub mod tidy;

@@ -120,7 +120,8 @@ the first four words of its title. A name already taken gets `-2`, `-3`.
 The index keeps the path, the time, the size, the mode, the app, the title,
 the workspace, the monitor, the shell's directory, the repository and its
 commit, every window in the shot with how much of it each covers, the marks
-drawn on it, and who the shot was sent to.
+drawn on it, and who the shot was sent to, where an added picture came from, and which
+boxes are redacted on outgoing copies.
 
 ## Text
 
@@ -211,6 +212,48 @@ shots, Esc clears it.
 Thumbnails (480 by 270, cover) are made by the board on a thread of its own
 into `~/.cache/lineside/thumbs/<id>.png` and remade when the shot is newer.
 
+## Redaction
+
+Before a shot leaves Lineside (clipboard copy, drag out, paired copy, agent
+ask answer, `current.png` links, or `Outgoing`), Lineside scans its OCR words
+with bounding boxes (`tesseract stdin stdout tsv`, mapped back to original
+pixels) against two layers:
+
+1. **Token shapes** (`redact.rs`): OCR-resilient scanning at non-alphanumeric
+   boundaries for prefixed tokens (`gh[pousr]_`, `github_pat_`, `glpat-`,
+   `sk-ant-`, `sk-`/`sk_live_`/`sk_test_`, `[xX][o0][xX][bpars][a-z]?-`
+   including a duplicated leading `X`/`x`, `A[KS][I1l|T]A`, `A[I1l|T]za`),
+   JWTs (`eyJ...`), 32+ char hex runs (tolerating minor OCR glitches) and 32+
+   char high-entropy base64/base64url runs, plus split same-line spans and
+   multi-line wrapped continuations.
+2. **Optional Signal Box (`broker`) digest match** (`broker.rs`): when
+   `grantd.sock` (or `LINESIDE_BROKER_SOCK`) answers, Lineside requests a
+   per-boot HMAC key (`{"op":"digest_key"}` ->
+   `{"key":"<hex>","key_id":"...","min_len":8,"fold":"v1","live":true}`),
+   sends keyed HMAC-SHA256 digests of `v1` confusable-folded raw and split
+   candidate tokens (`rn` -> `m`, `O` -> `0`, `l`/`I`/`|` -> `1`, floor 6)
+   in batches of 4096 via `{"op":"match_digests","key_id":"...","digests":[...]}`
+   (retrying once on `stale_key`), and blacks out every returned word `index`
+   from `matches`. No secret values or OCR text cross the socket, and an absent,
+   slow, empty (`live: false`), or older broker falls back cleanly to layer 1.
+
+Hits are filled solid black (not blurred) with a 3 px margin on a
+content-addressed cached copy in `~/.cache/lineside/redacted/<id>-<tag>.png`
+(tagged by source mtime and sorted boxes); the kept shot on the shelf is never
+modified. Redaction is serialized per shot and fails closed: if secrets are
+known and painting fails, or if an installed `tesseract` fails while scanning,
+Lineside withholds the clipboard, `current.png` and agent answers instead of
+sending the original (only a missing `tesseract` binary falls back). Detected
+boxes persist in the shelf index so redacted shots stay redacted after grants
+expire. Editing a shot from the drawer re-scans it and relinks
+`current.png`/`last.png`. `lineside last` returns the outgoing path unless
+`--original` is passed (starting the daemon to scan if an offline shot is
+unscanned or edited). `ls --json` includes `outgoing` on redacted shots,
+marks unscanned or edited shots with `"unscanned": true`, and masks redacted
+tokens as `[redacted]` in `ls --text --json`. The drawer shows a `redacted N`
+chip with a menu (and right-click) to copy the original or its path on purpose.
+`[shots] redact = false` turns redaction off.
+
 ## Adding outside pictures
 
 `lineside add FILE [--app NAME] [--what TITLE] [--from KIND:REF] [--json]`
@@ -279,11 +322,11 @@ Requests: `Ping`, `Snapshot`, `Subscribe {kind: bar|board}`, `Toggle`,
 `Text {mode, now, session}`,
 `Pick {mode, modes, prompt, session}`, `Picked {id, selection}`, `Pin {id, session}`,
 `Ask {what, cwd, timeout_ms}`, `Answer {ask, shot}`, `Decline {ask}`,
-`Share {windows, allow_token, session}`, `Add {path, app, what, from}`, `Presence {open}`, `Quit`.
+`Share {windows, allow_token, session}`, `Add {path, app, what, from}`, `Outgoing {id}`, `Presence {open}`, `Quit`.
 
 A selection has its mode, rectangle, monitor, window and `marks` (in layout
 coordinates). A reply has `ok` and, as needed, `error`, `snapshot`, `version`, `shot`,
-`selection`, `colour`, `text`, `line`, `cancelled`, `stale`.
+`selection`, `colour`, `text`, `line`, `path`, `redacted`, `cancelled`, `stale`.
 
 Events to the board: `Snapshot`, `Show {anchor}`, `Toggle {anchor}`,
 `Hide`, `Pick {spec}`, `EndPick {id}`, `Pin {path, monitor}`, `Quit`. The bar gets its line only.
@@ -292,7 +335,7 @@ Events to the board: `Snapshot`, `Show {anchor}`, `Toggle {anchor}`,
 
 `~/.config/lineside/config.toml`, unknown keys refused with the line that
 has them. `packaging/examples/config.toml` is every key with its default:
-`[shots] dir, clipboard, hide, read_text`, `[shim] enabled, dir`, `[marks] color`,
+`[shots] dir, clipboard, hide, read_text, redact`, `[shim] enabled, dir`, `[marks] color`,
 `[lamp] fresh_minutes`,
 `[share] ask, monitor, remember_secs, restore`, `[edit] command`, `[bar] namespace, show_count`,
 `[drawer] width, max_height, gap`, `[theme] font`, `[[tidy]] app, older_than_days, action, to`.
@@ -301,6 +344,7 @@ has them. `packaging/examples/config.toml` is every key with its default:
 
 Filed as tasks in Waybill project `lineside`:
 
-- Redaction of secrets Signal Box knows, before a shot leaves the shelf.
+- Broker server side for `digest_key` / `match_digests` against granted
+  private secrets (Lineside's client and token-shape layer are shipped).
 - Switchyard and Logbook callers for `lineside add` (`yard:` task run pictures
   and `logbook:` recording frame grabs).

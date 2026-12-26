@@ -51,6 +51,7 @@ enum DbJob {
     Pair {
         after: u64,
         after_path: PathBuf,
+        after_redacted: u32,
         before: u64,
     },
 }
@@ -70,6 +71,8 @@ pub enum Msg {
     ConfigChanged,
     /// A command failed; say why.
     Error(String),
+    /// A short confirmation toast from an off-thread action.
+    Toast(String),
     /// A thumbnail finished decoding (or failed when `pixels` is `None`).
     Thumb {
         epoch: u64,
@@ -235,6 +238,7 @@ pub struct Board {
     pub picker: Rc<Picker>,
     pub pins: Rc<Pins>,
     errors: Errors,
+    toasts: act::Toasts,
     snap: RefCell<Option<Snapshot>>,
     cfg: RefCell<Config>,
     online: Cell<bool>,
@@ -272,6 +276,9 @@ pub struct Board {
     queued: RefCell<HashSet<u64>>,
     /// Drawing a screenshot: no daemon, no thumbnails made.
     shooting: Cell<bool>,
+    /// Number of external editors currently running (blocks idle exit until
+    /// post-edit re-scan and relink finishes).
+    pub editing: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Board {
@@ -284,6 +291,17 @@ impl Board {
             glib::spawn_future_local(async move {
                 while let Ok(e) = erx.recv().await {
                     if tx.send(Msg::Error(e)).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        let (ttx_toast, trx_toast) = async_channel::unbounded::<String>();
+        {
+            let tx = tx.clone();
+            glib::spawn_future_local(async move {
+                while let Ok(msg) = trx_toast.recv().await {
+                    if tx.send(Msg::Toast(msg)).await.is_err() {
                         return;
                     }
                 }
@@ -404,8 +422,30 @@ impl Board {
                         DbJob::Pair {
                             after,
                             after_path,
+                            after_redacted,
                             before,
                         } => {
+                            fn resolve_side(
+                                id: u64,
+                                path: &std::path::Path,
+                                known_redacted: u32,
+                            ) -> Result<(PathBuf, u32), String> {
+                                match act::outgoing(id) {
+                                    Ok(res) => Ok(res),
+                                    Err(e) if known_redacted > 0 => {
+                                        if let Some(red) = lineside_core::paths::redacted_latest(id)
+                                        {
+                                            Ok((red, known_redacted))
+                                        } else {
+                                            Err(format!("cannot redact #{id}: {e}"))
+                                        }
+                                    }
+                                    Err(_) if !lineside_core::paths::socket_path().exists() => {
+                                        Ok((path.to_path_buf(), 0))
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            }
                             let result = match with_store(&db_path, &mut store, |s| {
                                 s.get(before).map_err(|e| format!("{e:#}"))
                             }) {
@@ -417,11 +457,23 @@ impl Board {
                                     if !bp.exists() {
                                         Err(format!("#{before}, the before, is gone"))
                                     } else {
-                                        lineside_core::frame::ensure_pair(
-                                            (before, &bp),
-                                            (after, &after_path),
-                                        )
-                                        .map_err(|e| format!("{e:#}"))
+                                        match (
+                                            resolve_side(before, &bp, b.redacted),
+                                            resolve_side(after, &after_path, after_redacted),
+                                        ) {
+                                            (Ok((b_out, br)), Ok((a_out, ar))) => {
+                                                let key = if br > 0 || ar > 0 {
+                                                    format!("{before}-{after}-r{br}-{ar}")
+                                                } else {
+                                                    format!("{before}-{after}")
+                                                };
+                                                lineside_core::frame::ensure_pair_with(
+                                                    &key, &b_out, &a_out,
+                                                )
+                                                .map_err(|e| format!("{e:#}"))
+                                            }
+                                            (Err(e), _) | (_, Err(e)) => Err(e),
+                                        }
                                     }
                                 }
                             };
@@ -543,6 +595,7 @@ impl Board {
             picker,
             pins,
             errors: etx,
+            toasts: ttx_toast,
             snap: RefCell::new(None),
             cfg: RefCell::new(cfg),
             online: Cell::new(false),
@@ -572,6 +625,7 @@ impl Board {
             thumb_gen: Cell::new(0),
             queued: RefCell::new(HashSet::new()),
             shooting: Cell::new(!layer),
+            editing: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
         b.connect();
         b
@@ -702,6 +756,7 @@ impl Board {
                 *self.cfg.borrow_mut() = cfg;
             }
             Msg::Error(e) => self.notice.flash(&e, Tone::Error, Tone::Error.lasts()),
+            Msg::Toast(msg) => self.footer.toast(&msg, Tone::Info, widgets::TOAST),
             Msg::Thumb {
                 epoch,
                 id,
@@ -949,8 +1004,8 @@ impl Board {
         let mut sig = format!("{:?}|{}|{}|", self.view.get(), s.asks.len(), query);
         for x in &shown {
             sig.push_str(&format!(
-                "{}:{}:{:?}:{}:{:?}:{:?},",
-                x.id, x.at, x.asked, x.keep, x.pair, x.from
+                "{}:{}:{:?}:{}:{:?}:{:?}:{},",
+                x.id, x.at, x.asked, x.keep, x.pair, x.from, x.redacted
             ));
         }
         let same = *self.rendered.borrow() == sig;
@@ -1139,10 +1194,67 @@ impl Board {
         }
         frame.set_overflow(gtk::Overflow::Hidden);
         root.append(&frame);
+        let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let caption = label(&s.caption(), &["name"]);
+        caption.set_hexpand(true);
         caption.set_ellipsize(gtk::pango::EllipsizeMode::End);
         caption.set_xalign(0.0);
-        root.append(&caption);
+        head.append(&caption);
+        if s.redacted > 0 {
+            let chip = gtk::MenuButton::new();
+            chip.set_label(&format!("redacted {}", s.redacted));
+            chip.add_css_class("flat-chip");
+            chip.add_css_class("redact-chip");
+            chip.set_focus_on_click(false);
+            chip.set_valign(gtk::Align::Center);
+            describe(
+                &chip,
+                "Secrets blacked out on outgoing copies; click to copy the original",
+            );
+            let pop = gtk::Popover::new();
+            pop.add_css_class("redact-menu");
+            let menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            let orig_img = gtk::Button::with_label("Copy original");
+            orig_img.add_css_class("menu-item");
+            let (errors, toasts, shot, pop_img) = (
+                self.errors.clone(),
+                self.toasts.clone(),
+                s.clone(),
+                pop.clone(),
+            );
+            orig_img.connect_clicked(move |_| {
+                pop_img.popdown();
+                act::copy_image(&errors, &shot.path_buf());
+                let _ = toasts.send_blocking(format!("Copied original #{} (unredacted)", shot.id));
+            });
+            let orig_path = gtk::Button::with_label("Copy original path");
+            orig_path.add_css_class("menu-item");
+            let (errors, toasts, shot, pop_path) = (
+                self.errors.clone(),
+                self.toasts.clone(),
+                s.clone(),
+                pop.clone(),
+            );
+            orig_path.connect_clicked(move |_| {
+                pop_path.popdown();
+                act::copy_text(&errors, &shot.path);
+                let _ = toasts.send_blocking(format!("Copied original path for #{}", shot.id));
+            });
+            menu.append(&orig_img);
+            menu.append(&orig_path);
+            pop.set_child(Some(&menu));
+            chip.set_popover(Some(&pop));
+            head.append(&chip);
+
+            let rclick = gtk::GestureClick::new();
+            rclick.set_button(3);
+            let pop_rc = pop.clone();
+            rclick.connect_released(move |_, _, _, _| {
+                pop_rc.popup();
+            });
+            root.add_controller(rclick);
+        }
+        root.append(&head);
         let mut sub = format!(
             "#{} \u{b7} {} \u{b7} {}\u{d7}{}",
             s.id,
@@ -1232,7 +1344,7 @@ impl Board {
             }
         });
         pic.add_controller(click);
-        pic.add_controller(act::drag_source(s.path_buf()));
+        act::attach_drag(&self.errors, &pic, s.id, s.path_buf(), s.redacted);
         (root, pic, before)
     }
 
@@ -1286,6 +1398,7 @@ impl Board {
         let _ = self.db.send(DbJob::Pair {
             after: s.id,
             after_path: s.path_buf(),
+            after_redacted: s.redacted,
             before,
         });
     }
@@ -1398,22 +1511,21 @@ impl Board {
     }
 
     fn copy(&self, s: &Shot) {
-        act::copy_image(&self.errors, &s.path_buf());
-        self.footer
-            .toast(&format!("Copied #{}", s.id), Tone::Info, widgets::TOAST);
+        act::copy_outgoing(&self.errors, &self.toasts, s.id);
     }
 
     fn copy_path(&self, s: &Shot) {
-        act::copy_text(&self.errors, &s.path);
-        self.footer.toast(
-            &format!("Copied {}", lineside_core::paths::tilde(&s.path_buf())),
-            Tone::Info,
-            widgets::TOAST,
-        );
+        act::copy_outgoing_path(&self.errors, &self.toasts, s.id);
     }
 
     fn edit(self: &Rc<Self>, s: &Shot) {
-        act::edit(&self.errors, &self.cfg.borrow(), &s.path_buf());
+        act::edit(
+            &self.errors,
+            &self.cfg.borrow(),
+            &self.editing,
+            s.id,
+            &s.path_buf(),
+        );
         self.hide();
     }
 

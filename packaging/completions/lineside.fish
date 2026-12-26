@@ -39,6 +39,7 @@ complete -c lineside -n "__fish_seen_subcommand_from text" -l active -d 'the win
 complete -c lineside -n "__fish_seen_subcommand_from text" -l focused -d 'the monitor with focus, no asking'
 complete -c lineside -n "__fish_seen_subcommand_from text" -l notify -d 'say what was copied in a notification'
 complete -c lineside -n "__fish_seen_subcommand_from last" -l path -d 'print only the path'
+complete -c lineside -n "__fish_seen_subcommand_from last" -l original -d 'return the kept unredacted shot'
 complete -c lineside -n "__fish_seen_subcommand_from ls list" -l since -x -a "30m 2h 1d 1w" -d 'only this recent'
 complete -c lineside -n "__fish_seen_subcommand_from ls list" -l app -x -a "(__lineside_apps)" -d 'only this app'
 complete -c lineside -n "__fish_seen_subcommand_from ls list" -l text -x -d 'only shots showing these words'

@@ -1,5 +1,6 @@
 //! `lineside`: the screenshot daemon, the CLI and the waybar module.
 
+mod broker;
 mod capture;
 mod cli;
 mod daemon;

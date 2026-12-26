@@ -14,10 +14,13 @@ hide = ["telegraph", "tannoy"]
 # priority), so the drawer's search and `lineside ls --text` find shots by
 # what they show.
 read_text = true
+# Black out detected secrets (token shapes and, when Signal Box answers,
+# granted secrets) on outgoing copies only, never on the kept shot.
+redact = true
 
 [shim]
-# Keep current.png (the newest shot) and last.png (the one before) as links
-# in this folder, for prompts and scripts that read them.
+# Keep current.png (the newest captured shot) and last.png (the one before)
+# as links in this folder, for prompts and scripts that read them.
 enabled = true
 dir = "~/Downloads"
 

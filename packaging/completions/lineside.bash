@@ -25,7 +25,7 @@ _lineside() {
         colour | color) COMPREPLY=($(compgen -W "--notify" -- "$cur")) ;;
         text) COMPREPLY=($(compgen -W "--active --focused --notify" -- "$cur")) ;;
         add) COMPREPLY=($(compgen -W "--app --what --from --json" -- "$cur")) ;;
-        last) COMPREPLY=($(compgen -W "--path --json" -- "$cur")) ;;
+        last) COMPREPLY=($(compgen -W "--path --json --original" -- "$cur")) ;;
         keep) COMPREPLY=($(compgen -W "--off" -- "$cur")) ;;
         tidy) COMPREPLY=($(compgen -W "--dry-run --json" -- "$cur")) ;;
         ls | list) COMPREPLY=($(compgen -W "--since --app --text --limit --json" -- "$cur")) ;;

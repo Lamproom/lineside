@@ -53,6 +53,98 @@ pub fn pairs_dir() -> PathBuf {
     cache_dir().join("pairs")
 }
 
+/// Redacted outgoing copies, never replacing the kept shot on the shelf.
+pub fn redacted_dir() -> PathBuf {
+    cache_dir().join("redacted")
+}
+
+/// Content-addressed redacted copy for `id` with tag `tag`.
+pub fn redacted_tagged_path(id: u64, tag: &str) -> PathBuf {
+    redacted_dir().join(format!("{id}-{tag}.png"))
+}
+
+/// Newest cached redacted copy for `id`, if one exists on disk (used for
+/// offline fallback and `ls --json` hints).
+pub fn redacted_latest(id: u64) -> Option<PathBuf> {
+    let prefix = format!("{id}-");
+    let legacy = format!("{id}.png");
+    let entries = std::fs::read_dir(redacted_dir()).ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let matches = (name.starts_with(&prefix) && name.ends_with(".png")) || name == legacy;
+        if !matches {
+            continue;
+        }
+        let mtime = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(t, _)| mtime >= *t) {
+            best = Some((mtime, e.path()));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Removes cached redacted copies for `id`, optionally keeping `keep`.
+pub fn remove_redacted(id: u64, keep: Option<&Path>) {
+    let prefix = format!("{id}-");
+    let legacy = format!("{id}.png");
+    let Ok(entries) = std::fs::read_dir(redacted_dir()) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let matches = (name.starts_with(&prefix) && name.ends_with(".png")) || name == legacy;
+        if !matches {
+            continue;
+        }
+        let p = e.path();
+        if keep.is_some_and(|k| k == p) {
+            continue;
+        }
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// Signal Box (`credential-broker`) grant-agent socket, mirroring
+/// `credential-broker/internal/paths/paths.go` `Resolve` + `GrantSocket`.
+pub fn broker_socket() -> PathBuf {
+    if let Some(s) = env_dir("LINESIDE_BROKER_SOCK") {
+        return s;
+    }
+    let run = match env_dir("BROKER_HOME").filter(|p| p.is_absolute()) {
+        Some(root) => root.join("run"),
+        None => match env_dir("XDG_RUNTIME_DIR").filter(|p| p.is_absolute()) {
+            Some(rt) => rt.join("broker"),
+            None => env_dir("XDG_STATE_HOME")
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| home().join(".local/state"))
+                .join("broker"),
+        },
+    };
+    let sock = run.join("grantd.sock");
+    if sock.as_os_str().len() <= 100 {
+        return sock;
+    }
+    let sum = crate::redact::sha256(run.as_os_str().as_encoded_bytes());
+    let hex = crate::redact::hex_encode(&sum);
+    std::env::temp_dir().join(format!("broker-{}.sock", &hex[..16]))
+}
+
+/// Modified time of `path` in Unix milliseconds, or `0` if unavailable.
+pub fn file_mtime_ms(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// The last region shot, which `lineside retake` takes again.
 pub fn last_region_file() -> PathBuf {
     state_dir().join("last-region.json")

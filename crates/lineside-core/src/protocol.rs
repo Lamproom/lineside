@@ -155,6 +155,11 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
+    /// Resolves the outgoing path for a shot (redacted copy when secrets were
+    /// detected, otherwise the kept shot).
+    Outgoing {
+        id: u64,
+    },
 }
 
 /// The desktop session a click came from, for starting the drawer in it.
@@ -230,6 +235,16 @@ pub struct Reply {
     /// In a `ping` reply: the daemon's binary was replaced by an upgrade.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+    /// Outgoing file path (redacted copy when `redacted > 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Number of secret boxes blacked out on the outgoing copy.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub redacted: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 fn yes() -> bool {

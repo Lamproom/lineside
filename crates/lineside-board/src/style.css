@@ -25,6 +25,33 @@
 .shot .name { font-size: 12px; }
 .shot .sub { font-size: 10.5px; font-feature-settings: "tnum"; }
 .shot .actions button { font-size: 10.5px; padding: 1px 7px; min-height: 0; }
+menubutton.redact-chip > button {
+  background: alpha(@ba_caution, 0.14);
+  border: 1px solid alpha(@ba_caution, 0.45);
+  border-radius: 999px;
+  box-shadow: none;
+  color: @ba_caution;
+  min-height: 0;
+  padding: 0 5px;
+  font-size: 10px;
+}
+menubutton.redact-chip > button:hover { border-color: @ba_caution; }
+popover.redact-menu > contents {
+  background: @ba_panel;
+  border: 1px solid @ba_border;
+  border-radius: 10px;
+  padding: 4px;
+}
+popover.redact-menu button.menu-item {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  color: @ba_fg;
+  padding: 4px 10px;
+  min-height: 0;
+  border-radius: 7px;
+}
+popover.redact-menu button.menu-item:hover { background: @ba_tile_hover; }
 
 /* ---- bar-anchor v0.7.0 scale presets ---- */
 window.drawer.scale-comfort .count { font-size: 12.5px; }
@@ -32,14 +59,16 @@ window.drawer.scale-comfort .ask .name { font-size: 15px; }
 window.drawer.scale-comfort .ask .what,
 window.drawer.scale-comfort .shot .name { font-size: 14px; }
 window.drawer.scale-comfort .shot .sub,
-window.drawer.scale-comfort .shot .actions button { font-size: 12px; }
+window.drawer.scale-comfort .shot .actions button,
+window.drawer.scale-comfort menubutton.redact-chip > button { font-size: 12px; }
 
 window.drawer.scale-large .count { font-size: 13.5px; }
 window.drawer.scale-large .ask .name { font-size: 16px; }
 window.drawer.scale-large .ask .what,
 window.drawer.scale-large .shot .name { font-size: 15px; }
 window.drawer.scale-large .shot .sub,
-window.drawer.scale-large .shot .actions button { font-size: 13px; }
+window.drawer.scale-large .shot .actions button,
+window.drawer.scale-large menubutton.redact-chip > button { font-size: 13px; }
 
 /* A pinned shot: the picture, a hairline, and its x. */
 window.lineside-pin { background: transparent; }

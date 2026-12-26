@@ -72,7 +72,10 @@ and **Shelf** show shots two to a row as thumbnails, newest first, each with
 what it shows, its number, how long ago, its size and who it was sent to.
 **Copy** puts the picture on the clipboard, **Path** its path, **Edit**
 opens it in satty (or swappy) and writes the edit back. Double-click opens
-it; drag one into Slack or a browser to attach it. An agent waiting on a
+it; drag one into Slack or a browser to attach it. Outgoing copies (Copy,
+Path, Pair, drag, agent answers and `current.png`) black out detected secret
+tokens and, when Signal Box answers, granted secrets without changing the kept
+shot; a **redacted N** chip opens a menu to copy the original on purpose. An agent waiting on a
 shot shows at the top with **Take it**, **Send selected** and **Decline**.
 
 <kbd>h</kbd>/<kbd>j</kbd>/<kbd>k</kbd>/<kbd>l</kbd> or the arrows move,
@@ -107,7 +110,7 @@ lineside pin [ID]                                 a shot on screen above everyth
 lineside keep ID [--off]                          protect a shot from tidy rules
 lineside tidy [--dry-run] [--json]                old shots to an archive or the trash
 lineside add FILE [--app NAME] [--what TITLE] [--from KIND:REF] [--json]
-lineside last [N] [--path | --json]               the newest shot, or the Nth newest
+lineside last [N] [--path | --json] [--original]  the Nth newest outgoing shot (--original: kept)
 lineside ls [--since SPAN] [--app NAME] [--text WORDS] [--limit N] [--json]
 lineside request WHAT [--timeout SPAN] [--json]   ask for a shot and wait for it
 lineside pick [--mode MODE] [--prompt TEXT] [--json]  a selection, no shot (X,Y WxH like slurp)
@@ -127,8 +130,8 @@ goes on with a shot.
 Four commands are the whole interface, and none of them needs the drawer:
 
 ```sh
-lineside last --path                     # the newest shot on the shelf
-lineside ls --since 1h --json            # recent shots with app, title, repo, from, size
+lineside last --path                     # the newest shot's outgoing path (--original for kept)
+lineside ls --since 1h --json            # recent shots with app, title, repo, from, redacted, outgoing, size
 lineside add out.png --app switchyard --what "forge capture" --from yard:forge/123
 lineside request "the failing test's output in kitty" --timeout 10m
 ```
@@ -150,9 +153,14 @@ picture's pixels: an arrow has `from` and `to` (the tip is what it points at),
 a circle has the box it goes around as `at` and `size`, and a drawn line is a
 list of points.
 
-`~/Downloads/current.png` and `last.png` point at the newest captured shot and
-the one before (`lineside add` leaves them alone), for prompts and scripts that
-read them.
+`last` returns the outgoing (redacted when needed) path unless `--original` is
+passed; `ls --json` includes `outgoing` on redacted shots, sets
+`"unscanned": true` on unscanned or edited shots, and masks redacted tokens as
+`[redacted]` in `ls --text --json`.
+
+`~/Downloads/current.png` and `last.png` point at the outgoing copy of the
+newest captured shot and the one before (`lineside add` leaves them alone), for
+prompts and scripts that read them.
 
 ## Install
 
@@ -244,7 +252,8 @@ from, never what a shot shows.
 
 `~/.config/lineside/config.toml`, and every key is optional.
 [`packaging/examples/config.toml`](packaging/examples/config.toml) lists them
-with their defaults: where shots go, whether they are copied, the
+with their defaults: where shots go, whether they are copied, whether outgoing
+copies redact detected secrets (`[shots] redact`), the
 `current.png` links, the color you draw in, how long the lamp stays frost, whether the share picker
 asks (and which monitor it shares when it doesn't), the editor, and the
 drawer's size.

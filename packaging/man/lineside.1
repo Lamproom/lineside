@@ -140,11 +140,14 @@ and
 .B pin
 (without an ID) see added pictures alongside captures, in shelf order.
 .TP
-.BR last " [" \fIn\fR "] [" \-\-path " | " \-\-json ]
+.BR last " [" \fIn\fR "] [" \-\-path " | " \-\-json "] [" \-\-original ]
 The
 .IR n th
 newest shot on the shelf, including added pictures (1, the default, is the
 last).
+Returns the outgoing (redacted when needed) path unless
+.B \-\-original
+is given.
 .B \-\-path
 prints only its path.
 .TP

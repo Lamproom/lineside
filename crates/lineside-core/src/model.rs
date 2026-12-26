@@ -57,6 +57,13 @@ pub struct Shot {
     /// `logbook:<file>@<seconds>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// Secrets blacked out on outgoing copies of this shot.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub redacted: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// The last region shot: where it was, and the shot, so a retake takes the

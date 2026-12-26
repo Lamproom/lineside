@@ -23,11 +23,13 @@ use lineside_core::mark::Mark;
 use lineside_core::model::{Ask, LastRegion, Level, RECENT, Shot, Snapshot};
 use lineside_core::pick::{Mode, Selection};
 use lineside_core::protocol::{Event, PickSpec, Reply, Request, Session, SubKind};
+use lineside_core::redact::{self, RedactBox};
 use lineside_core::share::{self, Memory};
 use lineside_core::store::{Query, Store};
 use lineside_core::tidy::Tidied;
 use lineside_core::transport::{Listener, Stream};
 use lineside_core::{meta, now_ms, paths, time};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -85,6 +87,11 @@ enum How {
 
 pub struct Daemon {
     state: Mutex<State>,
+    /// Per-shot serialization across OCR scan, render and DB write.
+    scan_locks: Mutex<HashMap<u64, Arc<Mutex<()>>>>,
+    /// Serializes shim (`current.png`/`last.png`) and clipboard writes.
+    /// Lock order: `shot_lock(id) -> publish_lock -> state`.
+    publish_lock: Mutex<()>,
     /// Wakes the clock thread when the lamp's next change moves.
     cv: Condvar,
     /// Wakes the text reader: a new shot, or shots that joined the shelf.
@@ -98,6 +105,13 @@ pub type Shared = Arc<Daemon>;
 impl Daemon {
     pub fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn shot_lock(&self, id: u64) -> Arc<Mutex<()>> {
+        let mut map = self.scan_locks.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 }
 
@@ -405,9 +419,248 @@ fn ask_prompt(st: &State) -> Option<String> {
     ))
 }
 
-/// Gives a shot to an ask (`which`, else the oldest). Returns where it
-/// asked from.
-fn answer_ask(st: &mut State, which: Option<u64>, shot: &Shot) -> Option<String> {
+/// Result of resolving an outgoing shot path, failing closed when secrets are
+/// known (or previously known on an edited shot) and cannot be rendered, or
+/// when an installed tesseract fails on a shot.
+enum Outgoing {
+    Clean(std::path::PathBuf),
+    Redacted {
+        path: std::path::PathBuf,
+        count: u32,
+    },
+    Refused(anyhow::Error),
+}
+
+/// Ensures the content-addressed redacted copy for `(id, mtime_ms, boxes)`
+/// exists on disk, pruning superseded copies for `id`. Returns `(path, painted)`
+/// where `painted` is `false` on a cache hit and `true` when freshly written.
+fn render_redacted(
+    id: u64,
+    shot_path: &std::path::Path,
+    img: Option<&frame::Image>,
+    mtime_ms: u64,
+    boxes: &[RedactBox],
+) -> Result<(std::path::PathBuf, bool)> {
+    paths::private_dir(&paths::redacted_dir())?;
+    let tag = redact::boxes_tag(mtime_ms, boxes);
+    let out = paths::redacted_tagged_path(id, &tag);
+    if out.exists() {
+        return Ok((out, false));
+    }
+    let mut copy = match img {
+        Some(i) => i.clone(),
+        None => frame::load_png(shot_path)?,
+    };
+    redact::paint(&mut copy, boxes);
+    frame::save_png(&copy, &out)?;
+    paths::remove_redacted(id, Some(&out));
+    Ok((out, true))
+}
+
+/// Keeps `current.png` and `last.png` in sync when a linked shot is edited or
+/// re-scanned (clearing a stale link if redaction fails closed).
+fn relink_shim_if_linked(d: &Shared, shot_id: u64, out: &Outgoing) {
+    let _pub_guard = d.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let target_name = {
+        let st = d.lock();
+        if !st.cfg.shim.enabled {
+            return;
+        }
+        let dir = st.cfg.shim.path();
+        let latest = st.store.previous_capture(0).ok().flatten();
+        let prev = latest
+            .as_ref()
+            .and_then(|l| st.store.previous_capture(l.id).ok().flatten());
+        if latest.as_ref().is_some_and(|l| l.id == shot_id) {
+            Some((dir, "current.png"))
+        } else if prev.as_ref().is_some_and(|p| p.id == shot_id) {
+            Some((dir, "last.png"))
+        } else {
+            None
+        }
+    };
+    let Some((dir, name)) = target_name else {
+        return;
+    };
+    match out {
+        Outgoing::Clean(p) | Outgoing::Redacted { path: p, .. } => {
+            if let Err(e) = capture::link_one(&dir, name, p) {
+                eprintln!("lineside: shim {name}: {e:#}");
+            }
+        }
+        Outgoing::Refused(_) => {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+    }
+}
+
+/// Computes and caches the outgoing path for `shot`: the redacted copy when
+/// token shapes or broker digests match, otherwise the original shot path.
+/// Serialized per shot and fail-closed when secrets cannot be painted or an
+/// installed tesseract fails.
+fn prepare_outgoing(d: &Shared, shot: &Shot, loaded: Option<&frame::Image>) -> Result<Outgoing> {
+    let orig = shot.path_buf();
+    if !d.lock().cfg.shots.redact {
+        return Ok(Outgoing::Clean(orig));
+    }
+    let shot_mutex = d.shot_lock(shot.id);
+    let _guard = shot_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let cur_mtime = paths::file_mtime_ms(&orig);
+    let scan = d.lock().store.scan_state(shot.id)?;
+    let (cached_words, cached_mtime, existing) = match scan {
+        Some(sc) => (sc.words, sc.mtime, sc.boxes),
+        None => (None, 0, vec![]),
+    };
+
+    if let Some(words) = cached_words
+        && cached_mtime == cur_mtime
+        && cur_mtime > 0
+    {
+        let fresh = redact::merge_boxes(
+            &redact::shape_matches(&words),
+            &crate::broker::match_words(&words),
+        );
+        let boxes = redact::merge_boxes(&existing, &fresh);
+        let grew = boxes != existing;
+        if boxes.is_empty() {
+            paths::remove_redacted(shot.id, None);
+            return Ok(Outgoing::Clean(orig));
+        }
+        let (out, painted) = match render_redacted(shot.id, &orig, loaded, cur_mtime, &boxes) {
+            Ok((p, painted)) => (
+                Outgoing::Redacted {
+                    path: p,
+                    count: boxes.len() as u32,
+                },
+                painted,
+            ),
+            Err(e) => {
+                if grew {
+                    let mut st = d.lock();
+                    let _ = st.store.set_redactions(shot.id, &boxes);
+                    refresh(d, &mut st);
+                }
+                let refused = Outgoing::Refused(e);
+                relink_shim_if_linked(d, shot.id, &refused);
+                return Ok(refused);
+            }
+        };
+        if grew {
+            let mut st = d.lock();
+            if let Err(e) = st.store.set_redactions(shot.id, &boxes) {
+                eprintln!("lineside: redact: {e:#}");
+            }
+            refresh(d, &mut st);
+            drop(st);
+        }
+        if grew || painted {
+            relink_shim_if_linked(d, shot.id, &out);
+        }
+        return Ok(out);
+    }
+
+    let owned = match loaded {
+        Some(_) => None,
+        None => Some(frame::load_png(&orig)?),
+    };
+    let img = loaded.or(owned.as_ref()).expect("image available");
+    let (text, words) = match crate::ocr::read_words(img, false) {
+        Ok(res) => res,
+        Err(e) => {
+            if !existing.is_empty() {
+                let res = if cached_mtime == cur_mtime && cur_mtime > 0 {
+                    match render_redacted(shot.id, &orig, Some(img), cur_mtime, &existing) {
+                        Ok((p, _)) => Outgoing::Redacted {
+                            path: p,
+                            count: existing.len() as u32,
+                        },
+                        Err(re) => Outgoing::Refused(re),
+                    }
+                } else {
+                    Outgoing::Refused(anyhow!(
+                        "cannot rescan edited shot #{} that previously had secrets: {e:#}",
+                        shot.id
+                    ))
+                };
+                if matches!(res, Outgoing::Refused(_)) {
+                    relink_shim_if_linked(d, shot.id, &res);
+                }
+                return Ok(res);
+            }
+            if crate::ocr::missing(&e) {
+                return Ok(Outgoing::Clean(orig));
+            }
+            eprintln!("lineside: redact {}: {e:#}", paths::tilde(&orig));
+            let refused = Outgoing::Refused(anyhow!(
+                "OCR failed while scanning #{} for secrets: {e:#}",
+                shot.id
+            ));
+            relink_shim_if_linked(d, shot.id, &refused);
+            return Ok(refused);
+        }
+    };
+    let fresh = redact::merge_boxes(
+        &redact::shape_matches(&words),
+        &crate::broker::match_words(&words),
+    );
+    let boxes = if cached_mtime == cur_mtime && cur_mtime > 0 {
+        redact::merge_boxes(&existing, &fresh)
+    } else {
+        fresh
+    };
+    if boxes.is_empty() {
+        let mut st = d.lock();
+        if let Err(e) = st.store.set_scan(shot.id, &text, &words, cur_mtime, &boxes) {
+            eprintln!("lineside: redact: {e:#}");
+        }
+        if shot.redacted > 0 {
+            refresh(d, &mut st);
+        }
+        drop(st);
+        paths::remove_redacted(shot.id, None);
+        let out = Outgoing::Clean(orig);
+        if cached_mtime != cur_mtime || shot.redacted > 0 {
+            relink_shim_if_linked(d, shot.id, &out);
+        }
+        return Ok(out);
+    }
+    let out = match render_redacted(shot.id, &orig, Some(img), cur_mtime, &boxes) {
+        Ok((p, _)) => Outgoing::Redacted {
+            path: p,
+            count: boxes.len() as u32,
+        },
+        Err(e) => {
+            let mut st = d.lock();
+            let _ = st.store.set_scan(shot.id, &text, &words, cur_mtime, &boxes);
+            refresh(d, &mut st);
+            drop(st);
+            let refused = Outgoing::Refused(e);
+            relink_shim_if_linked(d, shot.id, &refused);
+            return Ok(refused);
+        }
+    };
+    {
+        let mut st = d.lock();
+        if let Err(e) = st.store.set_scan(shot.id, &text, &words, cur_mtime, &boxes) {
+            eprintln!("lineside: redact: {e:#}");
+        }
+        if boxes.len() as u32 != shot.redacted {
+            refresh(d, &mut st);
+        }
+    }
+    relink_shim_if_linked(d, shot.id, &out);
+    Ok(out)
+}
+
+/// Gives a shot to an ask (`which`, else the oldest), handing the agent
+/// `outgoing_path` while the shelf keeps the original. Returns where it asked
+/// from.
+fn answer_ask(
+    st: &mut State,
+    which: Option<u64>,
+    shot: &Shot,
+    outgoing_path: &std::path::Path,
+) -> Option<String> {
     let i = match which {
         Some(id) => st.asks.iter().position(|w| w.ask.id == id)?,
         None if st.asks.is_empty() => return None,
@@ -416,9 +669,10 @@ fn answer_ask(st: &mut State, which: Option<u64>, shot: &Shot) -> Option<String>
     let w = st.asks.remove(i);
     let place = w.ask.place();
     let _ = st.store.set_asked(shot.id, &place);
-    let mut shot = shot.clone();
-    shot.asked = Some(place.clone());
-    let _ = w.tx.send(AskEnd::Shot(Box::new(shot)));
+    let mut sent = shot.clone();
+    sent.path = outgoing_path.display().to_string();
+    sent.asked = Some(place.clone());
+    let _ = w.tx.send(AskEnd::Shot(Box::new(sent)));
     Some(place)
 }
 
@@ -532,6 +786,7 @@ fn capture(
     }
     let (mut img, scale) = frame::crop_ppm_file(&frame_file, desk.bounds(), &sel.rect)?;
     drop(frame_guard);
+    drop(_busy);
     if read {
         return Ok(Reply {
             text: Some(crate::ocr::read(img, false)?),
@@ -624,7 +879,7 @@ fn keep(
     let path = meta::file_name(&dir, &shot);
     frame::save_png(img, &path)?;
     shot.path = path.display().to_string();
-    let previous = {
+    let (prev_shot, target_ask, redact_on) = {
         let mut st = d.lock();
         shot.id = st.store.insert(&shot)?;
         if sel.mode == Mode::Region {
@@ -638,39 +893,132 @@ fn keep(
             }
             st.last_region = Some(last);
         }
-        let previous = st
-            .store
-            .previous_capture(shot.id)
-            .ok()
-            .flatten()
-            .map(|s| s.path);
-        if let Some(place) = answer_ask(&mut st, answer, &shot) {
-            shot.asked = Some(place);
-        }
+        let prev_shot = st.store.previous_capture(shot.id).ok().flatten();
+        let target_ask = answer.or_else(|| st.asks.first().map(|w| w.ask.id));
+        let redact_on = st.cfg.shots.redact;
         st.fresh_until = if fresh > 0 {
             shot.at + fresh as u64 * 60_000
         } else {
             0
         };
         refresh(d, &mut st);
-        previous
+        (prev_shot, target_ask, redact_on)
     };
+    let mut scanned = false;
+    let outgoing = if redact_on && (clipboard || target_ask.is_some() || shim.is_some()) {
+        scanned = true;
+        match prepare_outgoing(d, &shot, Some(img)) {
+            Ok(out) => {
+                if let Outgoing::Redacted { count, .. } = out {
+                    shot.redacted = count;
+                }
+                out
+            }
+            Err(e) => Outgoing::Refused(e),
+        }
+    } else {
+        Outgoing::Clean(path.clone())
+    };
+    let had_prev = prev_shot.is_some();
+    let prev_outgoing = if shim.is_some() {
+        prev_shot.and_then(|p| match prepare_outgoing(d, &p, None) {
+            Ok(Outgoing::Clean(path)) | Ok(Outgoing::Redacted { path, .. }) => Some(path),
+            Ok(Outgoing::Refused(e)) => {
+                eprintln!("lineside: redact previous #{}: {e:#}", p.id);
+                None
+            }
+            Err(e) => {
+                eprintln!("lineside: redact previous #{}: {e:#}", p.id);
+                None
+            }
+        })
+    } else {
+        None
+    };
+    match &outgoing {
+        Outgoing::Clean(out_path) | Outgoing::Redacted { path: out_path, .. } => {
+            if let Some(ask_id) = target_ask {
+                let mut st = d.lock();
+                if let Some(place) = answer_ask(&mut st, Some(ask_id), &shot, out_path) {
+                    shot.asked = Some(place);
+                }
+                refresh(d, &mut st);
+            }
+        }
+        Outgoing::Refused(e) => {
+            eprintln!(
+                "lineside: redact #{}: {e:#}; withholding outgoing copy",
+                shot.id
+            );
+        }
+    }
     let thumb = frame::thumbnail(img, frame::THUMB.0, frame::THUMB.1);
     if let Err(e) = frame::save_cached_png(&thumb, &frame::thumb_path(shot.id)) {
         eprintln!("lineside: thumbnail: {e:#}");
     }
-    if let Some(dir) = shim
-        && let Err(e) = capture::shim(&dir, &path, previous.as_deref().map(std::path::Path::new))
-    {
-        eprintln!("lineside: {e:#}");
-    }
-    if clipboard {
-        capture::to_clipboard(&path);
+    if shim.is_some() || clipboard {
+        let _pub_guard = d.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (is_latest, is_second) = {
+            let st = d.lock();
+            let latest = st.store.previous_capture(0).ok().flatten();
+            let second = latest
+                .as_ref()
+                .and_then(|l| st.store.previous_capture(l.id).ok().flatten());
+            (
+                latest.as_ref().is_some_and(|l| l.id == shot.id),
+                second.as_ref().is_some_and(|s| s.id == shot.id),
+            )
+        };
+        if let Some(dir) = shim {
+            if is_latest {
+                match &outgoing {
+                    Outgoing::Clean(out_path) | Outgoing::Redacted { path: out_path, .. } => {
+                        if let Some(prev) = prev_outgoing.as_deref() {
+                            if let Err(e) = capture::link_one(&dir, "last.png", prev) {
+                                eprintln!("lineside: shim last.png: {e:#}");
+                            }
+                        } else if had_prev {
+                            let _ = std::fs::remove_file(dir.join("last.png"));
+                        }
+                        if let Err(e) = capture::link_one(&dir, "current.png", out_path) {
+                            eprintln!("lineside: shim current.png: {e:#}");
+                        }
+                    }
+                    Outgoing::Refused(_) => {
+                        if let Some(prev) = prev_outgoing.as_deref() {
+                            let _ = capture::link_one(&dir, "last.png", prev);
+                        } else if had_prev {
+                            let _ = std::fs::remove_file(dir.join("last.png"));
+                        }
+                        let _ = std::fs::remove_file(dir.join("current.png"));
+                    }
+                }
+            } else if is_second {
+                match &outgoing {
+                    Outgoing::Clean(out_path) | Outgoing::Redacted { path: out_path, .. } => {
+                        if let Err(e) = capture::link_one(&dir, "last.png", out_path) {
+                            eprintln!("lineside: shim last.png: {e:#}");
+                        }
+                    }
+                    Outgoing::Refused(_) => {
+                        let _ = std::fs::remove_file(dir.join("last.png"));
+                    }
+                }
+            }
+        }
+        if clipboard
+            && is_latest
+            && let Outgoing::Clean(out_path) | Outgoing::Redacted { path: out_path, .. } = &outgoing
+        {
+            capture::to_clipboard(out_path);
+        }
     }
     // The board redraws with the thumbnail in place.
     let mut st = d.lock();
     refresh(d, &mut st);
-    d.reader.notify_all();
+    if !scanned {
+        d.reader.notify_all();
+    }
     Ok(shot)
 }
 
@@ -1043,14 +1391,37 @@ fn handle(d: Shared, stream: Stream) {
                 Duration::from_millis(timeout_ms.clamp(1_000, 24 * 3_600_000)),
             ),
             Request::Answer { ask, shot } => {
-                let mut st = d.lock();
-                match st.store.get(shot) {
-                    Ok(Some(s)) => match answer_ask(&mut st, Some(ask), &s) {
-                        Some(_) => {
-                            refresh(&d, &mut st);
-                            Reply::ok()
+                let found = d.lock().store.get(shot);
+                match found {
+                    Ok(Some(mut s)) => match prepare_outgoing(&d, &s, None) {
+                        Ok(Outgoing::Clean(outgoing_path)) => {
+                            let mut st = d.lock();
+                            match answer_ask(&mut st, Some(ask), &s, &outgoing_path) {
+                                Some(_) => {
+                                    refresh(&d, &mut st);
+                                    Reply::ok()
+                                }
+                                None => Reply::err("that ask is over"),
+                            }
                         }
-                        None => Reply::err("that ask is over"),
+                        Ok(Outgoing::Redacted {
+                            path: outgoing_path,
+                            count,
+                        }) => {
+                            s.redacted = count;
+                            let mut st = d.lock();
+                            match answer_ask(&mut st, Some(ask), &s, &outgoing_path) {
+                                Some(_) => {
+                                    refresh(&d, &mut st);
+                                    Reply::ok()
+                                }
+                                None => Reply::err("that ask is over"),
+                            }
+                        }
+                        Ok(Outgoing::Refused(e)) => {
+                            Reply::err(format!("cannot redact #{}: {e:#}", s.id))
+                        }
+                        Err(e) => Reply::err(format!("cannot redact #{}: {e:#}", s.id)),
                     },
                     Ok(None) => Reply::err(format!("no shot {shot}")),
                     Err(e) => Reply::err(format!("{e:#}")),
@@ -1079,6 +1450,29 @@ fn handle(d: Shared, stream: Stream) {
                 what,
                 from,
             } => reply_of(add(&d, path, app, what, from)),
+            Request::Outgoing { id } => reply_of((|| -> Result<Reply> {
+                let shot = d
+                    .lock()
+                    .store
+                    .get(id)?
+                    .ok_or_else(|| anyhow!("no shot #{id} on the shelf"))?;
+                if !shot.path_buf().exists() {
+                    return Err(anyhow!("#{} is gone from {}", shot.id, shot.path));
+                }
+                match prepare_outgoing(&d, &shot, None)? {
+                    Outgoing::Clean(out) => Ok(Reply {
+                        path: Some(out.display().to_string()),
+                        redacted: 0,
+                        ..Reply::ok()
+                    }),
+                    Outgoing::Redacted { path: out, count } => Ok(Reply {
+                        path: Some(out.display().to_string()),
+                        redacted: count,
+                        ..Reply::ok()
+                    }),
+                    Outgoing::Refused(e) => Err(anyhow!("cannot redact #{}: {e:#}", shot.id)),
+                }
+            })()),
         };
         if !send_line(
             &mut writer,
@@ -1171,6 +1565,7 @@ fn tidy(d: &Shared, dry_run: bool) -> Result<Vec<Tidied>> {
                 if let Err(e) = d.lock().store.remove(t.id) {
                     eprintln!("lineside: tidy: {e:#}");
                 }
+                paths::remove_redacted(t.id, None);
                 done.push(Tidied {
                     to: dest.map(|p| p.display().to_string()).or(t.to.clone()),
                     ..t
@@ -1236,6 +1631,9 @@ fn open(d: &Shared, ev: Event, session: Option<Session>) {
                 if let Ok((added, gone)) = st.store.apply_sync(&plan)
                     && added + gone > 0
                 {
+                    for id in plan.gone() {
+                        paths::remove_redacted(*id, None);
+                    }
                     refresh(&d, &mut st);
                 }
             } else {
@@ -1281,42 +1679,86 @@ fn read_texts(d: Shared) {
         let next = {
             let st = d.lock();
             if st.cfg.shots.read_text {
-                st.store.unread_text().unwrap_or_else(|e| {
-                    eprintln!("lineside: text: {e:#}");
-                    None
-                })
+                st.store
+                    .unread_text()
+                    .unwrap_or_else(|e| {
+                        eprintln!("lineside: text: {e:#}");
+                        None
+                    })
+                    .map(|(id, path)| (id, path, st.cfg.shots.redact))
             } else {
                 None
             }
         };
-        let Some((id, path)) = next else {
+        let Some((id, path, redact_on)) = next else {
             let st = d.lock();
             let _ = d.reader.wait_timeout(st, IDLE);
             continue;
         };
-        let text = match frame::load_png(std::path::Path::new(&path)) {
-            Ok(img) => match crate::ocr::read(img, true) {
-                Ok(t) => t,
+        let src = std::path::Path::new(&path);
+        let shot_mutex = d.shot_lock(id);
+        let _guard = shot_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_mtime = paths::file_mtime_ms(src);
+        let existing = match d.lock().store.scan_state(id).ok().flatten() {
+            Some(sc) if sc.words.is_some() && sc.mtime == cur_mtime && cur_mtime > 0 => continue,
+            Some(sc) if sc.mtime == cur_mtime && cur_mtime > 0 => sc.boxes,
+            _ => vec![],
+        };
+        let scanned = match frame::load_png(src) {
+            Ok(img) => match crate::ocr::read_words(&img, true) {
+                Ok((t, words)) => Some((img, t, words)),
                 Err(e) if crate::ocr::missing(&e) => {
                     eprintln!("lineside: not reading text in shots: {e:#}");
+                    drop(_guard);
                     let st = d.lock();
                     let _ = d.reader.wait_timeout(st, MISSING);
                     continue;
                 }
                 Err(e) => {
-                    eprintln!(
-                        "lineside: text of {}: {e:#}",
-                        paths::tilde(std::path::Path::new(&path))
-                    );
-                    String::new()
+                    eprintln!("lineside: text of {}: {e:#}", paths::tilde(src));
+                    None
                 }
             },
             // Gone or not a PNG we read: nothing to find in it.
-            Err(_) => String::new(),
+            Err(_) => None,
         };
-        if let Err(e) = d.lock().store.set_text(id, &text) {
-            eprintln!("lineside: text: {e:#}");
-            std::thread::sleep(IDLE);
+        match scanned {
+            Some((img, text, words)) => {
+                let fresh = if redact_on {
+                    redact::merge_boxes(
+                        &redact::shape_matches(&words),
+                        &crate::broker::match_words(&words),
+                    )
+                } else {
+                    vec![]
+                };
+                let boxes = redact::merge_boxes(&existing, &fresh);
+                if !boxes.is_empty()
+                    && let Err(e) = render_redacted(id, src, Some(&img), cur_mtime, &boxes)
+                {
+                    eprintln!("lineside: redact {}: {e:#}", paths::tilde(src));
+                }
+                let saved = {
+                    let mut st = d.lock();
+                    let r = st.store.set_scan(id, &text, &words, cur_mtime, &boxes);
+                    if r.is_ok() && !boxes.is_empty() {
+                        refresh(&d, &mut st);
+                    }
+                    r
+                };
+                if let Err(e) = saved {
+                    eprintln!("lineside: text: {e:#}");
+                    drop(_guard);
+                    std::thread::sleep(IDLE);
+                }
+            }
+            None => {
+                if let Err(e) = d.lock().store.set_text(id, "") {
+                    eprintln!("lineside: text: {e:#}");
+                    drop(_guard);
+                    std::thread::sleep(IDLE);
+                }
+            }
         }
     }
 }
@@ -1381,6 +1823,8 @@ pub fn run() -> Result<i32> {
             last_sync: Some(Instant::now()),
             syncing: false,
         }),
+        scan_locks: Mutex::new(HashMap::new()),
+        publish_lock: Mutex::new(()),
         cv: Condvar::new(),
         reader: Condvar::new(),
         board,

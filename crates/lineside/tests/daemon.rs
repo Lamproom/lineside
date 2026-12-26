@@ -106,7 +106,9 @@ impl Rig {
             .env_remove("TANNOY_RUNTIME_DIR")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
-            .env_remove("XDPH_WINDOW_SHARING_LIST");
+            .env_remove("XDPH_WINDOW_SHARING_LIST")
+            .env_remove("BROKER_HOME")
+            .env_remove("LINESIDE_BROKER_SOCK");
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -184,6 +186,12 @@ impl Drop for Rig {
         if let Some(mut d) = self.daemon.take() {
             let _ = d.kill();
             let _ = d.wait();
+        } else if self.root.join("run/lineside.sock").exists()
+            && let Ok(mut s) = UnixStream::connect(self.root.join("run/lineside.sock"))
+        {
+            let _ = writeln!(s, "{}", serde_json::to_string(&Request::Quit).unwrap());
+            let mut line = String::new();
+            let _ = BufReader::new(s).read_line(&mut line);
         }
         let _ = std::fs::remove_dir_all(&self.root);
     }
@@ -937,4 +945,383 @@ fn adds_outside_pngs_with_a_source() {
         "last.png skips added shot X ({path_x:?})"
     );
     assert_ne!(last_link, path_x);
+}
+
+#[test]
+fn redacts_secrets_on_outgoing_copies_never_the_kept_shot() {
+    use std::os::unix::net::UnixListener;
+    let mut r = Rig::new("redact", "");
+    let secret = "0lm_custom_grant";
+    let key = vec![0x5a_u8; 32];
+    let folded_secret = lineside_core::redact::fold_confusables(secret);
+    let want = lineside_core::redact::hex_encode(&lineside_core::redact::hmac_sha256(
+        &key,
+        folded_secret.as_bytes(),
+    ));
+    let key_hex = lineside_core::redact::hex_encode(&key);
+
+    // Fake tesseract TSV returning three words on a 200x100 frame (factor = 3, margin = 30):
+    // - token shape at orig (10,10,60,10) -> prepped (60,60,180,30)
+    // - broker secret with OCR confusables at orig (10,40,60,10) -> prepped (60,150,180,30)
+    // - benign word at orig (10,75,40,10) -> prepped (60,255,120,30)
+    script(
+        &r.root.join("bin/tesseract"),
+        "#!/bin/sh\ncat > /dev/null\nprintf 'level\\tpage_num\\tblock_num\\tpar_num\\tline_num\\tword_num\\tleft\\ttop\\twidth\\theight\\tconf\\ttext\\n\
+5\\t1\\t1\\t1\\t1\\t1\\t60\\t60\\t180\\t30\\t95\\tghp_1234567890abcdefghijklmnopqrstuvwx12\\n\
+5\\t1\\t1\\t1\\t2\\t1\\t60\\t150\\t180\\t30\\t95\\tTOKEN=O1rn_custom_grant\\n\
+5\\t1\\t1\\t1\\t3\\t1\\t60\\t255\\t120\\t30\\t95\\thello\\n'\n",
+    );
+
+    // Fake broker speaking the real credential-broker v1 protocol.
+    let sock = r.root.join("broker.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = stop.clone();
+    listener.set_nonblocking(true).unwrap();
+    let srv = std::thread::spawn(move || {
+        while !stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut line = String::new();
+                    if BufReader::new(&s).read_line(&mut line).is_ok() {
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let reply = match req["op"].as_str() {
+                            Some("digest_key") => serde_json::json!({
+                                "key": key_hex,
+                                "key_id": "k1",
+                                "min_len": 8,
+                                "fold": "v1",
+                                "live": true,
+                            }),
+                            Some("match_digests") => {
+                                let matches: Vec<_> = req["digests"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, d)| d.as_str() == Some(want.as_str()))
+                                    .map(|(i, _)| {
+                                        serde_json::json!({"index": i, "names": ["GRANTED"]})
+                                    })
+                                    .collect();
+                                serde_json::json!({"matches": matches})
+                            }
+                            _ => serde_json::json!({"error": "unknown op"}),
+                        };
+                        let _ = writeln!(s, "{reply}");
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Start daemon with fake broker socket configured.
+    let mut cmd = r.command(&["daemon"]);
+    cmd.env("LINESIDE_BROKER_SOCK", &sock)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    r.daemon = Some(cmd.spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if UnixStream::connect(r.root.join("run/lineside.sock")).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    let o = r.run(&["monitor", "--focused", "--json"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let shot: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let id = shot["id"].as_u64().unwrap();
+    let kept_path = PathBuf::from(shot["path"].as_str().unwrap());
+    assert_eq!(shot["redacted"], 2, "{shot}");
+
+    // 1. Kept shot on the shelf is untouched (all grey 128).
+    let kept = lineside_core::frame::load_png(&kept_path).unwrap();
+    assert_eq!(kept.pixel(30, 15), Some((128, 128, 128)));
+    assert_eq!(kept.pixel(30, 45), Some((128, 128, 128)));
+    assert_eq!(kept.pixel(30, 80), Some((128, 128, 128)));
+
+    // 2. Clipboard PNG has solid black at both secret boxes and grey at normal word.
+    assert!(clipboard(&r, |c| c.starts_with(b"\x89PNG")));
+    let clip_img =
+        lineside_core::frame::load_png_bytes(&std::fs::read(r.root.join("clipboard")).unwrap())
+            .unwrap();
+    assert_eq!(clip_img.pixel(30, 15), Some((0, 0, 0)));
+    assert_eq!(clip_img.pixel(30, 45), Some((0, 0, 0)));
+    assert_eq!(clip_img.pixel(30, 80), Some((128, 128, 128)));
+
+    // 3. ls --json shows redacted: 2 and outgoing path; last --path returns redacted, --original kept.
+    let ls = r.run(&["ls", "--json"]);
+    let list: serde_json::Value = serde_json::from_slice(&ls.stdout).unwrap();
+    assert_eq!(list[0]["redacted"], 2);
+    let out_reply = r.request(&Request::Outgoing { id });
+    assert!(out_reply.ok);
+    assert_eq!(out_reply.redacted, 2);
+    let red_path = PathBuf::from(out_reply.path.unwrap());
+    assert!(red_path.starts_with(r.root.join("cache/redacted")));
+    assert_ne!(red_path, kept_path);
+    assert_eq!(
+        PathBuf::from(list[0]["outgoing"].as_str().unwrap()),
+        red_path
+    );
+    let last_out = r.run(&["last", "--path"]);
+    assert_eq!(
+        PathBuf::from(String::from_utf8_lossy(&last_out.stdout).trim()),
+        red_path
+    );
+    let last_orig = r.run(&["last", "--path", "--original"]);
+    assert_eq!(
+        PathBuf::from(String::from_utf8_lossy(&last_orig.stdout).trim()),
+        kept_path
+    );
+
+    // 5. current.png links to the redacted copy.
+    assert_eq!(
+        std::fs::read_link(r.root.join("downloads/current.png")).unwrap(),
+        red_path
+    );
+
+    // 6. Answering an agent request hands the agent the redacted PNG path.
+    let ask = r.spawn(&["request", "check this", "--timeout", "60s", "--json"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while r.snapshot().asks.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let ask_id = r.snapshot().asks[0].id;
+    assert!(
+        r.request(&Request::Answer {
+            ask: ask_id,
+            shot: id
+        })
+        .ok
+    );
+    let (code, ask_out, ask_err) = done(ask);
+    assert_eq!(code, Some(0), "{ask_err}");
+    let ask_json: serde_json::Value = serde_json::from_str(&ask_out).unwrap();
+    assert_eq!(PathBuf::from(ask_json["path"].as_str().unwrap()), red_path);
+
+    // 7. After broker stops (grant expires), persisted redactions stay active.
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = srv.join();
+    let _ = std::fs::remove_file(&sock);
+    let out_after = r.request(&Request::Outgoing { id });
+    assert!(out_after.ok);
+    assert_eq!(out_after.redacted, 2);
+    assert_eq!(PathBuf::from(out_after.path.unwrap()), red_path);
+
+    // 8. Second shot with no broker still catches token shapes cleanly.
+    let o2 = r.run(&["monitor", "--focused", "--json"]);
+    assert_eq!(o2.status.code(), Some(0));
+    let shot2: serde_json::Value = serde_json::from_slice(&o2.stdout).unwrap();
+    assert_eq!(shot2["redacted"], 1, "{shot2}");
+    let kept2 = lineside_core::frame::load_png(Path::new(shot2["path"].as_str().unwrap())).unwrap();
+    assert_eq!(kept2.pixel(30, 15), Some((128, 128, 128)));
+    assert!(clipboard(&r, |c| {
+        lineside_core::frame::load_png_bytes(c).is_ok_and(|img| {
+            img.pixel(30, 15) == Some((0, 0, 0)) && img.pixel(30, 45) == Some((128, 128, 128))
+        })
+    }));
+
+    // 9. Post-edit relink: editing shot2 to clean text updates current.png on next Outgoing.
+    let id2 = shot2["id"].as_u64().unwrap();
+    let kept2_path = PathBuf::from(shot2["path"].as_str().unwrap());
+    std::thread::sleep(Duration::from_millis(20));
+    let clean_img = lineside_core::frame::Image {
+        width: 200,
+        height: 100,
+        rgb: vec![99; 200 * 100 * 3],
+    };
+    lineside_core::frame::save_png(&clean_img, &kept2_path).unwrap();
+    script(
+        &r.root.join("bin/tesseract"),
+        "#!/bin/sh\ncat > /dev/null\nprintf 'level\\tpage_num\\tblock_num\\tpar_num\\tline_num\\tword_num\\tleft\\ttop\\twidth\\theight\\tconf\\ttext\\n\
+5\\t1\\t1\\t1\\t1\\t1\\t60\\t255\\t120\\t30\\t95\\tclean\\n'\n",
+    );
+    let edited_reply = r.request(&Request::Outgoing { id: id2 });
+    assert!(edited_reply.ok);
+    assert_eq!(edited_reply.redacted, 0);
+    assert_eq!(
+        PathBuf::from(edited_reply.path.unwrap()),
+        kept2_path,
+        "clean edit returns kept path"
+    );
+    assert_eq!(
+        std::fs::read_link(r.root.join("downloads/current.png")).unwrap(),
+        kept2_path,
+        "current.png relinks after edit"
+    );
+
+    // 10. ls --text --json masks detected secrets (both shape and broker hits).
+    let ls_text = r.run(&["ls", "--text", "hello", "--json"]);
+    assert_eq!(ls_text.status.code(), Some(0));
+    let text_rows: serde_json::Value = serde_json::from_slice(&ls_text.stdout).unwrap();
+    let masked_text = text_rows[0]["text"].as_str().unwrap();
+    assert!(masked_text.contains("[redacted]"), "{masked_text}");
+    assert!(masked_text.contains("hello"), "{masked_text}");
+    assert!(!masked_text.contains("ghp_"), "{masked_text}");
+    assert!(!masked_text.contains("custom_grant"), "{masked_text}");
+
+    // 11. Fail closed: if cache/redacted cannot be written, withhold outgoing copy instead of leaking.
+    script(
+        &r.root.join("bin/tesseract"),
+        "#!/bin/sh\ncat > /dev/null\nprintf 'level\\tpage_num\\tblock_num\\tpar_num\\tline_num\\tword_num\\tleft\\ttop\\twidth\\theight\\tconf\\ttext\\n\
+5\\t1\\t1\\t1\\t1\\t1\\t60\\t60\\t180\\t30\\t95\\tghp_1234567890abcdefghijklmnopqrstuvwx12\\n'\n",
+    );
+    let red_dir = r.root.join("cache/redacted");
+    std::fs::create_dir_all(&red_dir).unwrap();
+    let red_bak = r.root.join("cache/redacted.bak");
+    std::fs::rename(&red_dir, &red_bak).unwrap();
+    std::fs::write(&red_dir, b"not-a-dir").unwrap();
+    let _ = std::fs::remove_file(r.root.join("clipboard"));
+    let o3 = r.run(&["monitor", "--focused", "--json"]);
+    assert_eq!(o3.status.code(), Some(0));
+    let shot3: serde_json::Value = serde_json::from_slice(&o3.stdout).unwrap();
+    let id3 = shot3["id"].as_u64().unwrap();
+    let kept3 = PathBuf::from(shot3["path"].as_str().unwrap());
+    assert!(kept3.exists(), "kept shot is still saved");
+    assert!(
+        !r.root.join("clipboard").exists(),
+        "clipboard must stay empty when redaction fails"
+    );
+    assert!(
+        std::fs::read_link(r.root.join("downloads/current.png")).is_err(),
+        "current.png must not link to unredacted original"
+    );
+    let out3 = r.request(&Request::Outgoing { id: id3 });
+    assert!(!out3.ok, "Outgoing must fail closed: {out3:?}");
+    let _ = std::fs::remove_file(&red_dir);
+    std::fs::rename(&red_bak, &red_dir).unwrap();
+    // R6: once painting succeeds again, Outgoing restores current.png.
+    let out3_ok = r.request(&Request::Outgoing { id: id3 });
+    assert!(
+        out3_ok.ok,
+        "Outgoing must recover after cache restored: {out3_ok:?}"
+    );
+    let red3 = PathBuf::from(out3_ok.path.unwrap());
+    assert_eq!(
+        std::fs::read_link(r.root.join("downloads/current.png")).unwrap(),
+        red3,
+        "current.png must be restored after paint failure clears"
+    );
+
+    // 12. Fail closed when installed tesseract crashes on a never-scanned shot.
+    script(
+        &r.root.join("bin/tesseract"),
+        "#!/bin/sh\ncat > /dev/null\nexit 1\n",
+    );
+    let _ = std::fs::remove_file(r.root.join("clipboard"));
+    let o4 = r.run(&["monitor", "--focused", "--json"]);
+    assert_eq!(o4.status.code(), Some(0));
+    let shot4: serde_json::Value = serde_json::from_slice(&o4.stdout).unwrap();
+    let id4 = shot4["id"].as_u64().unwrap();
+    assert!(PathBuf::from(shot4["path"].as_str().unwrap()).exists());
+    assert!(
+        !r.root.join("clipboard").exists(),
+        "clipboard must stay empty when OCR crashes"
+    );
+    assert!(
+        std::fs::read_link(r.root.join("downloads/current.png")).is_err(),
+        "current.png must be removed when OCR crashes"
+    );
+    let out4 = r.request(&Request::Outgoing { id: id4 });
+    assert!(!out4.ok, "Outgoing must refuse after OCR crash: {out4:?}");
+
+    // 13. Offline `last --path` on an unscanned shot starts the daemon and redacts it.
+    let _ = r.request(&Request::Quit);
+    if let Some(mut d) = r.daemon.take() {
+        let _ = d.wait();
+    }
+    let ls_offline = r.run(&["ls", "--json"]);
+    let offline_rows: serde_json::Value = serde_json::from_slice(&ls_offline.stdout).unwrap();
+    assert_eq!(offline_rows[0]["unscanned"], true, "{offline_rows}");
+    script(
+        &r.root.join("bin/tesseract"),
+        "#!/bin/sh\ncat > /dev/null\nprintf 'level\\tpage_num\\tblock_num\\tpar_num\\tline_num\\tword_num\\tleft\\ttop\\twidth\\theight\\tconf\\ttext\\n\
+5\\t1\\t1\\t1\\t1\\t1\\t60\\t60\\t180\\t30\\t95\\tghp_1234567890abcdefghijklmnopqrstuvwx12\\n'\n",
+    );
+    let last_rescan = r.run(&["last", "--path"]);
+    assert_eq!(
+        last_rescan.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&last_rescan.stderr)
+    );
+    let rescanned = PathBuf::from(String::from_utf8_lossy(&last_rescan.stdout).trim());
+    assert!(
+        rescanned.starts_with(r.root.join("cache/redacted")),
+        "expected redacted copy from auto-started daemon, got {rescanned:?}"
+    );
+    let _ = r.request(&Request::Quit);
+    let stop_deadline = Instant::now() + Duration::from_secs(5);
+    while UnixStream::connect(r.root.join("run/lineside.sock")).is_ok()
+        && Instant::now() < stop_deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 14. R3: turning redact on while daemon is down still catches shots whose
+    // words were cached under redact = false (empty boxes).
+    std::fs::write(
+        r.root.join("config/config.toml"),
+        "[shots]\nredact = false\n",
+    )
+    .unwrap();
+    r.up();
+    let o5 = r.run(&["monitor", "--focused", "--json"]);
+    assert_eq!(o5.status.code(), Some(0));
+    let shot5: serde_json::Value = serde_json::from_slice(&o5.stdout).unwrap();
+    let id5 = shot5["id"].as_u64().unwrap();
+    let mut cached_unredacted = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let store = lineside_core::store::Store::open_read(&r.root.join("state/shelf.db"))
+            .unwrap()
+            .unwrap();
+        if let Some(sc) = store.scan_state(id5).unwrap()
+            && sc.words.is_some()
+            && sc.mtime > 0
+        {
+            assert!(sc.boxes.is_empty());
+            cached_unredacted = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        cached_unredacted,
+        "read_texts should cache words even when redact = false"
+    );
+    let _ = r.request(&Request::Quit);
+    if let Some(mut d) = r.daemon.take() {
+        let _ = d.wait();
+    }
+    std::fs::write(r.root.join("config/config.toml"), "").unwrap();
+    let ls_r3 = r.run(&["ls", "--json"]);
+    let r3_rows: serde_json::Value = serde_json::from_slice(&ls_r3.stdout).unwrap();
+    assert_eq!(r3_rows[0]["unscanned"], true, "{r3_rows}");
+    assert!(r3_rows[0].get("outgoing").is_none(), "{r3_rows}");
+    let last_r3 = r.run(&["last", "--path"]);
+    assert_eq!(
+        last_r3.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&last_r3.stderr)
+    );
+    let r3_path = PathBuf::from(String::from_utf8_lossy(&last_r3.stdout).trim());
+    assert!(
+        r3_path.starts_with(r.root.join("cache/redacted")),
+        "expected redacted copy after enabling redact, got {r3_path:?}"
+    );
+    let _ = r.request(&Request::Quit);
 }

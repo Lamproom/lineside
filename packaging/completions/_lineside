@@ -55,7 +55,7 @@ _lineside() {
                 '--from[where it came from, KIND:REF]:source:' \
                 $json
             ;;
-        last) _arguments '--path[print only the path]' $json ;;
+        last) _arguments '--path[print only the path]' '--original[return the kept unredacted shot]' $json ;;
         keep) _arguments '--off[unmark it]' ;;
         tidy) _arguments '--dry-run[only list what would leave]' $json ;;
         ls|list)

@@ -63,6 +63,9 @@ pub struct ShotsConfig {
     /// lowest priority, so the drawer's search and `ls --text` find shots by
     /// what they show.
     pub read_text: bool,
+    /// Black out detected secrets (token shapes and, when broker answers,
+    /// granted secrets) on outgoing copies only, never on the kept shot.
+    pub redact: bool,
 }
 
 impl Default for ShotsConfig {
@@ -72,6 +75,7 @@ impl Default for ShotsConfig {
             clipboard: true,
             hide: vec!["telegraph".into(), "tannoy".into()],
             read_text: true,
+            redact: true,
         }
     }
 }
@@ -88,8 +92,8 @@ impl ShotsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ShimConfig {
-    /// Keep `current.png` (the newest shot) and `last.png` (the one before)
-    /// as links in `dir`, for prompts and scripts that read them.
+    /// Keep `current.png` (the newest captured shot) and `last.png` (the one
+    /// before) as links in `dir`, for prompts and scripts that read them.
     pub enabled: bool,
     pub dir: String,
 }

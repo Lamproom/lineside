@@ -43,8 +43,9 @@ Usage:
                                     run the [[tidy]] rules now: old shots move to
                                     their archive or the trash (--dry-run: only
                                     list them)
-  lineside last [N] [--path | --json]
-                                    the Nth newest shot (1, the default, is the last)
+  lineside last [N] [--path | --json] [--original]
+                                    the Nth newest shot (1, the default, is the last);
+                                    returns the outgoing redacted path unless --original
   lineside add FILE [--app NAME] [--what TITLE] [--from KIND:REF] [--json]
                                     copy an outside PNG onto the shelf with its source
   lineside ls [--since SPAN] [--app NAME] [--text WORDS] [--limit N] [--json]
@@ -417,9 +418,10 @@ fn open_store() -> Result<Option<Store>> {
     Store::open_read(&paths::db_file())
 }
 
-/// `lineside last [N]`: reads the index itself, so it works while the
-/// daemon is down and never waits on it.
+/// `lineside last [N]`: returns the outgoing (redacted when needed) path
+/// unless `--original` is passed.
 fn last(args: &[String]) -> Result<i32> {
+    let original = flag(args, "--original");
     let n = match positional(args, &[]).first() {
         Some(s) => s
             .parse::<usize>()
@@ -428,14 +430,76 @@ fn last(args: &[String]) -> Result<i32> {
             .ok_or_else(|| anyhow!("`lineside last N` takes a number from 1, not `{s}`"))?,
         None => 1,
     };
-    let shot = match open_store()? {
+    let store = open_store()?;
+    let mut shot = match &store {
         Some(s) => s.nth_latest(n)?,
         None => None,
     };
-    let Some(shot) = shot else {
+    let Some(mut shot) = shot.take() else {
         eprintln!("lineside: the shelf has fewer than {n} shots");
         return Ok(1);
     };
+    if !original {
+        match lineside_core::protocol::request_within(
+            &Request::Outgoing { id: shot.id },
+            Duration::from_secs(15),
+        ) {
+            Ok(r) => {
+                if let Some(e) = r.error {
+                    return Err(anyhow!(e));
+                }
+                if let Some(path) = r.path {
+                    shot.path = path;
+                    shot.redacted = r.redacted;
+                }
+            }
+            Err(_) if !lineside_core::transport::daemon_alive() => {
+                let (cfg, _) = Config::load();
+                if cfg.shots.redact {
+                    let mtime = paths::file_mtime_ms(&shot.path_buf());
+                    let scan = store
+                        .as_ref()
+                        .and_then(|s| s.scan_state(shot.id).ok().flatten());
+                    let cached = match &scan {
+                        Some(sc) if sc.words.is_some() && sc.mtime == mtime && mtime > 0 => {
+                            let words = sc.words.as_deref().unwrap_or(&[]);
+                            let boxes = lineside_core::redact::merge_boxes(
+                                &sc.boxes,
+                                &lineside_core::redact::shape_matches(words),
+                            );
+                            if boxes.is_empty() {
+                                Some((shot.path.clone(), 0u32))
+                            } else {
+                                let tag = lineside_core::redact::boxes_tag(mtime, &boxes);
+                                let red = paths::redacted_tagged_path(shot.id, &tag);
+                                red.exists()
+                                    .then(|| (red.display().to_string(), boxes.len() as u32))
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some((path, count)) = cached {
+                        shot.path = path;
+                        shot.redacted = count;
+                    } else {
+                        ensure_daemon()?;
+                        let r = lineside_core::protocol::request_within(
+                            &Request::Outgoing { id: shot.id },
+                            Duration::from_secs(15),
+                        )?;
+                        if let Some(e) = r.error {
+                            return Err(anyhow!(e));
+                        }
+                        shot.path = r
+                            .path
+                            .ok_or_else(|| anyhow!("the daemon sent no outgoing path"))?;
+                        shot.redacted = r.redacted;
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
     if flag(args, "--path") {
         println!("{}", shot.path);
     } else if flag(args, "--json") {
@@ -526,15 +590,55 @@ fn ls(args: &[String]) -> Result<i32> {
     };
     let mut out = std::io::stdout().lock();
     if json {
+        let redact_on = Config::load().0.shots.redact;
         let list: Vec<serde_json::Value> = shots
             .iter()
             .map(|s| {
                 let mut v = shot_json(s);
+                let mtime = paths::file_mtime_ms(&s.path_buf());
+                let scan = store
+                    .as_ref()
+                    .and_then(|st| st.scan_state(s.id).ok().flatten());
+                let fresh = scan
+                    .as_ref()
+                    .is_some_and(|sc| sc.words.is_some() && sc.mtime == mtime && mtime > 0);
+                if redact_on {
+                    if !fresh {
+                        v["unscanned"] = true.into();
+                    } else if let Some(sc) = &scan {
+                        let words = sc.words.as_deref().unwrap_or(&[]);
+                        let boxes = lineside_core::redact::merge_boxes(
+                            &sc.boxes,
+                            &lineside_core::redact::shape_matches(words),
+                        );
+                        if !boxes.is_empty() {
+                            let tag = lineside_core::redact::boxes_tag(mtime, &boxes);
+                            let red = paths::redacted_tagged_path(s.id, &tag);
+                            if red.exists() {
+                                v["outgoing"] = red.display().to_string().into();
+                            } else {
+                                v["unscanned"] = true.into();
+                            }
+                        }
+                    }
+                }
                 // A search says what each shot reads, so the match can be seen.
                 if q.text.is_some()
                     && let Some(t) = store.as_ref().and_then(|st| st.text(s.id).ok().flatten())
                 {
-                    v["text"] = t.into();
+                    let shown = if redact_on {
+                        if let Some(sc) = &scan
+                            && let Some(words) = &sc.words
+                            && !words.is_empty()
+                        {
+                            lineside_core::redact::mask_words(words, &sc.boxes)
+                        } else {
+                            lineside_core::redact::mask_text(&t)
+                        }
+                    } else {
+                        t
+                    };
+                    v["text"] = shown.into();
                 }
                 v
             })
@@ -994,6 +1098,7 @@ mod tests {
             "monitor",
             "colour",
             "last",
+            "--original",
             "add",
             "--what",
             "--from",
