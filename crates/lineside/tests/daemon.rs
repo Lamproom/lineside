@@ -748,3 +748,193 @@ fn tidy_archives_and_trashes_old_shots_but_not_kept_ones() {
     let plan: Vec<lineside_core::tidy::Tidied> = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(plan.len(), 1, "unkept, it is old enough to go");
 }
+
+#[test]
+fn adds_outside_pngs_with_a_source() {
+    let mut r = Rig::new("add", "[shots]\nread_text = false\n");
+    let src = r.root.join("outside.png");
+    let img = lineside_core::frame::Image {
+        width: 4,
+        height: 3,
+        rgb: vec![42; 36],
+    };
+    lineside_core::frame::save_png(&img, &src).unwrap();
+    let orig_bytes = std::fs::read(&src).unwrap();
+    r.up();
+
+    // Put a waiting ask on the daemon so we prove `add` never hijacks it.
+    let mut ask = r.spawn(&["request", "something", "--timeout", "60s"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while r.snapshot().asks.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(r.snapshot().asks.len(), 1);
+
+    let o = r.run(&[
+        "add",
+        src.to_str().unwrap(),
+        "--app",
+        "switchyard",
+        "--what",
+        "forge capture",
+        "--from",
+        "yard:forge/123",
+        "--json",
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let dest = PathBuf::from(v["path"].as_str().unwrap());
+    assert!(dest.starts_with(r.root.join("shots")), "{v}");
+    assert!(
+        dest.to_string_lossy()
+            .ends_with("-switchyard-forge-capture.png"),
+        "{v}"
+    );
+    assert_eq!(v["mode"], "added");
+    assert_eq!(v["app"], "switchyard");
+    assert_eq!(v["title"], "forge capture");
+    assert_eq!(v["from"], "yard:forge/123");
+    assert_eq!(
+        (v["width"].as_u64(), v["height"].as_u64()),
+        (Some(4), Some(3))
+    );
+    assert_eq!(
+        std::fs::read(&dest).unwrap(),
+        orig_bytes,
+        "raw PNG preserved"
+    );
+    assert!(src.exists(), "original outside file stays untouched");
+    assert_eq!(r.snapshot().asks.len(), 1, "add does not answer asks");
+    assert!(
+        !r.root.join("clipboard").exists(),
+        "add does not touch clipboard"
+    );
+    assert!(
+        !r.root.join("downloads/current.png").exists(),
+        "add does not touch current.png"
+    );
+
+    // ls --json carries `from`.
+    let ls = r.run(&["ls", "--json"]);
+    let list: serde_json::Value = serde_json::from_slice(&ls.stdout).unwrap();
+    assert_eq!(list[0]["from"], "yard:forge/123");
+
+    // Adding again in the same minute gets -2.png and keeps both files.
+    let o2 = r.run(&[
+        "add",
+        src.to_str().unwrap(),
+        "--app",
+        "switchyard",
+        "--what",
+        "forge capture",
+        "--from",
+        "yard:forge/124",
+        "--json",
+    ]);
+    assert_eq!(o2.status.code(), Some(0));
+    let v2: serde_json::Value = serde_json::from_slice(&o2.stdout).unwrap();
+    let dest2 = PathBuf::from(v2["path"].as_str().unwrap());
+    assert_ne!(dest, dest2);
+    assert!(
+        dest2
+            .to_string_lossy()
+            .ends_with("-switchyard-forge-capture-2.png"),
+        "{v2}"
+    );
+    assert!(dest.exists() && dest2.exists());
+
+    // Read-only source file is written with writable permissions on the shelf.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro = r.root.join("readonly.png");
+        std::fs::write(&ro, &orig_bytes).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let o3 = r.run(&[
+            "add",
+            ro.to_str().unwrap(),
+            "--app",
+            "logbook",
+            "--what",
+            "frame",
+            "--from",
+            "logbook:rec.mp4@12",
+            "--json",
+        ]);
+        assert_eq!(o3.status.code(), Some(0));
+        let v3: serde_json::Value = serde_json::from_slice(&o3.stdout).unwrap();
+        let dest3 = PathBuf::from(v3["path"].as_str().unwrap());
+        let mode = std::fs::metadata(&dest3).unwrap().permissions().mode();
+        assert_ne!(
+            mode & 0o200,
+            0,
+            "added shelf PNG must be writable: {mode:o}"
+        );
+    }
+
+    // Invalid source and non-PNG fail with exit 1.
+    assert_eq!(
+        r.run(&["add", src.to_str().unwrap(), "--from", "badsource"])
+            .status
+            .code(),
+        Some(1)
+    );
+    let bad = r.root.join("not.png");
+    std::fs::write(&bad, b"not a png").unwrap();
+    assert_eq!(
+        r.run(&["add", bad.to_str().unwrap()]).status.code(),
+        Some(1)
+    );
+
+    let ask_id = r.snapshot().asks[0].id;
+    let _ = r.request(&Request::Decline { ask: ask_id });
+    let _ = ask.wait();
+
+    // Capture A, add X, capture B: current.png points at B and last.png at A (not X).
+    let cap_a = r.run(&["monitor", "--focused", "--json"]);
+    assert_eq!(cap_a.status.code(), Some(0));
+    let path_a = PathBuf::from(
+        serde_json::from_slice::<serde_json::Value>(&cap_a.stdout).unwrap()["path"]
+            .as_str()
+            .unwrap(),
+    );
+    let added_mid = r.run(&[
+        "add",
+        src.to_str().unwrap(),
+        "--app",
+        "switchyard",
+        "--what",
+        "between",
+        "--from",
+        "yard:forge/125",
+        "--json",
+    ]);
+    assert_eq!(added_mid.status.code(), Some(0));
+    let path_x = PathBuf::from(
+        serde_json::from_slice::<serde_json::Value>(&added_mid.stdout).unwrap()["path"]
+            .as_str()
+            .unwrap(),
+    );
+    let cap_b = r.run(&["monitor", "--focused", "--json"]);
+    assert_eq!(cap_b.status.code(), Some(0));
+    let path_b = PathBuf::from(
+        serde_json::from_slice::<serde_json::Value>(&cap_b.stdout).unwrap()["path"]
+            .as_str()
+            .unwrap(),
+    );
+    assert_eq!(
+        std::fs::read_link(r.root.join("downloads/current.png")).unwrap(),
+        path_b
+    );
+    let last_link = std::fs::read_link(r.root.join("downloads/last.png")).unwrap();
+    assert_eq!(
+        last_link, path_a,
+        "last.png skips added shot X ({path_x:?})"
+    );
+    assert_ne!(last_link, path_x);
+}

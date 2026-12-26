@@ -29,6 +29,7 @@ use lineside_core::tidy::Tidied;
 use lineside_core::transport::{Listener, Stream};
 use lineside_core::{meta, now_ms, paths, time};
 use std::io::{BufRead, BufReader, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -637,7 +638,12 @@ fn keep(
             }
             st.last_region = Some(last);
         }
-        let previous = st.store.nth_latest(2).ok().flatten().map(|s| s.path);
+        let previous = st
+            .store
+            .previous_capture(shot.id)
+            .ok()
+            .flatten()
+            .map(|s| s.path);
         if let Some(place) = answer_ask(&mut st, answer, &shot) {
             shot.asked = Some(place);
         }
@@ -795,6 +801,92 @@ fn retire(st: &mut State) -> ! {
 
 fn reply_of(r: Result<Reply>) -> Reply {
     r.unwrap_or_else(|e| Reply::err(format!("{e:#}")))
+}
+
+/// Sequence number for unique temp files created by `add`.
+static ADD_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Copies an existing PNG into `<shots>/YYYY/MM/` and indexes it with the
+/// given app, title and source, without touching pending asks, the clipboard,
+/// the `current.png` links or `last_region`.
+fn add(d: &Shared, path: String, app: String, what: String, from: Option<String>) -> Result<Reply> {
+    if let Some(ref f) = from
+        && !meta::valid_source(f)
+    {
+        return Err(anyhow!(
+            "invalid source `{f}`: expected KIND:REF such as yard:forge/123"
+        ));
+    }
+    let src = std::path::Path::new(&path);
+    if !src.is_file() {
+        return Err(anyhow!("not a file: {}", src.display()));
+    }
+    let bytes = std::fs::read(src)?;
+    let img = frame::load_png_bytes(&bytes)?;
+    if img.width == 0 || img.height == 0 {
+        return Err(anyhow!("PNG has empty dimensions: {}", src.display()));
+    }
+    let mut shot = Shot {
+        at: now_ms(),
+        width: img.width,
+        height: img.height,
+        mode: "added".into(),
+        app: app.trim().into(),
+        title: what.trim().into(),
+        from,
+        ..Default::default()
+    };
+    let (dir, fresh) = {
+        let st = d.lock();
+        (st.cfg.shots.path(), st.cfg.lamp.fresh_minutes)
+    };
+    let (folder, stem) = meta::file_stem(&dir, &shot);
+    std::fs::create_dir_all(&folder)?;
+    let seq = ADD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = folder.join(format!(".add-{}-{seq}.png.part", std::process::id()));
+    let _tmp_guard = TempFile(tmp.clone());
+    std::fs::write(&tmp, &bytes)?;
+    let mut dest = folder.join(format!("{stem}.png"));
+    let mut n = 2u32;
+    loop {
+        match std::fs::hard_link(&tmp, &dest) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                dest = folder.join(format!("{stem}-{n}.png"));
+                n += 1;
+            }
+            Err(e) => {
+                if !dest.exists() {
+                    std::fs::rename(&tmp, &dest)?;
+                    break;
+                }
+                return Err(e.into());
+            }
+        }
+    }
+    drop(_tmp_guard);
+    shot.path = dest.display().to_string();
+    {
+        let mut st = d.lock();
+        shot.id = st.store.insert(&shot)?;
+        st.fresh_until = if fresh > 0 {
+            shot.at + fresh as u64 * 60_000
+        } else {
+            0
+        };
+        refresh(d, &mut st);
+    }
+    let thumb = frame::thumbnail(&img, frame::THUMB.0, frame::THUMB.1);
+    if let Err(e) = frame::save_cached_png(&thumb, &frame::thumb_path(shot.id)) {
+        eprintln!("lineside: thumbnail: {e:#}");
+    }
+    let mut st = d.lock();
+    refresh(d, &mut st);
+    d.reader.notify_all();
+    Ok(Reply {
+        shot: Some(Box::new(shot)),
+        ..Reply::ok()
+    })
 }
 
 fn handle(d: Shared, stream: Stream) {
@@ -981,6 +1073,12 @@ fn handle(d: Shared, stream: Stream) {
                 allow_token,
                 session,
             } => reply_of(share_line(&d, &windows, allow_token, session)),
+            Request::Add {
+                path,
+                app,
+                what,
+                from,
+            } => reply_of(add(&d, path, app, what, from)),
         };
         if !send_line(
             &mut writer,

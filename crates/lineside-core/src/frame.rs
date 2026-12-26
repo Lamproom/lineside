@@ -335,12 +335,21 @@ pub fn save_cached_png(img: &Image, path: &Path) -> Result<()> {
 /// shots taken by other tools.
 pub fn load_png(path: &Path) -> Result<Image> {
     let f = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
-    let mut dec = png::Decoder::new(std::io::BufReader::new(f));
+    decode_png(std::io::BufReader::new(f), &path.display().to_string())
+}
+
+/// Decodes an in-memory PNG as RGB, dropping alpha over black.
+pub fn load_png_bytes(bytes: &[u8]) -> Result<Image> {
+    decode_png(std::io::Cursor::new(bytes), "PNG")
+}
+
+fn decode_png<R: BufRead + Seek>(r: R, label: &str) -> Result<Image> {
+    let mut dec = png::Decoder::new(r);
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = dec.read_info()?;
     let size = reader
         .output_buffer_size()
-        .ok_or_else(|| anyhow!("{} is too large", path.display()))?;
+        .ok_or_else(|| anyhow!("{label} is too large"))?;
     let mut buf = vec![0; size];
     let info = reader.next_frame(&mut buf)?;
     let len = info.buffer_size();
@@ -368,7 +377,7 @@ pub fn load_png(path: &Path) -> Result<Image> {
                 [g, g, g]
             })
             .collect(),
-        png::ColorType::Indexed => bail!("{}: palette left after expanding", path.display()),
+        png::ColorType::Indexed => bail!("{label}: palette left after expanding"),
     };
     Ok(Image {
         width: info.width,

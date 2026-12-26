@@ -106,6 +106,7 @@ lineside text [--active | --focused] [--notify]   drag over words, copy their te
 lineside pin [ID]                                 a shot on screen above everything
 lineside keep ID [--off]                          protect a shot from tidy rules
 lineside tidy [--dry-run] [--json]                old shots to an archive or the trash
+lineside add FILE [--app NAME] [--what TITLE] [--from KIND:REF] [--json]
 lineside last [N] [--path | --json]               the newest shot, or the Nth newest
 lineside ls [--since SPAN] [--app NAME] [--text WORDS] [--limit N] [--json]
 lineside request WHAT [--timeout SPAN] [--json]   ask for a shot and wait for it
@@ -123,13 +124,19 @@ goes on with a shot.
 
 ## For agents
 
-Three commands are the whole interface, and none of them needs the drawer:
+Four commands are the whole interface, and none of them needs the drawer:
 
 ```sh
-lineside last --path                     # the newest shot's path
-lineside ls --since 1h --json            # recent shots with app, title, repo, size
+lineside last --path                     # the newest shot on the shelf
+lineside ls --since 1h --json            # recent shots with app, title, repo, from, size
+lineside add out.png --app switchyard --what "forge capture" --from yard:forge/123
 lineside request "the failing test's output in kitty" --timeout 10m
 ```
+
+`add` copies an outside PNG onto the shelf (mode `added`) with a `KIND:REF`
+source, leaving waiting asks, the clipboard and the `current.png` links alone.
+`last`, `ls` and `pin` (without an ID) see added pictures alongside captures,
+in shelf order.
 
 `request` prints the path of the shot that answers it, or exits 1 when it is
 declined or times out. It tells you (on stderr) that it is waiting, and the
@@ -143,8 +150,9 @@ picture's pixels: an arrow has `from` and `to` (the tip is what it points at),
 a circle has the box it goes around as `at` and `size`, and a drawn line is a
 list of points.
 
-`~/Downloads/current.png` and `last.png` still point at the newest shot and
-the one before, for prompts and scripts that read them.
+`~/Downloads/current.png` and `last.png` point at the newest captured shot and
+the one before (`lineside add` leaves them alone), for prompts and scripts that
+read them.
 
 ## Install
 

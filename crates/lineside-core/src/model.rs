@@ -21,8 +21,9 @@ pub struct Shot {
     pub at: u64,
     pub width: u32,
     pub height: u32,
-    /// `region`, `window`, `monitor`, or `file` for one Lineside found in
-    /// the folder (taken by something else).
+    /// `region`, `window`, `monitor`, `added` for an outside PNG handed to
+    /// `lineside add`, or `file` for one Lineside found in the folder (taken
+    /// by something else).
     pub mode: String,
     /// The window most of it shows: its class and title.
     pub app: String,
@@ -52,6 +53,10 @@ pub struct Shot {
     /// it by.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep: bool,
+    /// Where an added shot came from (`yard:<task>/<run>`,
+    /// `logbook:<file>@<seconds>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 /// The last region shot: where it was, and the shot, so a retake takes the

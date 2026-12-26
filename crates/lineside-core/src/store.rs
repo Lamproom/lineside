@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS shots (
     asked TEXT,
     marks TEXT NOT NULL DEFAULT '[]',
     pair INTEGER,
-    keep INTEGER NOT NULL DEFAULT 0
+    keep INTEGER NOT NULL DEFAULT 0,
+    source TEXT
 );
 CREATE INDEX IF NOT EXISTS shots_at ON shots(at);
 ";
@@ -144,6 +145,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Shot> {
         marks: serde_json::from_str(&marks).unwrap_or_default(),
         pair: r.get::<_, Option<i64>>(16)?.map(|p| p as u64),
         keep: r.get::<_, i64>(17)? != 0,
+        from: r.get(18)?,
     })
 }
 
@@ -170,6 +172,9 @@ impl Store {
         if !has_column(&conn, "keep")? {
             conn.execute_batch("ALTER TABLE shots ADD COLUMN keep INTEGER NOT NULL DEFAULT 0")?;
         }
+        if !has_column(&conn, "source")? {
+            conn.execute_batch("ALTER TABLE shots ADD COLUMN source TEXT")?;
+        }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS shots_unread ON shots(at DESC, id DESC) WHERE text IS NULL;",
         )?;
@@ -182,7 +187,7 @@ impl Store {
         tx.commit()?;
         Ok(Store {
             conn,
-            columns: format!("{COLUMNS}, marks, pair, keep"),
+            columns: format!("{COLUMNS}, marks, pair, keep, source"),
             has_text: true,
             has_fts: true,
         })
@@ -212,11 +217,16 @@ impl Store {
         } else {
             "0"
         };
+        let source = if has_column(&conn, "source")? {
+            "source"
+        } else {
+            "NULL"
+        };
         let has_text = has_column(&conn, "text")?;
         let has_fts = has_table(&conn, "shots_fts")?;
         Ok(Some(Store {
             conn,
-            columns: format!("{COLUMNS}, {marks}, {pair}, {keep}"),
+            columns: format!("{COLUMNS}, {marks}, {pair}, {keep}, {source}"),
             has_text,
             has_fts,
         }))
@@ -225,8 +235,8 @@ impl Store {
     /// Adds a shot and returns its number.
     pub fn insert(&self, s: &Shot) -> Result<u64> {
         self.conn.execute(
-            "INSERT INTO shots (path, at, width, height, mode, app, title, workspace, monitor, cwd, repo, git_commit, windows, asked, marks, pair)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            "INSERT INTO shots (path, at, width, height, mode, app, title, workspace, monitor, cwd, repo, git_commit, windows, asked, marks, pair, source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 s.path,
                 s.at as i64,
@@ -244,6 +254,7 @@ impl Store {
                 s.asked,
                 serde_json::to_string(&s.marks)?,
                 s.pair.map(|p| p as i64),
+                s.from,
             ],
         )?;
         Ok(self.conn.last_insert_rowid() as u64)
@@ -273,6 +284,17 @@ impl Store {
             self.columns
         ))?;
         let mut rows = st.query_map(params![n.saturating_sub(1) as i64], row)?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// The newest captured shot (excluding `added` pictures) other than
+    /// `exclude_id`, for keeping `last.png` on captures only.
+    pub fn previous_capture(&self, exclude_id: u64) -> Result<Option<Shot>> {
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT {} FROM shots WHERE id != ?1 AND mode != 'added' ORDER BY at DESC, id DESC LIMIT 1",
+            self.columns
+        ))?;
+        let mut rows = st.query_map(params![exclude_id as i64], row)?;
         Ok(rows.next().transpose()?)
     }
 
@@ -890,6 +912,50 @@ mod tests {
         assert_eq!(s.apply_sync(&plan).unwrap(), (0, 1));
         assert_eq!(s.get(race_id).unwrap().unwrap().app, "kitty");
         assert_eq!(s.count().unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn source_round_trips_and_migrates() {
+        let d = tmp("source");
+        let db = d.join("shelf.db");
+        let old = SCHEMA.replace(",\n    source TEXT", "");
+        assert_ne!(old, SCHEMA);
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(&old).unwrap();
+        c.execute("INSERT INTO shots (path, at) VALUES ('/old.png', 1)", [])
+            .unwrap();
+        drop(c);
+
+        let r = Store::open_read(&db).unwrap().unwrap();
+        assert_eq!(r.get(1).unwrap().unwrap().from, None);
+        drop(r);
+
+        let s = Store::open(&db).unwrap();
+        assert_eq!(s.get(1).unwrap().unwrap().from, None);
+        let id = s
+            .insert(&Shot {
+                path: "/added.png".into(),
+                at: 2,
+                mode: "added".into(),
+                app: "switchyard".into(),
+                title: "forge capture".into(),
+                from: Some("yard:forge/123".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            s.get(id).unwrap().unwrap().from.as_deref(),
+            Some("yard:forge/123")
+        );
+        let q = s
+            .query(&Query {
+                app: Some("switchyard".into()),
+                limit: 5,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(q[0].from.as_deref(), Some("yard:forge/123"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

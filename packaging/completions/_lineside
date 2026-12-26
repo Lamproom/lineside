@@ -19,6 +19,7 @@ _lineside() {
         'pin:pin a shot on screen above everything'
         'keep:mark a shot to keep from tidy rules'
         'tidy:run the tidy rules now'
+        'add:copy an outside PNG onto the shelf with its source'
         'last:the newest shot (or the Nth newest)'
         'ls:the shelf, newest first'
         'request:ask for a shot and wait for it'
@@ -47,6 +48,13 @@ _lineside() {
         monitor) _arguments '--focused[the monitor with focus, no asking]' $delay $json ;;
         colour|color) _arguments '--notify[also send it as a notification]' ;;
         text) _arguments '--active[the window with focus, no asking]' '--focused[the monitor with focus, no asking]' '--notify[say what was copied in a notification]' ;;
+        add)
+            _arguments \
+                '--app[the app or tool it came from]:app:_lineside_apps' \
+                '--what[what the picture shows]:title:' \
+                '--from[where it came from, KIND:REF]:source:' \
+                $json
+            ;;
         last) _arguments '--path[print only the path]' $json ;;
         keep) _arguments '--off[unmark it]' ;;
         tidy) _arguments '--dry-run[only list what would leave]' $json ;;

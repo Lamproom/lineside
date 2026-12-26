@@ -3,7 +3,7 @@ function __lineside_apps
     lineside ls --json --limit 300 2>/dev/null | string match -r -g '"app": *"([^"]*)"' | sort -u
 end
 
-set -l commands region retake window monitor colour color text pin keep tidy last ls list request pick share-pick toggle show hide status bar daemon restart help
+set -l commands region retake window monitor colour color text pin keep tidy add last ls list request pick share-pick toggle show hide status bar daemon restart help
 complete -c lineside -f
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -l version -d 'print the version'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a region -d 'pick a region with two clicks and keep it'
@@ -18,6 +18,7 @@ complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a tidy -d '
 complete -c lineside -n "__fish_seen_subcommand_from keep" -l off -d 'unmark it'
 complete -c lineside -n "__fish_seen_subcommand_from tidy" -l dry-run -d 'only list what would leave'
 complete -c lineside -n "__fish_seen_subcommand_from tidy" -l json -d 'print JSON'
+complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a add -d 'copy an outside PNG onto the shelf with its source'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a last -d 'the newest shot (or the Nth newest)'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a ls -d 'the shelf, newest first'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a request -d 'ask for a shot and wait for it'
@@ -47,4 +48,7 @@ complete -c lineside -n "__fish_seen_subcommand_from pick" -l mode -x -a "region
 complete -c lineside -n "__fish_seen_subcommand_from pick" -l prompt -x -d 'what the selection is for'
 complete -c lineside -n "__fish_seen_subcommand_from share-pick" -l allow-token -d 'the portal allows a restore token'
 complete -c lineside -n "__fish_seen_subcommand_from toggle show" -l center -d 'open centered on the screen'
-complete -c lineside -n "__fish_seen_subcommand_from region retake window monitor last ls list request pick status" -l json -d 'print JSON'
+complete -c lineside -n "__fish_seen_subcommand_from add" -l app -x -a "(__lineside_apps)" -d 'the app or tool it came from'
+complete -c lineside -n "__fish_seen_subcommand_from add" -l what -x -d 'what the picture shows'
+complete -c lineside -n "__fish_seen_subcommand_from add" -l from -x -d 'where it came from, KIND:REF'
+complete -c lineside -n "__fish_seen_subcommand_from region retake window monitor add last ls list request pick status" -l json -d 'print JSON'

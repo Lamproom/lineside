@@ -45,6 +45,8 @@ Usage:
                                     list them)
   lineside last [N] [--path | --json]
                                     the Nth newest shot (1, the default, is the last)
+  lineside add FILE [--app NAME] [--what TITLE] [--from KIND:REF] [--json]
+                                    copy an outside PNG onto the shelf with its source
   lineside ls [--since SPAN] [--app NAME] [--text WORDS] [--limit N] [--json]
                                     the shelf, newest first; SPAN is 45s, 30m, 2h,
                                     1d or 2w; WORDS must each be in a shot's text
@@ -139,6 +141,7 @@ pub fn run(args: &[String]) -> Result<i32> {
         Some("keep") => keep(rest),
         Some("tidy") => tidy(flag(rest, "--dry-run"), flag(rest, "--json")),
         Some("last") => last(rest),
+        Some("add") => add(rest),
         Some("ls" | "list") => ls(rest),
         Some("request") => request(rest),
         Some("pick") => pick(rest),
@@ -441,6 +444,44 @@ fn last(args: &[String]) -> Result<i32> {
         println!("{}", row(&shot, now_ms()));
         println!("{}", shot.path);
     }
+    Ok(0)
+}
+
+fn add(args: &[String]) -> Result<i32> {
+    let files = positional(args, &["--app", "--what", "--from"]);
+    let [file] = files.as_slice() else {
+        return Err(anyhow!(
+            "usage: lineside add FILE [--app NAME] [--what TITLE] [--from KIND:REF] [--json]"
+        ));
+    };
+    let p = Path::new(file);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(p)
+    };
+    if !abs.is_file() {
+        return Err(anyhow!("not a file: {}", abs.display()));
+    }
+    let app = option(args, "--app")?.unwrap_or_default().to_string();
+    let what = option(args, "--what")?.unwrap_or_default().to_string();
+    let from = option(args, "--from")?.map(String::from);
+    if let Some(ref f) = from
+        && !lineside_core::meta::valid_source(f)
+    {
+        return Err(anyhow!(
+            "invalid source `{f}`: expected KIND:REF such as yard:forge/123"
+        ));
+    }
+    ensure_daemon()?;
+    let r = send(&Request::Add {
+        path: abs.display().to_string(),
+        app,
+        what,
+        from,
+    })?;
+    let shot = r.shot.ok_or_else(|| anyhow!("the daemon kept no shot"))?;
+    print_shot(&shot, flag(args, "--json"))?;
     Ok(0)
 }
 
@@ -953,6 +994,9 @@ mod tests {
             "monitor",
             "colour",
             "last",
+            "add",
+            "--what",
+            "--from",
             "ls",
             "request",
             "pick",

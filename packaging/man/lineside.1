@@ -91,7 +91,8 @@ Nothing goes on the shelf.
 Exits 1 when no text was found.
 .TP
 .BR pin " [" \fIid\fR ]
-Pin a shot on screen above every window (the newest when
+Pin a shot on screen above every window (the newest on the shelf, including
+added pictures, when
 .I id
 is left out), on the focused monitor, at most about half its size.
 Drag it to move it, scroll to resize it; its
@@ -121,10 +122,29 @@ leave the shelf.
 .B \-\-dry\-run
 only lists them.
 .TP
+.BR add " \fIfile\fR [" \-\-app
+.IR name "] [" \-\-what
+.IR title "] [" \-\-from
+.IR kind:ref "] [" \-\-json ]
+Copy an outside PNG onto the shelf in its dated folder (mode
+.BR added ),
+described by the given app, title and source
+.RI ( yard:task/run ,
+.IR logbook:file@seconds )
+rather than the desk.
+It leaves waiting agent asks, the clipboard and the
+.B current.png
+links alone.
+.B last
+and
+.B pin
+(without an ID) see added pictures alongside captures, in shelf order.
+.TP
 .BR last " [" \fIn\fR "] [" \-\-path " | " \-\-json ]
 The
 .IR n th
-newest shot (1, the default, is the last).
+newest shot on the shelf, including added pictures (1, the default, is the
+last).
 .B \-\-path
 prints only its path.
 .TP
@@ -231,7 +251,9 @@ CSS over the drawer and the picker.
 The shots.
 .TP
 .I ~/Downloads/current.png ", " ~/Downloads/last.png
-Links to the newest shot and the one before.
+Links to the newest captured shot and the one before
+.RB ( "lineside add"
+leaves them alone).
 .TP
 .I ~/.local/state/lineside/shelf.db
 The shelf's index (SQLite).

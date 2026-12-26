@@ -211,6 +211,20 @@ shots, Esc clears it.
 Thumbnails (480 by 270, cover) are made by the board on a thread of its own
 into `~/.cache/lineside/thumbs/<id>.png` and remade when the shot is newer.
 
+## Adding outside pictures
+
+`lineside add FILE [--app NAME] [--what TITLE] [--from KIND:REF] [--json]`
+sends `Add` to the daemon, which validates the PNG, copies the raw bytes
+atomically into `<shots>/YYYY/MM/` (never overwriting an existing name, adding
+`-2`, `-3`), records mode `added` with the given app, title and `from` source
+(`yard:<task>/<run>`, `logbook:<file>@<seconds>`), builds its thumbnail, and
+wakes the background text reader. `from` must match `KIND:REF` with an ASCII
+kind (`[A-Za-z0-9_-]+`), a non-empty ref and no control characters. Unlike a capture, `add` never touches pending asks, the clipboard, the
+`current.png`/`last.png` links or `last_region` (`last.png` skips `added`
+rows when choosing the previous capture). Added pictures join the shelf for
+`ls`, `last` and `pin` (without an ID) in shelf order. The drawer shows
+`from <source>` in the shot's detail line and `ls --json` includes `from`.
+
 ## Asks
 
 `lineside request WHAT` sends `Ask`, and the daemon answers when a shot is
@@ -265,7 +279,7 @@ Requests: `Ping`, `Snapshot`, `Subscribe {kind: bar|board}`, `Toggle`,
 `Text {mode, now, session}`,
 `Pick {mode, modes, prompt, session}`, `Picked {id, selection}`, `Pin {id, session}`,
 `Ask {what, cwd, timeout_ms}`, `Answer {ask, shot}`, `Decline {ask}`,
-`Share {windows, allow_token, session}`, `Presence {open}`, `Quit`.
+`Share {windows, allow_token, session}`, `Add {path, app, what, from}`, `Presence {open}`, `Quit`.
 
 A selection has its mode, rectangle, monitor, window and `marks` (in layout
 coordinates). A reply has `ok` and, as needed, `error`, `snapshot`, `version`, `shot`,
@@ -288,5 +302,5 @@ has them. `packaging/examples/config.toml` is every key with its default:
 Filed as tasks in Waybill project `lineside`:
 
 - Redaction of secrets Signal Box knows, before a shot leaves the shelf.
-- Shots Switchyard asks for at the end of a task, and frame grabs from
-  Logbook's recordings.
+- Switchyard and Logbook callers for `lineside add` (`yard:` task run pictures
+  and `logbook:` recording frame grabs).

@@ -949,8 +949,8 @@ impl Board {
         let mut sig = format!("{:?}|{}|{}|", self.view.get(), s.asks.len(), query);
         for x in &shown {
             sig.push_str(&format!(
-                "{}:{}:{:?}:{}:{:?},",
-                x.id, x.at, x.asked, x.keep, x.pair
+                "{}:{}:{:?}:{}:{:?}:{:?},",
+                x.id, x.at, x.asked, x.keep, x.pair, x.from
             ));
         }
         let same = *self.rendered.borrow() == sig;
@@ -1156,12 +1156,17 @@ impl Board {
         if let Some(to) = &s.asked {
             sub.push_str(&format!(" \u{b7} sent to {to}"));
         }
+        if let Some(from) = &s.from {
+            sub.push_str(&format!(" \u{b7} from {from}"));
+        }
         if s.keep {
             sub.push_str(" \u{b7} kept");
         }
-        let sub = label(&sub, &["sub"]);
+        let sub_text = sub;
+        let sub = label(&sub_text, &["sub"]);
         sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
         sub.set_xalign(0.0);
+        sub.set_tooltip_text(Some(&sub_text));
         root.append(&sub);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         row.add_css_class("actions");

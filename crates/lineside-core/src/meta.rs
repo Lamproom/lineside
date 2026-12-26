@@ -178,10 +178,22 @@ pub fn slug(s: &str, max: usize) -> String {
     out.trim_matches('-').to_string()
 }
 
-/// `<dir>/2026/12/17-0904-kitty-plos-origins.png`: the day and time, the
-/// app and what it showed (the repository, else the title's first words).
-/// A name already taken gets `-2`, `-3`.
-pub fn file_name(dir: &Path, shot: &Shot) -> PathBuf {
+/// Checks that an added shot's source has the form `KIND:REF` with an ASCII
+/// kind (`[A-Za-z0-9_-]+`), a non-empty ref and no control characters.
+pub fn valid_source(s: &str) -> bool {
+    let Some((kind, rest)) = s.split_once(':') else {
+        return false;
+    };
+    !kind.is_empty()
+        && kind
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && !rest.is_empty()
+        && !s.chars().any(char::is_control)
+}
+
+/// The dated folder (`<dir>/YYYY/MM`) and filename stem for `shot`.
+pub fn file_stem(dir: &Path, shot: &Shot) -> (PathBuf, String) {
     let l = crate::time::local(shot.at);
     let folder = dir
         .join(format!("{:04}", l.year))
@@ -205,7 +217,14 @@ pub fn file_name(dir: &Path, shot: &Shot) -> PathBuf {
     if !what.is_empty() && what != app {
         parts.push(what);
     }
-    let stem = parts.join("-");
+    (folder, parts.join("-"))
+}
+
+/// `<dir>/2026/12/17-0904-kitty-plos-origins.png`: the day and time, the
+/// app and what it showed (the repository, else the title's first words).
+/// A name already taken gets `-2`, `-3`.
+pub fn file_name(dir: &Path, shot: &Shot) -> PathBuf {
+    let (folder, stem) = file_stem(dir, shot);
     let mut path = folder.join(format!("{stem}.png"));
     let mut n = 2;
     while path.exists() {
@@ -310,5 +329,23 @@ mod tests {
         );
         assert_eq!(slug("  Hello, World!! ", 40), "hello-world");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_sources() {
+        assert!(valid_source("yard:forge/123"));
+        assert!(valid_source("logbook:rec.mp4@12"));
+        assert!(valid_source("my-app_1:a:b"));
+        for bad in [
+            "",
+            "yard:",
+            ":123",
+            "bare",
+            "yard:a\nb",
+            "bad kind:123",
+            "yard:a\0b",
+        ] {
+            assert!(!valid_source(bad), "expected invalid: {bad:?}");
+        }
     }
 }

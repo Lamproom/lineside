@@ -144,6 +144,17 @@ pub enum Request {
     },
     /// Stops the daemon, for `lineside restart`.
     Quit,
+    /// Copies an existing PNG onto the shelf with its app, title and source
+    /// (`lineside add`), for Switchyard runs and Logbook frame grabs.
+    Add {
+        path: String,
+        #[serde(default)]
+        app: String,
+        #[serde(default)]
+        what: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
 }
 
 /// The desktop session a click came from, for starting the drawer in it.
@@ -392,6 +403,19 @@ mod tests {
             Request::Picked {
                 id: 2,
                 selection: None
+            }
+        );
+        let r: Request = serde_json::from_str(
+            r#"{"cmd":"add","path":"/tmp/x.png","app":"switchyard","what":"forge capture","from":"yard:forge/123"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            r,
+            Request::Add {
+                path: "/tmp/x.png".into(),
+                app: "switchyard".into(),
+                what: "forge capture".into(),
+                from: Some("yard:forge/123".into()),
             }
         );
     }
