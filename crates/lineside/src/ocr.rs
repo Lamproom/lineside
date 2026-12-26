@@ -17,8 +17,11 @@ const CANNOT_RUN: &str = "cannot run tesseract";
 /// The text in `img`, tidied; empty when there is none. `idle` runs
 /// tesseract at the lowest CPU priority, for reading the shelf in the
 /// background.
-pub fn read(img: &Image, idle: bool) -> Result<String> {
-    let input = ocr::pgm(&ocr::prep(img));
+pub fn read(img: Image, idle: bool) -> Result<String> {
+    let gray = ocr::prep(&img);
+    drop(img);
+    let input = ocr::pgm(&gray);
+    drop(gray);
     let mut cmd = if idle {
         let mut c = Command::new("nice");
         c.args(["-n", "19", "tesseract"]);

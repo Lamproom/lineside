@@ -46,23 +46,32 @@ pub fn prep(img: &Image) -> Gray {
     let margin = 10 * f;
     let (ow, oh) = (sw + 2 * margin, sh + 2 * margin);
     let mut px = vec![255u8; (ow * oh) as usize];
-    for y in 0..sh {
-        // Bilinear: smooth edges read better than blocky ones.
-        let fy = ((y as f64 + 0.5) / f as f64 - 0.5).max(0.0);
-        let y0 = (fy as u32).min(h - 1);
-        let y1 = (y0 + 1).min(h - 1);
-        let ty = fy - y0 as f64;
-        for x in 0..sw {
-            let fx = ((x as f64 + 0.5) / f as f64 - 0.5).max(0.0);
-            let x0 = (fx as u32).min(w - 1);
-            let x1 = (x0 + 1).min(w - 1);
-            let tx = fx - x0 as f64;
-            let at = |x: u32, y: u32| gray[(y * w + x) as usize] as f64;
-            let v = at(x0, y0) * (1.0 - tx) * (1.0 - ty)
-                + at(x1, y0) * tx * (1.0 - ty)
-                + at(x0, y1) * (1.0 - tx) * ty
-                + at(x1, y1) * tx * ty;
-            px[((y + margin) * ow + x + margin) as usize] = v.round().clamp(0.0, 255.0) as u8;
+    if f == 1 {
+        let (wu, owu, mu) = (w as usize, ow as usize, margin as usize);
+        for y in 0..h as usize {
+            let dst = (y + mu) * owu + mu;
+            let src = y * wu;
+            px[dst..dst + wu].copy_from_slice(&gray[src..src + wu]);
+        }
+    } else {
+        for y in 0..sh {
+            // Bilinear: smooth edges read better than blocky ones.
+            let fy = ((y as f64 + 0.5) / f as f64 - 0.5).max(0.0);
+            let y0 = (fy as u32).min(h - 1);
+            let y1 = (y0 + 1).min(h - 1);
+            let ty = fy - y0 as f64;
+            for x in 0..sw {
+                let fx = ((x as f64 + 0.5) / f as f64 - 0.5).max(0.0);
+                let x0 = (fx as u32).min(w - 1);
+                let x1 = (x0 + 1).min(w - 1);
+                let tx = fx - x0 as f64;
+                let at = |x: u32, y: u32| gray[(y * w + x) as usize] as f64;
+                let v = at(x0, y0) * (1.0 - tx) * (1.0 - ty)
+                    + at(x1, y0) * tx * (1.0 - ty)
+                    + at(x0, y1) * (1.0 - tx) * ty
+                    + at(x1, y1) * tx * ty;
+                px[((y + margin) * ow + x + margin) as usize] = v.round().clamp(0.0, 255.0) as u8;
+            }
         }
     }
     Gray {
@@ -74,7 +83,9 @@ pub fn prep(img: &Image) -> Gray {
 
 /// A binary 8-bit PGM, which tesseract reads from stdin.
 pub fn pgm(g: &Gray) -> Vec<u8> {
-    let mut out = format!("P5\n{} {}\n255\n", g.width, g.height).into_bytes();
+    use std::io::Write;
+    let mut out = Vec::with_capacity(32 + g.px.len());
+    let _ = write!(out, "P5\n{} {}\n255\n", g.width, g.height);
     out.extend_from_slice(&g.px);
     out
 }
@@ -138,6 +149,34 @@ mod tests {
         // A light page stays as it is.
         let p = prep(&img(4, 2, 240));
         assert_eq!(p.px[(m * p.width + m) as usize], 240);
+    }
+
+    #[test]
+    fn scale_one_fast_path_copies_rows_with_margin() {
+        let (w, h) = (1600u32, 4u32);
+        let mut t = img(w, h, 200);
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 3) as usize;
+                let v = ((x + y * 7) % 256) as u8;
+                // Keep mean >= 128 so inversion stays off.
+                let v = 128 + (v / 2);
+                t.rgb[i..i + 3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        assert_eq!(factor(w, h), 1);
+        let g = prep(&t);
+        assert_eq!((g.width, g.height), (w + 20, h + 20));
+        assert_eq!(g.px[0], 255);
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 3) as usize;
+                let expected = t.rgb[i];
+                let got = g.px[((y + 10) * g.width + x + 10) as usize];
+                assert_eq!(got, expected);
+            }
+        }
+        assert_eq!(g.px[((h + 10) * g.width + 10) as usize], 255);
     }
 
     #[test]

@@ -41,6 +41,24 @@ pub fn read_desk() -> Result<Desk> {
     Ok(Desk { monitors, windows })
 }
 
+/// The monitors alone (no window list), for callers that do not need `j/clients`.
+pub fn read_monitors() -> Result<Vec<geom::Monitor>> {
+    let raw = match std::env::var_os("LINESIDE_DESK").filter(|v| !v.is_empty()) {
+        Some(file) => {
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", Path::new(&file).display()))?;
+            let v: serde_json::Value = serde_json::from_str(&text)?;
+            v["monitors"].to_string()
+        }
+        None => bar_anchor::hypr::query("j/monitors").context("asking Hyprland for monitors")?,
+    };
+    let monitors = geom::parse_monitors(&raw);
+    if monitors.is_empty() {
+        bail!("Hyprland lists no monitors");
+    }
+    Ok(monitors)
+}
+
 /// Runs grim for the whole desk into `out` (a PPM, fast to write and read).
 pub fn grab(out: &Path) -> Result<()> {
     let _ = std::fs::remove_file(out);

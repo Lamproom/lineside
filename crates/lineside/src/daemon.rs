@@ -17,7 +17,7 @@ use crate::capture;
 use anyhow::{Result, anyhow};
 use lineside_core::config::Config;
 use lineside_core::config::TidyAction;
-use lineside_core::frame::{self, Frame};
+use lineside_core::frame;
 use lineside_core::geom::Desk;
 use lineside_core::mark::Mark;
 use lineside_core::model::{Ask, LastRegion, Level, RECENT, Shot, Snapshot};
@@ -67,6 +67,8 @@ pub struct State {
     share: Memory,
     /// The last region shot, for a retake.
     last_region: Option<LastRegion>,
+    last_sync: Option<Instant>,
+    syncing: bool,
 }
 
 /// How a capture chooses what it takes.
@@ -149,6 +151,16 @@ const WEEK: u64 = 7 * 86_400_000;
 const PICK_LIMIT: Duration = Duration::from_secs(600);
 /// How long a board has to start before a pick gives up on it.
 const BOARD_START: Duration = Duration::from_secs(6);
+/// Minimum interval between folder sync walks triggered by opening the drawer.
+const SYNC_DEBOUNCE: Duration = Duration::from_secs(30);
+
+struct TempFile(std::path::PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 fn snapshot(st: &State) -> Snapshot {
     let now = now_ms();
@@ -452,23 +464,27 @@ fn capture(
         )
     };
     capture::pause(wait + delay);
-    // Clean capture: other apps' popups and titles leave the frame.
-    if !capture::hide_for_capture(&hide, capture::HIDE_MS, capture::HIDE_WAIT).is_empty() {
-        capture::pause(capture::HIDE_SETTLE);
-    }
-    let desk = capture::read_desk()?;
+    // Clean capture: other apps' popups and titles leave the frame while we
+    // read the desk from Hyprland.
+    let desk = if hide.is_empty() {
+        capture::read_desk()?
+    } else {
+        let desk_thread = std::thread::spawn(capture::read_desk);
+        if !capture::hide_for_capture(&hide, capture::HIDE_MS, capture::HIDE_WAIT).is_empty() {
+            capture::pause(capture::HIDE_SETTLE);
+        }
+        desk_thread
+            .join()
+            .map_err(|_| anyhow!("reading desk panicked"))??
+    };
     let frame_file = paths::frame_path();
     paths::private_dir(&paths::runtime_dir())?;
+    let frame_guard = TempFile(frame_file.clone());
     capture::grab(&frame_file)?;
-    let frame = {
-        let bytes = std::fs::read(&frame_file)?;
-        Frame::new(frame::read_ppm(&bytes)?, desk.bounds())
-    };
     let sel = if how == How::Retake {
         let last = last.as_ref().expect("checked above");
         let rect = desk.visible(&last.rect);
         if rect.is_empty() {
-            let _ = std::fs::remove_file(&frame_file);
             return Err(anyhow!(
                 "the last region ({}) is off every monitor now",
                 last.rect.geometry()
@@ -489,7 +505,7 @@ fn capture(
         } else {
             vec![Mode::Region, Mode::Window, Mode::Monitor]
         };
-        let r = pick(
+        pick(
             d,
             PickSpec {
                 id: 0,
@@ -500,37 +516,34 @@ fn capture(
                 prompt,
                 pen: (mode != Mode::Colour && !read).then(|| pen.clone()),
             },
-        );
-        let _ = std::fs::remove_file(&frame_file);
-        r?
+        )?
     };
-    let _ = std::fs::remove_file(&frame_file);
     let Some(sel) = sel else {
         return Ok(Reply::cancelled("cancelled"));
     };
     if sel.mode == Mode::Colour {
-        let c = frame
-            .colour(sel.rect.x, sel.rect.y)
+        let c = frame::colour_ppm_file(&frame_file, desk.bounds(), sel.rect.x, sel.rect.y)?
             .ok_or_else(|| anyhow!("that point is outside the screen"))?;
         return Ok(Reply {
             colour: Some(lineside_core::colour::hex(c)),
             ..Reply::ok()
         });
     }
-    let mut img = frame.crop(&sel.rect)?;
+    let (mut img, scale) = frame::crop_ppm_file(&frame_file, desk.bounds(), &sel.rect)?;
+    drop(frame_guard);
     if read {
         return Ok(Reply {
-            text: Some(crate::ocr::read(&img, false)?),
+            text: Some(crate::ocr::read(img, false)?),
             ..Reply::ok()
         });
     }
     let marks: Vec<Mark> = sel
         .marks
         .iter()
-        .map(|m| m.in_shot(&sel.rect, frame.scale))
+        .map(|m| m.in_shot(&sel.rect, scale))
         .collect();
     let ink = lineside_core::colour::parse(&pen).unwrap_or(lineside_core::mark::INK);
-    lineside_core::mark::paint(&mut img, &marks, ink, frame.scale);
+    lineside_core::mark::paint(&mut img, &marks, ink, scale);
     let pair = (how == How::Retake).then(|| last.map(|l| l.shot)).flatten();
     let shot = keep(d, &desk, &sel, &img, marks, answer, pair)?;
     Ok(Reply {
@@ -637,7 +650,7 @@ fn keep(
         previous
     };
     let thumb = frame::thumbnail(img, frame::THUMB.0, frame::THUMB.1);
-    if let Err(e) = frame::save_png(&thumb, &frame::thumb_path(shot.id)) {
+    if let Err(e) = frame::save_cached_png(&thumb, &frame::thumb_path(shot.id)) {
         eprintln!("lineside: thumbnail: {e:#}");
     }
     if let Some(dir) = shim
@@ -725,7 +738,10 @@ fn share_line(
         share::line(&sel, &desk, &list)
             .ok_or_else(|| anyhow!("the portal does not list that window"))?
     } else {
-        let desk = capture::read_desk()?;
+        let desk = Desk {
+            monitors: capture::read_monitors()?,
+            windows: vec![],
+        };
         share::default_monitor(&desk, &want).ok_or_else(|| anyhow!("no monitor to share"))?
     };
     if remember > 0 {
@@ -993,9 +1009,14 @@ fn pin(d: &Shared, id: Option<u64>, session: Option<Session>) -> Result<Reply> {
     if !shot.path_buf().exists() {
         return Err(anyhow!("#{} is gone from {}", shot.id, shot.path));
     }
-    let monitor = capture::read_desk()
-        .ok()
-        .and_then(|desk| desk.focused_monitor().map(|m| m.name.clone()));
+    let monitor = capture::read_monitors().ok().and_then(|monitors| {
+        Desk {
+            monitors,
+            windows: vec![],
+        }
+        .focused_monitor()
+        .map(|m| m.name.clone())
+    });
     let mut st = d.lock();
     if session.is_some() {
         st.session = session;
@@ -1085,25 +1106,47 @@ fn tidy_daily(d: Shared) {
 }
 
 fn open(d: &Shared, ev: Event, session: Option<Session>) {
-    {
+    let should_sync = {
         let mut st = d.lock();
         if session.is_some() {
             st.session = session;
         }
         st.fresh_until = 0;
+        let closing = matches!(ev, Event::Toggle { .. }) && st.drawer_open;
         to_board(d, &mut st, ev);
         refresh(d, &mut st);
-    }
-    let d = d.clone();
-    std::thread::spawn(move || {
-        let mut st = d.lock();
-        let dir = st.cfg.shots.path();
-        if let Ok((added, gone)) = st.store.sync(&dir)
-            && added + gone > 0
-        {
-            refresh(&d, &mut st);
+        let due = st.last_sync.is_none_or(|t| t.elapsed() >= SYNC_DEBOUNCE);
+        if !closing && !st.syncing && due {
+            st.syncing = true;
+            true
+        } else {
+            false
         }
-    });
+    };
+    if should_sync {
+        let d = d.clone();
+        std::thread::spawn(move || {
+            let (dir, rows) = {
+                let st = d.lock();
+                (st.cfg.shots.path(), st.store.paths())
+            };
+            if let Ok(rows) = rows {
+                let plan = lineside_core::store::scan_sync(rows, &dir);
+                let mut st = d.lock();
+                st.syncing = false;
+                st.last_sync = Some(Instant::now());
+                if let Ok((added, gone)) = st.store.apply_sync(&plan)
+                    && added + gone > 0
+                {
+                    refresh(&d, &mut st);
+                }
+            } else {
+                let mut st = d.lock();
+                st.syncing = false;
+                st.last_sync = Some(Instant::now());
+            }
+        });
+    }
 }
 
 /// Sleeps until the lamp's frost ends or the day turns, and redraws.
@@ -1154,7 +1197,7 @@ fn read_texts(d: Shared) {
             continue;
         };
         let text = match frame::load_png(std::path::Path::new(&path)) {
-            Ok(img) => match crate::ocr::read(&img, true) {
+            Ok(img) => match crate::ocr::read(img, true) {
                 Ok(t) => t,
                 Err(e) if crate::ocr::missing(&e) => {
                     eprintln!("lineside: not reading text in shots: {e:#}");
@@ -1237,6 +1280,8 @@ pub fn run() -> Result<i32> {
             drawer_open: false,
             share: Memory::default(),
             last_region: load_last_region(),
+            last_sync: Some(Instant::now()),
+            syncing: false,
         }),
         cv: Condvar::new(),
         reader: Condvar::new(),

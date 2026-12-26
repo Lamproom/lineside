@@ -68,16 +68,31 @@ fn run(errors: &Errors, what: &str, mut cmd: std::process::Command, input: Optio
 }
 
 pub fn copy_image(errors: &Errors, path: &Path) {
-    match std::fs::read(path) {
-        Ok(data) => {
-            let mut cmd = std::process::Command::new("wl-copy");
-            cmd.args(["--type", "image/png"]);
-            run(errors, "wl-copy", cmd, Some(data));
+    let errors = errors.clone();
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = errors.send_blocking(format!("{}: {e}", path.display()));
+                return;
+            }
+        };
+        let res = std::process::Command::new("wl-copy")
+            .args(["--type", "image/png"])
+            .stdin(file)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let error = match res {
+            Ok(s) if s.success() => None,
+            Ok(s) => Some(format!("wl-copy failed ({s})")),
+            Err(e) => Some(format!("cannot run wl-copy: {e}")),
+        };
+        if let Some(e) = error {
+            let _ = errors.send_blocking(e);
         }
-        Err(e) => {
-            let _ = errors.send_blocking(format!("{}: {e}", path.display()));
-        }
-    }
+    });
 }
 
 pub fn copy_text(errors: &Errors, text: &str) {

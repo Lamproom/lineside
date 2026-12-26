@@ -15,6 +15,15 @@ pub struct Store {
     /// The index has the `text` column (a daemon from before 0.5 never
     /// added it; the CLI may be newer).
     has_text: bool,
+    /// The index has the FTS5 `shots_fts` trigram table.
+    has_fts: bool,
+}
+
+/// Filesystem diff computed without holding the database lock.
+#[derive(Debug, Default)]
+pub struct SyncPlan {
+    gone: Vec<u64>,
+    found: Vec<(u64, String, u32, u32)>,
 }
 
 /// Which shots a listing wants, newest first.
@@ -62,6 +71,42 @@ fn has_column(conn: &Connection, name: &str) -> Result<bool> {
         |r| r.get(0),
     )?;
     Ok(n > 0)
+}
+
+fn has_table(conn: &Connection, name: &str) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![name],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+const FTS_SCHEMA: &str = "
+CREATE VIRTUAL TABLE IF NOT EXISTS shots_fts USING fts5(
+    title,
+    app,
+    text,
+    content='shots',
+    content_rowid='id',
+    tokenize='trigram'
+);
+CREATE TRIGGER IF NOT EXISTS shots_ai AFTER INSERT ON shots BEGIN
+    INSERT INTO shots_fts(rowid, title, app, text) VALUES (new.id, new.title, new.app, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS shots_ad AFTER DELETE ON shots BEGIN
+    INSERT INTO shots_fts(shots_fts, rowid, title, app, text) VALUES ('delete', old.id, old.title, old.app, old.text);
+END;
+CREATE TRIGGER IF NOT EXISTS shots_au AFTER UPDATE OF title, app, text ON shots BEGIN
+    INSERT INTO shots_fts(shots_fts, rowid, title, app, text) VALUES ('delete', old.id, old.title, old.app, old.text);
+    INSERT INTO shots_fts(rowid, title, app, text) VALUES (new.id, new.title, new.app, new.text);
+END;
+";
+
+/// Quotes a search term as an FTS5 literal phrase so punctuation and words
+/// like `AND`/`OR`/`NOT` are searched as plain text.
+fn fts_phrase(word: &str) -> String {
+    format!("\"{}\"", word.replace('"', "\"\""))
 }
 
 /// `%word%` for LIKE, with LIKE's own characters taken literally.
@@ -125,10 +170,21 @@ impl Store {
         if !has_column(&conn, "keep")? {
             conn.execute_batch("ALTER TABLE shots ADD COLUMN keep INTEGER NOT NULL DEFAULT 0")?;
         }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS shots_unread ON shots(at DESC, id DESC) WHERE text IS NULL;",
+        )?;
+        let tx = conn.unchecked_transaction()?;
+        let had_fts = has_table(&tx, "shots_fts")?;
+        tx.execute_batch(FTS_SCHEMA)?;
+        if !had_fts {
+            tx.execute_batch("INSERT INTO shots_fts(shots_fts) VALUES ('rebuild');")?;
+        }
+        tx.commit()?;
         Ok(Store {
             conn,
             columns: format!("{COLUMNS}, marks, pair, keep"),
             has_text: true,
+            has_fts: true,
         })
     }
 
@@ -157,10 +213,12 @@ impl Store {
             "0"
         };
         let has_text = has_column(&conn, "text")?;
+        let has_fts = has_table(&conn, "shots_fts")?;
         Ok(Some(Store {
             conn,
             columns: format!("{COLUMNS}, {marks}, {pair}, {keep}"),
             has_text,
+            has_fts,
         }))
     }
 
@@ -230,7 +288,21 @@ impl Store {
         } else {
             ""
         };
+        let mut fts_terms: Vec<String> = vec![];
+        let mut like_terms: Vec<&str> = vec![];
         for word in q.text.iter().flat_map(|t| t.split_whitespace()) {
+            // FTS5 trigram only indexes 3+ char substrings; shorter terms fall back to LIKE.
+            if self.has_fts && word.chars().count() >= 3 {
+                fts_terms.push(fts_phrase(word));
+            } else {
+                like_terms.push(word);
+            }
+        }
+        if !fts_terms.is_empty() {
+            sql.push_str(" AND id IN (SELECT rowid FROM shots_fts WHERE shots_fts MATCH ?)");
+            args.push(fts_terms.join(" ").into());
+        }
+        for word in like_terms {
             sql.push_str(&format!(
                 " AND ({text}lower(title) LIKE ? ESCAPE '\\' OR lower(app) LIKE ? ESCAPE '\\')"
             ));
@@ -340,57 +412,88 @@ impl Store {
             .query_row("SELECT count(*) FROM shots", [], |r| r.get::<_, i64>(0))? as u64)
     }
 
+    /// Snapshot of `(id, path)` pairs currently in the index, for running
+    /// [`scan_sync`] without holding the database lock.
+    pub fn paths(&self) -> Result<Vec<(u64, String)>> {
+        let mut st = self.conn.prepare("SELECT id, path FROM shots")?;
+        let rows = st.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Applies a [`SyncPlan`] in a single transaction, using `INSERT OR IGNORE`
+    /// so shots recorded while the folder was walked stay intact.
+    pub fn apply_sync(&self, plan: &SyncPlan) -> Result<(usize, usize)> {
+        if plan.gone.is_empty() && plan.found.is_empty() {
+            return Ok((0, 0));
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut gone = 0usize;
+        if !plan.gone.is_empty() {
+            let mut del = tx.prepare("DELETE FROM shots WHERE id = ?1")?;
+            for id in &plan.gone {
+                gone += del.execute(params![*id as i64])?;
+            }
+        }
+        let mut added = 0usize;
+        if !plan.found.is_empty() {
+            let mut ins = tx.prepare(
+                "INSERT OR IGNORE INTO shots (path, at, width, height, mode, app, title, workspace, monitor, cwd, repo, git_commit, windows, asked, marks, pair)
+                 VALUES (?1, ?2, ?3, ?4, 'file', '', '', '', '', NULL, NULL, NULL, '[]', NULL, '[]', NULL)",
+            )?;
+            for (at, path, width, height) in &plan.found {
+                added += ins.execute(params![path, *at as i64, *width, *height])?;
+            }
+        }
+        tx.commit()?;
+        Ok((added, gone))
+    }
+
     /// Brings the index up to date with the folder: PNGs nobody recorded
     /// join it (oldest first, so numbers follow time), and rows whose file
     /// is gone leave. Returns how many joined and left.
     pub fn sync(&self, dir: &Path) -> Result<(usize, usize)> {
-        let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut gone: Vec<i64> = vec![];
-        {
-            let mut st = self.conn.prepare("SELECT id, path FROM shots")?;
-            let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-            for r in rows {
-                let (id, path) = r?;
-                if Path::new(&path).exists() {
-                    known.insert(path);
-                } else {
-                    gone.push(id);
-                }
-            }
-        }
-        for id in &gone {
-            self.conn
-                .execute("DELETE FROM shots WHERE id = ?1", params![id])?;
-        }
-        let mut found: Vec<(u64, PathBuf)> = vec![];
-        walk(dir, 0, &mut |p| {
-            let s = p.display().to_string();
-            if !known.contains(&s) {
-                let at = std::fs::metadata(p)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                found.push((at, p.to_path_buf()));
-            }
-        });
-        found.sort();
-        let tx = self.conn.unchecked_transaction()?;
-        for (at, p) in &found {
-            let (width, height) = crate::frame::png_size(p).unwrap_or((0, 0));
-            self.insert(&Shot {
-                path: p.display().to_string(),
-                at: *at,
-                width,
-                height,
-                mode: "file".into(),
-                ..Default::default()
-            })?;
-        }
-        tx.commit()?;
-        Ok((found.len(), gone.len()))
+        let rows = self.paths()?;
+        let plan = scan_sync(rows, dir);
+        self.apply_sync(&plan)
     }
+}
+
+/// Walks `dir` and checks existing rows without touching SQLite.
+pub fn scan_sync(rows: Vec<(u64, String)>, dir: &Path) -> SyncPlan {
+    let mut known: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(rows.len());
+    let mut gone: Vec<u64> = vec![];
+    for (id, path) in rows {
+        if Path::new(&path).exists() {
+            known.insert(path);
+        } else {
+            gone.push(id);
+        }
+    }
+    let mut raw: Vec<(u64, PathBuf)> = vec![];
+    walk(dir, 0, &mut |p| {
+        let s = p.display().to_string();
+        if !known.contains(&s) {
+            let at = std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            raw.push((at, p.to_path_buf()));
+        }
+    });
+    raw.sort();
+    let found = raw
+        .into_iter()
+        .map(|(at, p)| {
+            let (width, height) = crate::frame::png_size(&p).unwrap_or((0, 0));
+            (at, p.display().to_string(), width, height)
+        })
+        .collect();
+    SyncPlan { gone, found }
 }
 
 /// Every `.png` under `dir`, four folders deep at most, skipping hidden
@@ -645,6 +748,148 @@ mod tests {
         std::fs::remove_file(shots.join("swappy-1.png")).unwrap();
         assert_eq!(s.sync(&shots).unwrap(), (0, 1));
         assert_eq!(s.count().unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn fts5_trigram_migrates_tracks_changes_and_matches_like() {
+        let d = tmp("fts");
+        let db = d.join("shelf.db");
+        // Seed a pre-FTS5 database with rows already present.
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch("ALTER TABLE shots ADD COLUMN text TEXT")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO shots (path, at, app, title, text) VALUES ('/1.png', 1000, 'kitty', 'make test', 'ok 100% passed')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO shots (path, at, app, title, text) VALUES ('/2.png', 2000, 'Slack', 'general', 'hello \"world\" NOT error')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO shots (path, at, app, title, text) VALUES ('/3.png', 3000, 'firefox', 'ab cd', 'hi')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let s = Store::open(&db).unwrap();
+        let find = |text: &str| -> Vec<u64> {
+            s.query(&Query {
+                text: Some(text.into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap()
+            .iter()
+            .map(|x| x.id)
+            .collect()
+        };
+        let like_find = |text: &str| -> Vec<u64> {
+            let plain = Store {
+                conn: Connection::open(&db).unwrap(),
+                columns: s.columns.clone(),
+                has_text: true,
+                has_fts: false,
+            };
+            plain
+                .query(&Query {
+                    text: Some(text.into()),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .unwrap()
+                .iter()
+                .map(|x| x.id)
+                .collect()
+        };
+        for q in [
+            "passed",
+            "PASSED make",
+            "100%",
+            "1_0",
+            "\"world\"",
+            "NOT",
+            "ab",
+            "hi",
+            "ok passed",
+            "kitty",
+            "slack general",
+            "zzz",
+        ] {
+            assert_eq!(find(q), like_find(q), "parity mismatch for {q:?}");
+        }
+        // Triggers keep FTS5 aligned on insert, update, and delete.
+        let id4 = s
+            .insert(&Shot {
+                path: "/4.png".into(),
+                at: 4000,
+                app: "godot".into(),
+                title: "editor".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(find("godot"), vec![id4]);
+        s.set_text(id4, "shader compile failed").unwrap();
+        assert_eq!(find("shader"), vec![id4]);
+        s.set_text(id4, "all green").unwrap();
+        assert!(find("shader").is_empty());
+        assert_eq!(find("green"), vec![id4]);
+        s.remove(id4).unwrap();
+        assert!(find("green").is_empty());
+        assert!(find("godot").is_empty());
+        // Partial index exists on unread rows.
+        let idx: i64 = s
+            .conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'shots_unread'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn split_sync_ignores_concurrent_inserts_and_deletes_missing() {
+        let d = tmp("split-sync");
+        let shots = d.join("shots");
+        std::fs::create_dir_all(&shots).unwrap();
+        let img = crate::frame::Image {
+            width: 2,
+            height: 2,
+            rgb: vec![1; 12],
+        };
+        let keep = shots.join("keep.png");
+        let race = shots.join("race.png");
+        let gone = shots.join("gone.png");
+        crate::frame::save_png(&img, &keep).unwrap();
+        crate::frame::save_png(&img, &gone).unwrap();
+        let s = Store::open(&d.join("shelf.db")).unwrap();
+        assert_eq!(s.sync(&shots).unwrap(), (2, 0));
+
+        // Simulate a file vanishing and another arriving before apply_sync.
+        std::fs::remove_file(&gone).unwrap();
+        crate::frame::save_png(&img, &race).unwrap();
+        let plan = scan_sync(s.paths().unwrap(), &shots);
+        // The daemon inserts `race.png` with rich metadata concurrently.
+        let race_id = s
+            .insert(&Shot {
+                path: race.display().to_string(),
+                at: 9999,
+                app: "kitty".into(),
+                mode: "region".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(s.apply_sync(&plan).unwrap(), (0, 1));
+        assert_eq!(s.get(race_id).unwrap().unwrap().app, "kitty");
+        assert_eq!(s.count().unwrap(), 2);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

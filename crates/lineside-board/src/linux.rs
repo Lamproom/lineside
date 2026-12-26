@@ -67,7 +67,18 @@ pub fn main() -> glib::ExitCode {
         }
         // One drawer open at a time across the apps: another app's drawer
         // opening closes this one.
-        let drawers = boot::join_drawers("lineside", &tx, || Msg::OtherDrawerOpened);
+        let drawers = boot::join_drawers_when("lineside", board.drawer.open_flag(), &tx, || {
+            Msg::OtherDrawerOpened
+        });
+        {
+            let picker = board.picker.clone();
+            let pins = board.pins.clone();
+            board
+                .drawer
+                .enable_idle_exit(app, std::time::Duration::from_secs(600), move || {
+                    !picker.is_open() && !pins.has_any()
+                });
+        }
         boot::on_terminate({
             let (drawer, picker, app) = (board.drawer.clone(), board.picker.clone(), app.clone());
             move || {

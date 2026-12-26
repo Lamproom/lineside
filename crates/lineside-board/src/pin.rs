@@ -185,6 +185,10 @@ impl Pins {
         win.destroy();
     }
 
+    pub fn has_any(&self) -> bool {
+        !self.pins.borrow().is_empty()
+    }
+
     /// Unpins everything: the daemon is going away.
     pub fn close_all(&self) {
         for p in self.pins.borrow_mut().drain(..) {

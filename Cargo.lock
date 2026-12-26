@@ -34,8 +34,8 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "bar-anchor"
-version = "0.7.1"
-source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.7.1#3091302118c959c998f1eac5ea52f66b6f48efc4"
+version = "0.8.0"
+source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.8.0#506e7e287c14120a561c941ae66a3c97b90834cf"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "lineside"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "bar-anchor",
@@ -663,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "lineside-board"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-channel",
  "bar-anchor",
@@ -675,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "lineside-core"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "bar-anchor",

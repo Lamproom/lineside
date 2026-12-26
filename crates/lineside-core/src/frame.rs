@@ -3,7 +3,7 @@
 
 use crate::geom::Rect;
 use anyhow::{Context, Result, anyhow, bail};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// An 8-bit RGB picture.
@@ -89,14 +89,162 @@ pub fn read_ppm(bytes: &[u8]) -> Result<Image> {
     })
 }
 
+/// Reads a binary PPM header (`P6`, 8 bits) from a reader without loading
+/// pixel bytes, returning `(width, height, pixel_offset)`.
+fn read_ppm_header(r: &mut impl Read) -> Result<(u32, u32, u64)> {
+    let mut br = BufReader::with_capacity(256, r);
+    let mut pos: u64 = 0;
+    let mut next = || -> Result<Option<u8>> {
+        let buf = br.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        let b = buf[0];
+        br.consume(1);
+        pos += 1;
+        Ok(Some(b))
+    };
+    let b0 = next()?;
+    let b1 = next()?;
+    if (b0, b1) != (Some(b'P'), Some(b'6')) {
+        bail!("not a binary PPM");
+    }
+    let mut fields: Vec<u32> = vec![];
+    let mut digits = Vec::with_capacity(16);
+    while fields.len() < 3 {
+        let c = next()?.ok_or_else(|| anyhow!("PPM header ends early"))?;
+        if c == b'#' {
+            while let Some(ch) = next()? {
+                if ch == b'\n' {
+                    break;
+                }
+            }
+        } else if c.is_ascii_digit() {
+            digits.clear();
+            digits.push(c);
+            loop {
+                let d = next()?.ok_or_else(|| anyhow!("PPM header ends early"))?;
+                if d.is_ascii_digit() {
+                    digits.push(d);
+                } else {
+                    break;
+                }
+            }
+            fields.push(std::str::from_utf8(&digits)?.parse()?);
+        } else if !c.is_ascii_whitespace() {
+            bail!("bad PPM header");
+        }
+    }
+    if fields[2] != 255 {
+        bail!("PPM with {} levels; only 8 bits are read", fields[2]);
+    }
+    // The single whitespace byte after maxval was already consumed by the digit loop.
+    Ok((fields[0], fields[1], pos))
+}
+
+fn frame_scale(width: u32, bounds: Rect) -> f64 {
+    if bounds.w > 0 {
+        width as f64 / bounds.w as f64
+    } else {
+        1.0
+    }
+}
+
+fn rect_to_pixels(width: u32, height: u32, origin: (i32, i32), scale: f64, r: &Rect) -> Rect {
+    let x0 = ((r.x - origin.0) as f64 * scale).round() as i32;
+    let y0 = ((r.y - origin.1) as f64 * scale).round() as i32;
+    let x1 = ((r.right() - origin.0) as f64 * scale).round() as i32;
+    let y1 = ((r.bottom() - origin.1) as f64 * scale).round() as i32;
+    Rect::new(x0, y0, x1 - x0, y1 - y0).intersect(&Rect::new(0, 0, width as i32, height as i32))
+}
+
+/// Crops a layout rectangle straight from a binary PPM file, seeking only to
+/// the needed rows. Returns the cropped image and the frame's scale.
+pub fn crop_ppm_file(path: &Path, bounds: Rect, r: &Rect) -> Result<(Image, f64)> {
+    let mut f = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let file_len = f.metadata()?.len();
+    let (width, height, at) = read_ppm_header(&mut f)?;
+    let pixel_len = (width as u64)
+        .checked_mul(height as u64)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| anyhow!("PPM too large"))?;
+    let end = at
+        .checked_add(pixel_len)
+        .ok_or_else(|| anyhow!("PPM too large"))?;
+    if file_len < end {
+        bail!(
+            "PPM has {} bytes of pixels, not {pixel_len}",
+            file_len.saturating_sub(at)
+        );
+    }
+    let scale = frame_scale(width, bounds);
+    let p = rect_to_pixels(width, height, (bounds.x, bounds.y), scale, r);
+    if p.is_empty() {
+        bail!("the selection is outside the captured screen");
+    }
+    let stride = width as u64 * 3;
+    let row_bytes = p.w as usize * 3;
+    let mut rgb = vec![0u8; row_bytes * p.h as usize];
+    if p.w as u32 == width {
+        f.seek(SeekFrom::Start(at + p.y as u64 * stride))?;
+        f.read_exact(&mut rgb)?;
+    } else {
+        for i in 0..p.h as usize {
+            let off = at + (p.y as u64 + i as u64) * stride + p.x as u64 * 3;
+            f.seek(SeekFrom::Start(off))?;
+            f.read_exact(&mut rgb[i * row_bytes..(i + 1) * row_bytes])?;
+        }
+    }
+    Ok((
+        Image {
+            width: p.w as u32,
+            height: p.h as u32,
+            rgb,
+        },
+        scale,
+    ))
+}
+
+/// Reads the colour of a single layout point straight from a binary PPM file.
+pub fn colour_ppm_file(path: &Path, bounds: Rect, x: i32, y: i32) -> Result<Option<(u8, u8, u8)>> {
+    let mut f = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let file_len = f.metadata()?.len();
+    let (width, height, at) = read_ppm_header(&mut f)?;
+    let pixel_len = (width as u64)
+        .checked_mul(height as u64)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| anyhow!("PPM too large"))?;
+    let end = at
+        .checked_add(pixel_len)
+        .ok_or_else(|| anyhow!("PPM too large"))?;
+    if file_len < end {
+        bail!(
+            "PPM has {} bytes of pixels, not {pixel_len}",
+            file_len.saturating_sub(at)
+        );
+    }
+    let scale = frame_scale(width, bounds);
+    let p = rect_to_pixels(
+        width,
+        height,
+        (bounds.x, bounds.y),
+        scale,
+        &Rect::new(x, y, 1, 1),
+    );
+    if p.is_empty() {
+        return Ok(None);
+    }
+    let off = at + (p.y as u64 * width as u64 + p.x as u64) * 3;
+    f.seek(SeekFrom::Start(off))?;
+    let mut px = [0u8; 3];
+    f.read_exact(&mut px)?;
+    Ok(Some((px[0], px[1], px[2])))
+}
+
 impl Frame {
     /// The frame for a desk whose layout spans `bounds`.
     pub fn new(image: Image, bounds: Rect) -> Frame {
-        let scale = if bounds.w > 0 {
-            image.width as f64 / bounds.w as f64
-        } else {
-            1.0
-        };
+        let scale = frame_scale(image.width, bounds);
         Frame {
             image,
             origin: (bounds.x, bounds.y),
@@ -106,17 +254,13 @@ impl Frame {
 
     /// A layout rectangle in this frame's pixels, cut to the frame.
     pub fn to_pixels(&self, r: &Rect) -> Rect {
-        let s = self.scale;
-        let x0 = ((r.x - self.origin.0) as f64 * s).round() as i32;
-        let y0 = ((r.y - self.origin.1) as f64 * s).round() as i32;
-        let x1 = ((r.right() - self.origin.0) as f64 * s).round() as i32;
-        let y1 = ((r.bottom() - self.origin.1) as f64 * s).round() as i32;
-        Rect::new(x0, y0, x1 - x0, y1 - y0).intersect(&Rect::new(
-            0,
-            0,
-            self.image.width as i32,
-            self.image.height as i32,
-        ))
+        rect_to_pixels(
+            self.image.width,
+            self.image.height,
+            self.origin,
+            self.scale,
+            r,
+        )
     }
 
     pub fn crop(&self, r: &Rect) -> Result<Image> {
@@ -147,20 +291,22 @@ impl Frame {
     }
 }
 
-pub fn encode_png(img: &Image, out: impl Write) -> Result<()> {
+fn encode_png_with(img: &Image, out: impl Write, compression: png::Compression) -> Result<()> {
     let mut enc = png::Encoder::new(out, img.width, img.height);
     enc.set_color(png::ColorType::Rgb);
     enc.set_depth(png::BitDepth::Eight);
-    enc.set_compression(png::Compression::Balanced);
+    enc.set_compression(compression);
     let mut w = enc.write_header()?;
     w.write_image_data(&img.rgb)?;
     w.finish()?;
     Ok(())
 }
 
-/// Writes a PNG beside `path` and moves it into place, so a reader never
-/// sees half a file.
-pub fn save_png(img: &Image, path: &Path) -> Result<()> {
+pub fn encode_png(img: &Image, out: impl Write) -> Result<()> {
+    encode_png_with(img, out, png::Compression::Balanced)
+}
+
+fn save_png_with(img: &Image, path: &Path, compression: png::Compression) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -168,10 +314,21 @@ pub fn save_png(img: &Image, path: &Path) -> Result<()> {
     {
         let f =
             std::fs::File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
-        encode_png(img, std::io::BufWriter::new(f))?;
+        encode_png_with(img, std::io::BufWriter::new(f), compression)?;
     }
     std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
+}
+
+/// Writes a PNG beside `path` and moves it into place, so a reader never
+/// sees half a file.
+pub fn save_png(img: &Image, path: &Path) -> Result<()> {
+    save_png_with(img, path, png::Compression::Balanced)
+}
+
+/// Writes a cached PNG (thumbnail or pair) with fast compression.
+pub fn save_cached_png(img: &Image, path: &Path) -> Result<()> {
+    save_png_with(img, path, png::Compression::Fast)
 }
 
 /// Reads a PNG as RGB, dropping alpha over black: enough for thumbnails of
@@ -186,10 +343,13 @@ pub fn load_png(path: &Path) -> Result<Image> {
         .ok_or_else(|| anyhow!("{} is too large", path.display()))?;
     let mut buf = vec![0; size];
     let info = reader.next_frame(&mut buf)?;
-    let buf = &buf[..info.buffer_size()];
+    let len = info.buffer_size();
     let rgb = match info.color_type {
-        png::ColorType::Rgb => buf.to_vec(),
-        png::ColorType::Rgba => buf
+        png::ColorType::Rgb => {
+            buf.truncate(len);
+            buf
+        }
+        png::ColorType::Rgba => buf[..len]
             .as_chunks::<4>()
             .0
             .iter()
@@ -198,8 +358,8 @@ pub fn load_png(path: &Path) -> Result<Image> {
                 [0, 1, 2].map(|i| (p[i] as u16 * a / 255) as u8)
             })
             .collect(),
-        png::ColorType::Grayscale => buf.iter().flat_map(|g| [*g, *g, *g]).collect(),
-        png::ColorType::GrayscaleAlpha => buf
+        png::ColorType::Grayscale => buf[..len].iter().flat_map(|g| [*g, *g, *g]).collect(),
+        png::ColorType::GrayscaleAlpha => buf[..len]
             .as_chunks::<2>()
             .0
             .iter()
@@ -301,7 +461,7 @@ pub fn ensure_pair(before: (u64, &Path), after: (u64, &Path)) -> Result<std::pat
         return Ok(out);
     }
     let joined = side_by_side(&load_png(before.1)?, &load_png(after.1)?);
-    save_png(&joined, &out)?;
+    save_cached_png(&joined, &out)?;
     Ok(out)
 }
 
@@ -316,7 +476,7 @@ pub fn ensure_thumb(id: u64, shot: &Path) -> Result<std::path::PathBuf> {
         return Ok(out);
     }
     let img = load_png(shot)?;
-    save_png(&thumbnail(&img, THUMB.0, THUMB.1), &out)?;
+    save_cached_png(&thumbnail(&img, THUMB.0, THUMB.1), &out)?;
     Ok(out)
 }
 
@@ -400,6 +560,48 @@ mod tests {
     }
 
     #[test]
+    fn seeking_ppm_crop_and_colour_match_in_memory() {
+        let dir = std::env::temp_dir().join(format!("lineside-ppm-seek-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("desk.ppm");
+        std::fs::write(&path, ppm(40, 20)).unwrap();
+
+        for bounds in [Rect::new(-10, 0, 40, 20), Rect::new(0, 0, 20, 10)] {
+            let bytes = std::fs::read(&path).unwrap();
+            let full = Frame::new(read_ppm(&bytes).unwrap(), bounds);
+            for rect in [
+                Rect::new(bounds.x, bounds.y, bounds.w, 4),
+                Rect::new(bounds.x + 2, bounds.y + 3, 7, 5),
+                Rect::new(bounds.x + bounds.w - 3, bounds.y + bounds.h - 2, 10, 10),
+            ] {
+                let (cropped, scale) = crop_ppm_file(&path, bounds, &rect).unwrap();
+                assert_eq!(scale, full.scale);
+                assert_eq!(cropped, full.crop(&rect).unwrap());
+            }
+            assert!(crop_ppm_file(&path, bounds, &Rect::new(100, 100, 5, 5)).is_err());
+            assert_eq!(
+                colour_ppm_file(&path, bounds, bounds.x + 3, bounds.y + 2).unwrap(),
+                full.colour(bounds.x + 3, bounds.y + 2)
+            );
+            assert_eq!(
+                colour_ppm_file(&path, bounds, bounds.x - 1, bounds.y).unwrap(),
+                None
+            );
+        }
+
+        let short = dir.join("short.ppm");
+        std::fs::write(&short, &ppm(10, 10)[..40]).unwrap();
+        assert!(crop_ppm_file(&short, Rect::new(0, 0, 10, 10), &Rect::new(0, 0, 2, 2)).is_err());
+        assert!(colour_ppm_file(&short, Rect::new(0, 0, 10, 10), 0, 0).is_err());
+
+        let bad = dir.join("bad.ppm");
+        std::fs::write(&bad, b"P3\n1 1\n255\n").unwrap();
+        assert!(crop_ppm_file(&bad, Rect::new(0, 0, 1, 1), &Rect::new(0, 0, 1, 1)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn png_round_trip_and_thumbnail() {
         let dir = std::env::temp_dir().join(format!("lineside-png-{}", std::process::id()));
         let img = read_ppm(&ppm(64, 32)).unwrap();
@@ -407,6 +609,24 @@ mod tests {
         save_png(&img, &path).unwrap();
         assert_eq!(png_size(&path), Some((64, 32)));
         assert_eq!(load_png(&path).unwrap(), img);
+        let cached = dir.join("a/b/cached.png");
+        save_cached_png(&img, &cached).unwrap();
+        assert_eq!(load_png(&cached).unwrap(), img);
+        // Zero-copy RGB branch matches RGBA/Grayscale conversion paths.
+        let rgba_path = dir.join("a/b/rgba.png");
+        {
+            let f = std::fs::File::create(&rgba_path).unwrap();
+            let mut enc = png::Encoder::new(f, 2, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[200, 100, 50, 255, 255, 0, 0, 0])
+                .unwrap();
+            w.finish().unwrap();
+        }
+        let rgba = load_png(&rgba_path).unwrap();
+        assert_eq!(rgba.pixel(0, 0), Some((200, 100, 50)));
+        assert_eq!(rgba.pixel(1, 0), Some((0, 0, 0)));
         let t = thumbnail(&img, 16, 16);
         assert_eq!((t.width, t.height), (16, 8));
         let same = thumbnail(&img, 640, 640);

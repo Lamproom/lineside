@@ -783,12 +783,10 @@ fn restart() -> Result<i32> {
 /// Starts the daemon in the background when it is not running. One whose
 /// binary an upgrade replaced is swapped for the new one first.
 fn ensure_daemon() -> Result<()> {
-    if lineside_core::transport::daemon_alive() {
-        let stale = lineside_core::protocol::request_within(&Request::Ping, Duration::from_secs(1))
-            .is_ok_and(|r| r.stale);
-        if !stale || !stop_daemon() {
-            return Ok(());
-        }
+    if let Ok(r) = lineside_core::protocol::request_within(&Request::Ping, Duration::from_secs(1))
+        && (!r.stale || !stop_daemon())
+    {
+        return Ok(());
     }
     start_daemon()
 }

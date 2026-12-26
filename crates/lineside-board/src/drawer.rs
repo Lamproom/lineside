@@ -25,9 +25,42 @@ use lineside_core::pick::Mode;
 use lineside_core::protocol::{Event, Request};
 use lineside_core::time;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::SystemTime;
+
+/// Decoded thumbnail pixels passed from the worker thread to the GTK thread.
+pub struct ThumbPixels {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+enum DbJob {
+    Shelf {
+        kept: u64,
+    },
+    Search {
+        query: String,
+    },
+    BeforeThumb {
+        epoch: u64,
+        id: u64,
+    },
+    Pair {
+        after: u64,
+        after_path: PathBuf,
+        before: u64,
+    },
+}
+
+struct ThumbJob {
+    epoch: u64,
+    id: u64,
+    path: PathBuf,
+    ensure: bool,
+}
 
 pub enum Msg {
     /// Another app's drawer opened: close this one.
@@ -37,10 +70,12 @@ pub enum Msg {
     ConfigChanged,
     /// A command failed; say why.
     Error(String),
-    /// A thumbnail is ready.
+    /// A thumbnail finished decoding (or failed when `pixels` is `None`).
     Thumb {
+        epoch: u64,
         id: u64,
-        path: PathBuf,
+        mtime: Option<SystemTime>,
+        pixels: Option<ThumbPixels>,
     },
     /// A before and after joined into one picture, ready to copy.
     Paired {
@@ -64,9 +99,97 @@ pub const APP_CSS: &str = include_str!("style.css");
 
 /// Most shots the Shelf view lists.
 const SHELF_ROWS: usize = 240;
+/// Number of tiles rendered per page in the drawer.
+const PAGE_SIZE: usize = 24;
+/// Maximum decoded thumbnail textures kept in memory while the drawer is open.
+const THUMB_CACHE_MAX: usize = 32;
 /// A thumbnail's size in the drawer.
 pub const THUMB_W: i32 = 200;
 pub const THUMB_H: i32 = 112;
+
+struct ThumbCache {
+    entries: VecDeque<(u64, Option<SystemTime>, gdk::MemoryTexture)>,
+}
+
+impl ThumbCache {
+    fn new() -> ThumbCache {
+        ThumbCache {
+            entries: VecDeque::with_capacity(THUMB_CACHE_MAX),
+        }
+    }
+
+    fn get_fresh(&mut self, id: u64, shot_mtime: Option<SystemTime>) -> Option<gdk::MemoryTexture> {
+        let pos = self.entries.iter().position(|(k, _, _)| *k == id)?;
+        let fresh = matches!((self.entries[pos].1, shot_mtime), (Some(t), Some(s)) if t >= s);
+        if !fresh {
+            self.entries.remove(pos);
+            return None;
+        }
+        let entry = self.entries.remove(pos)?;
+        let tex = entry.2.clone();
+        self.entries.push_back(entry);
+        Some(tex)
+    }
+
+    fn get_exact(
+        &mut self,
+        id: u64,
+        thumb_mtime: Option<SystemTime>,
+    ) -> Option<gdk::MemoryTexture> {
+        let pos = self.entries.iter().position(|(k, _, _)| *k == id)?;
+        if self.entries[pos].1 != thumb_mtime {
+            self.entries.remove(pos);
+            return None;
+        }
+        let entry = self.entries.remove(pos)?;
+        let tex = entry.2.clone();
+        self.entries.push_back(entry);
+        Some(tex)
+    }
+
+    fn put(&mut self, id: u64, mtime: Option<SystemTime>, tex: gdk::MemoryTexture) {
+        if let Some(pos) = self.entries.iter().position(|(k, _, _)| *k == id) {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= THUMB_CACHE_MAX {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((id, mtime, tex));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+fn file_mtime(p: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+fn decode_thumb_pixels(path: &std::path::Path) -> Result<ThumbPixels, String> {
+    let img = lineside_core::frame::load_png(path).map_err(|e| format!("{e:#}"))?;
+    let n = (img.width as usize)
+        .checked_mul(img.height as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "thumbnail too large".to_string())?;
+    let mut rgba = vec![255u8; n];
+    for (src, dst) in img
+        .rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+    {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+    }
+    Ok(ThumbPixels {
+        width: img.width,
+        height: img.height,
+        rgba,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -110,8 +233,7 @@ struct Tile {
 pub struct Board {
     pub drawer: Rc<Drawer>,
     pub picker: Rc<Picker>,
-    pins: Rc<Pins>,
-    tx: async_channel::Sender<Msg>,
+    pub pins: Rc<Pins>,
     errors: Errors,
     snap: RefCell<Option<Snapshot>>,
     cfg: RefCell<Config>,
@@ -131,17 +253,22 @@ pub struct Board {
     take: gtk::Button,
     scroll: gtk::ScrolledWindow,
     grid: gtk::FlowBox,
+    load_more: gtk::Button,
     footer: Footer,
 
     tiles: RefCell<Vec<Tile>>,
     selected: Cell<Option<u64>>,
-    /// What the grid was last drawn from, so a snapshot that changes
-    /// nothing shown leaves it (and its scroll) alone.
+    shown_limit: Cell<usize>,
+    /// What the grid was last drawn from (excluding pagination count), so a
+    /// snapshot that changes nothing shown leaves it (and its scroll) alone.
     rendered: RefCell<String>,
     shelf: RefCell<Vec<Shot>>,
     /// The `kept` count the shelf was read at; another means read again.
     shelf_at: Cell<Option<u64>>,
-    thumbs: std::sync::mpsc::Sender<(u64, PathBuf)>,
+    db: std::sync::mpsc::Sender<DbJob>,
+    thumbs: std::sync::mpsc::Sender<ThumbJob>,
+    thumb_cache: RefCell<ThumbCache>,
+    thumb_gen: Cell<u64>,
     queued: RefCell<HashSet<u64>>,
     /// Drawing a screenshot: no daemon, no thumbnails made.
     shooting: Cell<bool>,
@@ -162,17 +289,144 @@ impl Board {
                 }
             });
         }
-        // Thumbnails are made one at a time on a thread of their own.
-        let (ttx, trx) = std::sync::mpsc::channel::<(u64, PathBuf)>();
+        // Thumbnails are generated and decoded off the GTK thread.
+        let (ttx, trx) = std::sync::mpsc::channel::<ThumbJob>();
         {
             let tx = tx.clone();
             std::thread::spawn(move || {
-                for (id, path) in trx {
-                    match lineside_core::frame::ensure_thumb(id, &path) {
+                for job in trx {
+                    let target = if job.ensure {
+                        lineside_core::frame::ensure_thumb(job.id, &job.path)
+                    } else {
+                        Ok(job.path)
+                    };
+                    let (mtime, pixels) = match target {
                         Ok(p) => {
-                            let _ = tx.send_blocking(Msg::Thumb { id, path: p });
+                            let mtime = file_mtime(&p);
+                            match decode_thumb_pixels(&p) {
+                                Ok(px) => (mtime, Some(px)),
+                                Err(e) => {
+                                    eprintln!("lineside-board: thumbnail {}: {e}", job.id);
+                                    (None, None)
+                                }
+                            }
                         }
-                        Err(e) => eprintln!("lineside-board: thumbnail {id}: {e:#}"),
+                        Err(e) => {
+                            eprintln!("lineside-board: thumbnail {}: {e:#}", job.id);
+                            (None, None)
+                        }
+                    };
+                    let _ = tx.send_blocking(Msg::Thumb {
+                        epoch: job.epoch,
+                        id: job.id,
+                        mtime,
+                        pixels,
+                    });
+                }
+            });
+        }
+        // One persistent read-only SQLite connection on a single background thread.
+        let (dtx, drx) = std::sync::mpsc::channel::<DbJob>();
+        {
+            let tx = tx.clone();
+            let thumbs = ttx.clone();
+            std::thread::spawn(move || {
+                fn with_store<T>(
+                    db_path: &std::path::Path,
+                    store: &mut Option<lineside_core::store::Store>,
+                    f: impl Fn(&lineside_core::store::Store) -> Result<T, String>,
+                ) -> Option<Result<T, String>> {
+                    if store.is_none() {
+                        *store = lineside_core::store::Store::open_read(db_path)
+                            .ok()
+                            .flatten();
+                    }
+                    let res = f(store.as_ref()?);
+                    if res.is_err() {
+                        *store = lineside_core::store::Store::open_read(db_path)
+                            .ok()
+                            .flatten();
+                        return Some(f(store.as_ref()?));
+                    }
+                    Some(res)
+                }
+                let db_path = lineside_core::paths::db_file();
+                let mut store: Option<lineside_core::store::Store> = None;
+                for job in drx {
+                    match job {
+                        DbJob::Shelf { kept } => {
+                            let shots = with_store(&db_path, &mut store, |s| {
+                                s.query(&lineside_core::store::Query {
+                                    limit: SHELF_ROWS,
+                                    ..Default::default()
+                                })
+                                .map_err(|e| format!("{e:#}"))
+                            })
+                            .and_then(Result::ok)
+                            .unwrap_or_default();
+                            let _ = tx.send_blocking(Msg::Shelf { kept, shots });
+                        }
+                        DbJob::Search { query } => {
+                            let shots = with_store(&db_path, &mut store, |s| {
+                                s.query(&lineside_core::store::Query {
+                                    text: Some(query.clone()),
+                                    limit: SHELF_ROWS,
+                                    ..Default::default()
+                                })
+                                .map_err(|e| format!("{e:#}"))
+                            })
+                            .and_then(Result::ok)
+                            .unwrap_or_default();
+                            let _ = tx.send_blocking(Msg::Found { query, shots });
+                        }
+                        DbJob::BeforeThumb { epoch, id } => {
+                            let found = with_store(&db_path, &mut store, |s| {
+                                s.get(id).map_err(|e| format!("{e:#}"))
+                            })
+                            .and_then(Result::ok)
+                            .flatten();
+                            if let Some(s) = found {
+                                let _ = thumbs.send(ThumbJob {
+                                    epoch,
+                                    id,
+                                    path: s.path_buf(),
+                                    ensure: true,
+                                });
+                            } else {
+                                let _ = tx.send_blocking(Msg::Thumb {
+                                    epoch,
+                                    id,
+                                    mtime: None,
+                                    pixels: None,
+                                });
+                            }
+                        }
+                        DbJob::Pair {
+                            after,
+                            after_path,
+                            before,
+                        } => {
+                            let result = match with_store(&db_path, &mut store, |s| {
+                                s.get(before).map_err(|e| format!("{e:#}"))
+                            }) {
+                                None => Err("no shelf yet".to_string()),
+                                Some(Err(e)) => Err(e),
+                                Some(Ok(None)) => Err(format!("#{before}, the before, is gone")),
+                                Some(Ok(Some(b))) => {
+                                    let bp = b.path_buf();
+                                    if !bp.exists() {
+                                        Err(format!("#{before}, the before, is gone"))
+                                    } else {
+                                        lineside_core::frame::ensure_pair(
+                                            (before, &bp),
+                                            (after, &after_path),
+                                        )
+                                        .map_err(|e| format!("{e:#}"))
+                                    }
+                                }
+                            };
+                            let _ = tx.send_blocking(Msg::Paired { after, result });
+                        }
                     }
                 }
             });
@@ -227,10 +481,18 @@ impl Board {
         grid.set_column_spacing(8);
         grid.set_valign(gtk::Align::Start);
         grid.add_css_class("shots");
+        let load_more = gtk::Button::with_label("Load more");
+        load_more.set_focus_on_click(false);
+        load_more.set_halign(gtk::Align::Center);
+        load_more.set_margin_top(6);
+        load_more.set_visible(false);
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        list.append(&grid);
+        list.append(&load_more);
         let scroll = gtk::ScrolledWindow::new();
         scroll.set_hscrollbar_policy(gtk::PolicyType::Never);
         scroll.set_propagate_natural_height(true);
-        scroll.set_child(Some(&grid));
+        scroll.set_child(Some(&list));
 
         let footer = Footer::new();
         footer.set_hints(&[
@@ -280,7 +542,6 @@ impl Board {
             drawer,
             picker,
             pins,
-            tx,
             errors: etx,
             snap: RefCell::new(None),
             cfg: RefCell::new(cfg),
@@ -297,13 +558,18 @@ impl Board {
             take,
             scroll,
             grid,
+            load_more,
             footer,
             tiles: RefCell::new(vec![]),
             selected: Cell::new(None),
+            shown_limit: Cell::new(PAGE_SIZE),
             rendered: RefCell::new(String::new()),
             shelf: RefCell::new(vec![]),
             shelf_at: Cell::new(None),
+            db: dtx,
             thumbs: ttx,
+            thumb_cache: RefCell::new(ThumbCache::new()),
+            thumb_gen: Cell::new(0),
             queued: RefCell::new(HashSet::new()),
             shooting: Cell::new(!layer),
         });
@@ -347,10 +613,54 @@ impl Board {
             }
         });
         let w = Rc::downgrade(self);
+        self.load_more.connect_clicked(move |_| {
+            if let Some(b) = w.upgrade() {
+                b.show_more();
+            }
+        });
+        let w = Rc::downgrade(self);
+        self.scroll.vadjustment().connect_value_changed(move |adj| {
+            if let Some(b) = w.upgrade()
+                && b.drawer.is_open()
+                && adj.upper() > adj.page_size()
+                && adj.value() + adj.page_size() >= adj.upper() - 240.0
+            {
+                b.show_more();
+            }
+        });
+        let w = Rc::downgrade(self);
+        self.drawer.on_hidden(move || {
+            if let Some(b) = w.upgrade() {
+                b.clear_hidden();
+            }
+        });
+        let w = Rc::downgrade(self);
         keys::attach(self.drawer.window(), move |press| match w.upgrade() {
             Some(b) => b.key(press),
             None => glib::Propagation::Proceed,
         });
+    }
+
+    fn clear_hidden(&self) {
+        while let Some(c) = self.grid.first_child() {
+            self.grid.remove(&c);
+        }
+        self.tiles.borrow_mut().clear();
+        self.rendered.borrow_mut().clear();
+        self.queued.borrow_mut().clear();
+        self.thumb_cache.borrow_mut().clear();
+        self.thumb_gen.set(self.thumb_gen.get().wrapping_add(1));
+        self.load_more.set_visible(false);
+    }
+
+    fn show_more(self: &Rc<Self>) {
+        let total = self.shown().len();
+        let cur = self.shown_limit.get();
+        if cur >= total {
+            return;
+        }
+        self.shown_limit.set((cur + PAGE_SIZE).min(total));
+        self.render();
     }
 
     pub fn handle(self: &Rc<Self>, msg: Msg) {
@@ -392,16 +702,37 @@ impl Board {
                 *self.cfg.borrow_mut() = cfg;
             }
             Msg::Error(e) => self.notice.flash(&e, Tone::Error, Tone::Error.lasts()),
-            Msg::Thumb { id, path } => {
-                self.queued.borrow_mut().remove(&id);
+            Msg::Thumb {
+                epoch,
+                id,
+                mtime,
+                pixels,
+            } => {
+                if epoch == self.thumb_gen.get() {
+                    self.queued.borrow_mut().remove(&id);
+                }
+                if !self.drawer.is_open() || epoch != self.thumb_gen.get() {
+                    return;
+                }
+                let Some(px) = pixels else {
+                    return;
+                };
+                let tex = gdk::MemoryTexture::new(
+                    px.width as i32,
+                    px.height as i32,
+                    gdk::MemoryFormat::R8g8b8a8,
+                    &glib::Bytes::from_owned(px.rgba),
+                    px.width as usize * 4,
+                );
+                self.thumb_cache.borrow_mut().put(id, mtime, tex.clone());
                 for t in self.tiles.borrow().iter() {
                     if t.id == id {
-                        t.pic.set_filename(Some(&path));
+                        t.pic.set_paintable(Some(&tex));
                     }
                     if let Some((b, pic)) = &t.before
                         && *b == id
                     {
-                        pic.set_filename(Some(&path));
+                        pic.set_paintable(Some(&tex));
                     }
                 }
             }
@@ -409,7 +740,9 @@ impl Board {
                 if query == *self.query.borrow() {
                     *self.found.borrow_mut() = (query, shots);
                     self.selected.set(None);
-                    self.render();
+                    if self.drawer.is_open() {
+                        self.render();
+                    }
                 }
             }
             Msg::Paired { after, result } => match result {
@@ -426,7 +759,7 @@ impl Board {
             Msg::Shelf { kept, shots } => {
                 self.shelf_at.set(Some(kept));
                 *self.shelf.borrow_mut() = shots;
-                if self.view.get() == View::Shelf {
+                if self.view.get() == View::Shelf && self.drawer.is_open() {
                     self.rendered.borrow_mut().clear();
                     self.render();
                 }
@@ -478,17 +811,17 @@ impl Board {
 
     pub fn show(self: &Rc<Self>, anchor: Option<Anchor>) {
         let w = Rc::downgrade(self);
-        let opening = self.drawer.open(anchor, move |_| {
+        self.drawer.open(anchor, move |opening| {
             if let Some(b) = w.upgrade() {
+                if opening == Opening::Fresh {
+                    b.selected.set(None);
+                    b.scroll.vadjustment().set_value(0.0);
+                    b.shown_limit.set(PAGE_SIZE);
+                    b.rendered.borrow_mut().clear();
+                }
                 b.render();
             }
         });
-        if opening == Opening::Fresh {
-            self.selected.set(None);
-            self.scroll.vadjustment().set_value(0.0);
-            self.rendered.borrow_mut().clear();
-            self.render();
-        }
     }
 
     fn hide(self: &Rc<Self>) {
@@ -496,10 +829,14 @@ impl Board {
     }
 
     pub fn set_view(self: &Rc<Self>, v: View) {
+        let changed = self.view.get() != v;
         self.view.set(v);
         self.tabs.select(v);
-        self.selected.set(None);
-        self.scroll.vadjustment().set_value(0.0);
+        if changed {
+            self.selected.set(None);
+            self.shown_limit.set(PAGE_SIZE);
+            self.scroll.vadjustment().set_value(0.0);
+        }
         self.render();
     }
 
@@ -510,26 +847,13 @@ impl Board {
         }
         *self.query.borrow_mut() = query.clone();
         self.selected.set(None);
+        self.shown_limit.set(PAGE_SIZE);
         self.scroll.vadjustment().set_value(0.0);
         if query.is_empty() {
             self.render();
             return;
         }
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let shots =
-                match lineside_core::store::Store::open_read(&lineside_core::paths::db_file()) {
-                    Ok(Some(store)) => store
-                        .query(&lineside_core::store::Query {
-                            text: Some(query.clone()),
-                            limit: SHELF_ROWS,
-                            ..Default::default()
-                        })
-                        .unwrap_or_default(),
-                    _ => vec![],
-                };
-            let _ = tx.send_blocking(Msg::Found { query, shots });
-        });
+        let _ = self.db.send(DbJob::Search { query });
     }
 
     /// Types `words` into the search, for screenshots.
@@ -582,20 +906,7 @@ impl Board {
             return;
         }
         self.shelf_at.set(Some(kept));
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let shots =
-                match lineside_core::store::Store::open_read(&lineside_core::paths::db_file()) {
-                    Ok(Some(store)) => store
-                        .query(&lineside_core::store::Query {
-                            limit: SHELF_ROWS,
-                            ..Default::default()
-                        })
-                        .unwrap_or_default(),
-                    _ => vec![],
-                };
-            let _ = tx.send_blocking(Msg::Shelf { kept, shots });
-        });
+        let _ = self.db.send(DbJob::Shelf { kept });
     }
 
     fn render(self: &Rc<Self>) {
@@ -633,6 +944,8 @@ impl Board {
             (_, 1) => "1 shot".into(),
             (_, n) => format!("{n} shots"),
         });
+        let limit = self.shown_limit.get();
+        let visible = &shown[..shown.len().min(limit)];
         let mut sig = format!("{:?}|{}|{}|", self.view.get(), s.asks.len(), query);
         for x in &shown {
             sig.push_str(&format!(
@@ -640,12 +953,26 @@ impl Board {
                 x.id, x.at, x.asked, x.keep, x.pair
             ));
         }
-        if *self.rendered.borrow() != sig {
+        let same = *self.rendered.borrow() == sig;
+        if !same {
             *self.rendered.borrow_mut() = sig;
-            self.build_grid(&shown, !s.asks.is_empty());
+            self.build_grid(visible, !s.asks.is_empty());
+        } else {
+            let have = self.tiles.borrow().len();
+            if visible.len() > have {
+                self.append_tiles(&visible[have..], !s.asks.is_empty());
+            }
+        }
+        let remaining = shown.len().saturating_sub(visible.len());
+        if remaining > 0 {
+            self.load_more
+                .set_label(&format!("Load more ({remaining} more)"));
+            self.load_more.set_visible(true);
+        } else {
+            self.load_more.set_visible(false);
         }
         if let Some(id) = self.selected.get()
-            && !shown.iter().any(|x| x.id == id)
+            && !visible.iter().any(|x| x.id == id)
         {
             self.selected.set(None);
         }
@@ -744,8 +1071,12 @@ impl Board {
             return;
         }
         self.grid.set_min_children_per_line(2);
+        self.append_tiles(shown, asking);
+    }
+
+    fn append_tiles(self: &Rc<Self>, batch: &[Shot], asking: bool) {
         let now = self.snap.borrow().as_ref().map(|s| s.now).unwrap_or(0);
-        for s in shown {
+        for s in batch {
             let (root, pic, before) = self.tile(s, now, asking);
             let child = gtk::FlowBoxChild::new();
             child.set_focusable(false);
@@ -914,21 +1245,28 @@ impl Board {
             return;
         }
         let thumb = lineside_core::frame::thumb_path(id);
-        if thumb.exists() {
-            pic.set_filename(Some(&thumb));
+        let thumb_mtime = file_mtime(&thumb);
+        if thumb_mtime.is_some() {
+            if let Some(tex) = self.thumb_cache.borrow_mut().get_exact(id, thumb_mtime) {
+                pic.set_paintable(Some(&tex));
+                return;
+            }
+            if self.queued.borrow_mut().insert(id) {
+                let _ = self.thumbs.send(ThumbJob {
+                    epoch: self.thumb_gen.get(),
+                    id,
+                    path: thumb,
+                    ensure: false,
+                });
+            }
             return;
         }
         if self.shooting.get() || !self.queued.borrow_mut().insert(id) {
             return;
         }
-        let thumbs = self.thumbs.clone();
-        std::thread::spawn(move || {
-            if let Ok(Some(store)) =
-                lineside_core::store::Store::open_read(&lineside_core::paths::db_file())
-                && let Ok(Some(s)) = store.get(id)
-            {
-                let _ = thumbs.send((id, s.path_buf()));
-            }
+        let _ = self.db.send(DbJob::BeforeThumb {
+            epoch: self.thumb_gen.get(),
+            id,
         });
     }
 
@@ -940,38 +1278,39 @@ impl Board {
                 .flash("That shot is not a retake", Tone::Info, Tone::Info.lasts());
             return;
         };
-        let (tx, after, after_path) = (self.tx.clone(), s.id, s.path_buf());
-        std::thread::spawn(move || {
-            let result = (|| -> Result<PathBuf, String> {
-                let store =
-                    lineside_core::store::Store::open_read(&lineside_core::paths::db_file())
-                        .map_err(|e| format!("{e:#}"))?
-                        .ok_or("no shelf yet")?;
-                let b = store
-                    .get(before)
-                    .map_err(|e| format!("{e:#}"))?
-                    .filter(|b| b.path_buf().exists())
-                    .ok_or(format!("#{before}, the before, is gone"))?;
-                lineside_core::frame::ensure_pair((before, &b.path_buf()), (after, &after_path))
-                    .map_err(|e| format!("{e:#}"))
-            })();
-            let _ = tx.send_blocking(Msg::Paired { after, result });
+        let _ = self.db.send(DbJob::Pair {
+            after: s.id,
+            after_path: s.path_buf(),
+            before,
         });
     }
 
     fn set_thumb(&self, s: &Shot, pic: &gtk::Picture) {
-        let thumb = lineside_core::frame::thumb_path(s.id);
-        let fresh = |p: &std::path::Path| {
-            let m = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-            matches!((m(p), m(&s.path_buf())), (Some(t), Some(f)) if t >= f)
-        };
-        if fresh(&thumb) {
-            pic.set_filename(Some(&thumb));
-        } else if self.shooting.get() {
-            pic.set_filename(Some(&s.path_buf()));
-        } else if self.queued.borrow_mut().insert(s.id) {
-            let _ = self.thumbs.send((s.id, s.path_buf()));
+        let shot_path = s.path_buf();
+        let shot_mtime = file_mtime(&shot_path);
+        if let Some(tex) = self.thumb_cache.borrow_mut().get_fresh(s.id, shot_mtime) {
+            pic.set_paintable(Some(&tex));
+            return;
         }
+        let thumb = lineside_core::frame::thumb_path(s.id);
+        let thumb_mtime = file_mtime(&thumb);
+        let fresh = matches!((thumb_mtime, shot_mtime), (Some(t), Some(f)) if t >= f);
+        if !self.queued.borrow_mut().insert(s.id) {
+            return;
+        }
+        let (path, ensure) = if fresh {
+            (thumb, false)
+        } else if self.shooting.get() {
+            (shot_path, false)
+        } else {
+            (shot_path, true)
+        };
+        let _ = self.thumbs.send(ThumbJob {
+            epoch: self.thumb_gen.get(),
+            id: s.id,
+            path,
+            ensure,
+        });
     }
 
     fn mark_selected(&self) {

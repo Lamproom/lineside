@@ -7,7 +7,8 @@
 
 use crate::act::send;
 use gtk::prelude::*;
-use gtk::{cairo, gdk, glib};
+use gtk::subclass::prelude::*;
+use gtk::{cairo, gdk, glib, graphene, gsk, pango};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use lineside_core::geom::{Monitor, Rect};
 use lineside_core::mark::{self, Mark, Tool};
@@ -16,9 +17,68 @@ use lineside_core::protocol::{PickSpec, Request};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-/// The frozen desk: grim's PPM, uploaded once, cut per monitor.
+type SnapshotFn = Box<dyn Fn(&gtk::Snapshot, i32, i32, &mut OverlayCache)>;
+
+#[derive(Default)]
+struct OverlayCache {
+    layout: Option<pango::Layout>,
+    layout_key: (String, bool, (u8, u8, u8)),
+    loupe: Option<((i32, i32), gdk::MemoryTexture)>,
+}
+
+mod imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct PickerOverlay {
+        pub(super) draw: RefCell<Option<SnapshotFn>>,
+        pub(super) cache: RefCell<OverlayCache>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for PickerOverlay {
+        const NAME: &'static str = "LinesidePickerOverlay";
+        type Type = super::PickerOverlay;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for PickerOverlay {}
+
+    impl WidgetImpl for PickerOverlay {
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            let (w, h) = (obj.width(), obj.height());
+            if w <= 0 || h <= 0 {
+                return;
+            }
+            if let Some(f) = self.draw.borrow().as_ref() {
+                let mut cache = self.cache.borrow_mut();
+                f(snapshot, w, h, &mut cache);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct PickerOverlay(ObjectSubclass<imp::PickerOverlay>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl PickerOverlay {
+    fn new(draw: impl Fn(&gtk::Snapshot, i32, i32, &mut OverlayCache) + 'static) -> PickerOverlay {
+        let obj: PickerOverlay = glib::Object::new();
+        obj.set_hexpand(true);
+        obj.set_vexpand(true);
+        obj.set_can_target(false);
+        *obj.imp().draw.borrow_mut() = Some(Box::new(draw));
+        obj
+    }
+}
+
+/// The frozen desk: grim's PPM, cut once per monitor into packed 32-bit pixels.
 struct Frozen {
-    bytes: glib::Bytes,
+    data: Vec<u8>,
     width: u32,
     height: u32,
     at: usize,
@@ -30,11 +90,14 @@ impl Frozen {
     fn load(path: &str, bounds: Rect) -> Option<Frozen> {
         let data = std::fs::read(path).ok()?;
         let (width, height, at) = lineside_core::frame::ppm_header(&data).ok()?;
-        if data.len() < at + (width * height * 3) as usize {
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(3))?;
+        if data.len() < at.checked_add(len)? {
             return None;
         }
         Some(Frozen {
-            bytes: glib::Bytes::from_owned(data),
+            data,
             width,
             height,
             at,
@@ -43,24 +106,47 @@ impl Frozen {
         })
     }
 
-    /// The part a monitor shows, as a texture straight from the bytes.
+    /// The part a monitor shows, tightly packed into 32-bit RGBX so GSK skips
+    /// strided 24-bit RGB to RGBA conversion.
     fn texture(&self, m: &Monitor) -> Option<gdk::MemoryTexture> {
         let px = ((m.rect.x - self.origin.0) as f64 * self.scale).round() as i64;
         let py = ((m.rect.y - self.origin.1) as f64 * self.scale).round() as i64;
         let pw = (m.rect.w as f64 * self.scale).round() as i64;
         let ph = (m.rect.h as f64 * self.scale).round() as i64;
-        if px < 0 || py < 0 || px + pw > self.width as i64 || py + ph > self.height as i64 {
+        if px < 0
+            || py < 0
+            || pw <= 0
+            || ph <= 0
+            || px + pw > self.width as i64
+            || py + ph > self.height as i64
+        {
             return None;
         }
-        let stride = self.width as usize * 3;
-        let start = self.at + py as usize * stride + px as usize * 3;
-        let slice = glib::Bytes::from_bytes(&self.bytes, start..self.bytes.len());
+        let src_stride = self.width as usize * 3;
+        let dst_stride = pw as usize * 4;
+        let mut rgbx = vec![255u8; dst_stride * ph as usize];
+        let row_src_len = pw as usize * 3;
+        for row in 0..ph as usize {
+            let src_start = self.at + (py as usize + row) * src_stride + px as usize * 3;
+            let src = &self.data[src_start..src_start + row_src_len];
+            let dst = &mut rgbx[row * dst_stride..(row + 1) * dst_stride];
+            for (s, d) in src
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+            {
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
+            }
+        }
         Some(gdk::MemoryTexture::new(
             pw as i32,
             ph as i32,
-            gdk::MemoryFormat::R8g8b8,
-            &slice,
-            stride,
+            gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from_owned(rgbx),
+            dst_stride,
         ))
     }
 
@@ -71,21 +157,42 @@ impl Frozen {
             return None;
         }
         let i = self.at + (py as usize * self.width as usize + px as usize) * 3;
-        let b = &self.bytes[i..i + 3];
+        let b = &self.data[i..i + 3];
         Some((b[0], b[1], b[2]))
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct MonitorState {
+    shown: bool,
+    pointer_here: Option<(i32, i32)>,
+    hover_here: Option<Rect>,
+    first_here: Option<(i32, i32)>,
+    marking: bool,
+    marking_rev: u64,
+    mode: Option<Mode>,
+    tool: Option<Tool>,
+    snapping: bool,
+}
+
+struct MonitorView {
+    rect: Rect,
+    win: gtk::ApplicationWindow,
+    overlay: PickerOverlay,
+    banner: gtk::Label,
+    last: Cell<MonitorState>,
 }
 
 struct Active {
     id: u64,
     rules: Rules,
-    windows: Vec<gtk::ApplicationWindow>,
-    areas: Vec<gtk::DrawingArea>,
-    banners: Vec<gtk::Label>,
+    monitors: Vec<MonitorView>,
     frozen: Option<Frozen>,
     prompt: Option<String>,
     /// The colour marks are drawn in.
     ink: (u8, u8, u8),
+    /// Bumped whenever an input could alter marks or preview while marking.
+    rev: u64,
 }
 
 pub struct Picker {
@@ -144,19 +251,14 @@ impl Picker {
             .as_deref()
             .and_then(lineside_core::colour::parse)
             .unwrap_or(mark::INK);
-        let mut windows = vec![];
-        let mut areas = vec![];
-        let mut banners = vec![];
+        let mut monitors = vec![];
         for m in &spec.desk.monitors {
             let Some(gm) = bar_anchor::drawer::find_monitor(&m.name) else {
                 continue;
             };
-            let (win, area, banner) = self.window(m, &gm, frozen.as_ref());
-            windows.push(win);
-            areas.push(area);
-            banners.push(banner);
+            monitors.push(self.window(m, &gm, frozen.as_ref()));
         }
-        if windows.is_empty() {
+        if monitors.is_empty() {
             send(
                 &self.errors,
                 Request::Picked {
@@ -169,15 +271,15 @@ impl Picker {
                 .send_blocking("no monitor to pick on: GTK and Hyprland disagree".into());
             return;
         }
+        let windows: Vec<gtk::ApplicationWindow> = monitors.iter().map(|m| m.win.clone()).collect();
         *self.active.borrow_mut() = Some(Active {
             id: spec.id,
             rules,
-            windows: windows.clone(),
-            areas,
-            banners,
+            monitors,
             frozen,
             prompt: spec.prompt,
             ink,
+            rev: 0,
         });
         self.down.set(None);
         self.update_banners();
@@ -201,8 +303,8 @@ impl Picker {
 
     fn close_windows(&self) {
         if let Some(a) = self.active.borrow_mut().take() {
-            for w in a.windows {
-                w.destroy();
+            for m in a.monitors {
+                m.win.destroy();
             }
         }
     }
@@ -212,7 +314,7 @@ impl Picker {
         m: &Monitor,
         gm: &gdk::Monitor,
         frozen: Option<&Frozen>,
-    ) -> (gtk::ApplicationWindow, gtk::DrawingArea, gtk::Label) {
+    ) -> MonitorView {
         let win = gtk::ApplicationWindow::new(&self.app);
         win.set_decorated(false);
         win.set_title(Some("Lineside picker"));
@@ -237,17 +339,14 @@ impl Picker {
         } else {
             overlay.set_child(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
         }
-        let area = gtk::DrawingArea::new();
-        area.set_hexpand(true);
-        area.set_vexpand(true);
         let w = Rc::downgrade(self);
         let origin = (m.rect.x, m.rect.y);
-        area.set_draw_func(move |_, cr, width, height| {
+        let layer = PickerOverlay::new(move |snapshot, width, height, cache| {
             if let Some(p) = w.upgrade() {
-                p.draw(cr, origin, width, height);
+                p.draw_snapshot(snapshot, origin, width, height, cache);
             }
         });
-        overlay.add_overlay(&area);
+        overlay.add_overlay(&layer);
         let banner = gtk::Label::new(None);
         banner.add_css_class("banner");
         banner.set_halign(gtk::Align::Center);
@@ -332,7 +431,13 @@ impl Picker {
             }
         });
         win.add_controller(keys);
-        (win, area, banner)
+        MonitorView {
+            rect: m.rect,
+            win,
+            overlay: layer,
+            banner,
+            last: Cell::new(MonitorState::default()),
+        }
     }
 
     /// Follows Shift from a pointer event's modifiers, for a Shift pressed
@@ -352,6 +457,9 @@ impl Picker {
             let shown = |r: &Rules| (r.mode(), r.tool(), r.marking().is_some(), r.snapping());
             let before = shown(&a.rules);
             let o = a.rules.input(i);
+            if a.rules.marking().is_some() {
+                a.rev = a.rev.wrapping_add(1);
+            }
             (o, shown(&a.rules) != before)
         };
         if changed {
@@ -377,9 +485,41 @@ impl Picker {
     }
 
     fn redraw(&self) {
-        if let Some(a) = self.active.borrow().as_ref() {
-            for area in &a.areas {
-                area.queue_draw();
+        let a = self.active.borrow();
+        let Some(a) = a.as_ref() else {
+            return;
+        };
+        let hover = a.rules.hover();
+        let pointer = a.rules.pointer();
+        let first = a.rules.first_corner();
+        let marking = a.rules.marking().is_some();
+        let mode = a.rules.mode();
+        let tool = a.rules.tool();
+        let snapping = a.rules.snapping();
+        for m in &a.monitors {
+            let padded = Rect::new(m.rect.x - 2, m.rect.y - 2, m.rect.w + 4, m.rect.h + 4);
+            let hover_here = hover
+                .map(|h| h.intersect(&padded))
+                .filter(|r| !r.is_empty());
+            let pointer_here = pointer.filter(|(x, y)| m.rect.contains(*x, *y));
+            let first_here = first.filter(|(x, y)| m.rect.contains(*x, *y));
+            let next = MonitorState {
+                shown: true,
+                pointer_here,
+                hover_here,
+                first_here,
+                marking,
+                marking_rev: if marking && hover_here.is_some() {
+                    a.rev
+                } else {
+                    0
+                },
+                mode: Some(mode),
+                tool,
+                snapping,
+            };
+            if m.last.replace(next) != next {
+                m.overlay.queue_draw();
             }
         }
     }
@@ -398,58 +538,91 @@ impl Picker {
         text.push_str(&format!(
             "{names}\n<span size=\"small\" foreground=\"#9ea6b2\">{hint}</span>"
         ));
-        for b in &a.banners {
-            b.set_markup(&text);
+        for m in &a.monitors {
+            m.banner.set_markup(&text);
         }
     }
 
-    fn draw(&self, cr: &cairo::Context, origin: (i32, i32), width: i32, height: i32) {
+    fn draw_snapshot(
+        &self,
+        snapshot: &gtk::Snapshot,
+        origin: (i32, i32),
+        width: i32,
+        height: i32,
+        cache: &mut OverlayCache,
+    ) {
         let a = self.active.borrow();
         let Some(a) = a.as_ref() else { return };
         let here = Rect::new(origin.0, origin.1, width, height);
-        let local = |r: &Rect| {
-            (
-                (r.x - origin.0) as f64,
-                (r.y - origin.1) as f64,
-                r.w as f64,
-                r.h as f64,
-            )
-        };
-        let hover = a.rules.hover();
+        let hover = a.rules.hover().filter(|_| a.rules.mode() != Mode::Colour);
         let marking = a.rules.marking().is_some();
         let dim = match (&a.frozen, marking) {
             (_, true) => 0.52,
             (Some(_), false) => 0.30,
             (None, false) => 0.12,
         };
-        // Dim everything but what would be taken.
-        cr.set_source_rgba(0.0, 0.0, 0.0, dim);
-        cr.rectangle(0.0, 0.0, width as f64, height as f64);
-        if let Some(h) = hover.filter(|_| a.rules.mode() != Mode::Colour) {
-            let part = h.intersect(&here);
-            if !part.is_empty() {
-                let (x, y, w, hh) = local(&part);
-                cr.rectangle(x, y, w, hh);
-                cr.set_fill_rule(cairo::FillRule::EvenOdd);
+        let scrim = gdk::RGBA::new(0.0, 0.0, 0.0, dim as f32);
+        let append_rect = |x: i32, y: i32, w: i32, h: i32| {
+            if w > 0 && h > 0 {
+                snapshot.append_color(
+                    &scrim,
+                    &graphene::Rect::new(x as f32, y as f32, w as f32, h as f32),
+                );
+            }
+        };
+        // Dim everything outside the selection with up to four non-overlapping rects.
+        if let Some(part) = hover.map(|h| h.intersect(&here)).filter(|p| !p.is_empty()) {
+            let x0 = part.x - origin.0;
+            let y0 = part.y - origin.1;
+            let x1 = x0 + part.w;
+            let y1 = y0 + part.h;
+            append_rect(0, 0, width, y0);
+            append_rect(0, y1, width, height - y1);
+            append_rect(0, y0, x0, part.h);
+            append_rect(x1, y0, width - x1, part.h);
+        } else {
+            append_rect(0, 0, width, height);
+        }
+        if let Some(h) = hover {
+            let padded = Rect::new(here.x - 2, here.y - 2, here.w + 4, here.h + 4);
+            if !h.intersect(&padded).is_empty() {
+                let outline = gsk::RoundedRect::from_rect(
+                    graphene::Rect::new(
+                        (h.x - origin.0) as f32 - 2.0,
+                        (h.y - origin.1) as f32 - 2.0,
+                        h.w as f32 + 4.0,
+                        h.h as f32 + 4.0,
+                    ),
+                    0.0,
+                );
+                let frost = gdk::RGBA::new(FROST.0 as f32, FROST.1 as f32, FROST.2 as f32, 0.95);
+                snapshot.append_border(&outline, &[2.0; 4], &[frost; 4]);
             }
         }
-        let _ = cr.fill();
-        cr.set_fill_rule(cairo::FillRule::Winding);
-        if let Some(h) = hover.filter(|_| a.rules.mode() != Mode::Colour) {
-            let (x, y, w, hh) = local(&h);
-            cr.set_source_rgba(FROST.0, FROST.1, FROST.2, 0.95);
-            cr.set_line_width(2.0);
-            cr.rectangle(x - 1.0, y - 1.0, w + 2.0, hh + 2.0);
-            let _ = cr.stroke();
-        }
         if let Some(sel) = a.rules.marking() {
-            self.draw_marks(cr, a, &sel.rect, origin);
+            let part = sel.rect.intersect(&here);
+            if !part.is_empty() {
+                let bounds = graphene::Rect::new(
+                    (part.x - origin.0) as f32,
+                    (part.y - origin.1) as f32,
+                    part.w as f32,
+                    part.h as f32,
+                );
+                let cr = snapshot.append_cairo(&bounds);
+                self.draw_marks(&cr, a, &sel.rect, origin);
+            }
             return;
         }
         if let Some((fx, fy)) = a.rules.first_corner()
             && here.contains(fx, fy)
         {
-            first_click(cr, ((fx - origin.0) as f64, (fy - origin.1) as f64));
+            let cx = (fx - origin.0) as f32 + 0.5;
+            let cy = (fy - origin.1) as f32 + 0.5;
+            let dot = graphene::Rect::new(cx - 4.0, cy - 4.0, 8.0, 8.0);
+            let amber = gdk::RGBA::new(AMBER.0 as f32, AMBER.1 as f32, AMBER.2 as f32, 1.0);
+            snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(dot, 4.0));
+            snapshot.append_color(&amber, &dot);
+            snapshot.pop();
         }
         let Some((px, py)) = a.rules.pointer() else {
             return;
@@ -457,16 +630,11 @@ impl Picker {
         if !here.contains(px, py) {
             return;
         }
-        let (lx, ly) = ((px - origin.0) as f64, (py - origin.1) as f64);
+        let (lx, ly) = ((px - origin.0) as f32, (py - origin.1) as f32);
         if matches!(a.rules.mode(), Mode::Region | Mode::Colour) {
-            // Hairlines through the pointer, to line a corner up.
-            cr.set_source_rgba(FROST.0, FROST.1, FROST.2, 0.45);
-            cr.set_line_width(1.0);
-            cr.move_to(0.0, ly + 0.5);
-            cr.line_to(width as f64, ly + 0.5);
-            cr.move_to(lx + 0.5, 0.0);
-            cr.line_to(lx + 0.5, height as f64);
-            let _ = cr.stroke();
+            let line_col = gdk::RGBA::new(FROST.0 as f32, FROST.1 as f32, FROST.2 as f32, 0.45);
+            snapshot.append_color(&line_col, &graphene::Rect::new(0.0, ly, width as f32, 1.0));
+            snapshot.append_color(&line_col, &graphene::Rect::new(lx, 0.0, 1.0, height as f32));
         }
         // The loupe and the label sit below right of the pointer, flipped
         // near the edges.
@@ -474,46 +642,82 @@ impl Picker {
             .frozen
             .as_ref()
             .filter(|_| matches!(a.rules.mode(), Mode::Region | Mode::Colour))
-            .map(|f| (f, (LOUPE_REACH * 2 + 1) as f64 * LOUPE_ZOOM));
+            .map(|f| (f, (LOUPE_REACH * 2 + 1) as f32 * LOUPE_ZOOM as f32));
         let size = loupe.as_ref().map(|(_, s)| *s).unwrap_or(0.0);
         let label = self.label(a);
-        cr.select_font_face(
-            "monospace",
-            cairo::FontSlant::Normal,
-            cairo::FontWeight::Normal,
-        );
-        cr.set_font_size(13.0);
-        let tw = label
-            .iter()
-            .filter_map(|l| cr.text_extents(l).ok())
-            .map(|e| e.x_advance())
-            .fold(0.0, f64::max);
-        let box_w = size.max(tw + 16.0);
-        let box_h = size + label.len() as f64 * 18.0 + 10.0;
+        let has_tool = a.rules.tool().is_some();
+        let text = label.join("\n");
+        let layout = self
+            .cached_layout(cache, a, &text, has_tool, label.last())
+            .clone();
+        let (tw, th) = layout.pixel_size();
+        let box_w = size.max(tw as f32 + 16.0);
+        let box_h = size + th as f32 + 12.0;
         let mut bx = lx + 24.0;
         let mut by = ly + 24.0;
-        if bx + box_w > width as f64 - 8.0 {
+        if bx + box_w > width as f32 - 8.0 {
             bx = lx - 24.0 - box_w;
         }
-        if by + box_h > height as f64 - 8.0 {
+        if by + box_h > height as f32 - 8.0 {
             by = ly - 24.0 - box_h;
         }
-        cr.set_source_rgba(0.118, 0.125, 0.141, 0.94);
-        rounded(cr, bx, by, box_w, box_h, 8.0);
-        let _ = cr.fill();
+        let pill_rect = graphene::Rect::new(bx, by, box_w, box_h);
+        let pill_bg = gdk::RGBA::new(0.118, 0.125, 0.141, 0.94);
+        snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(pill_rect, 8.0));
+        snapshot.append_color(&pill_bg, &pill_rect);
+        snapshot.pop();
         if let Some((f, s)) = loupe {
-            self.draw_loupe(cr, f, (px, py), bx + (box_w - s) / 2.0, by);
+            self.draw_loupe(snapshot, cache, f, (px, py), bx + (box_w - s) / 2.0, by, s);
         }
-        cr.set_source_rgba(0.925, 0.933, 0.929, 1.0);
-        for (i, l) in label.iter().enumerate() {
-            // The last line, with a pen armed, is what comes after the pick.
-            if i + 1 == label.len() && a.rules.tool().is_some() {
-                let part = |v: u8| f64::from(v) / 255.0;
-                cr.set_source_rgba(part(a.ink.0), part(a.ink.1), part(a.ink.2), 1.0);
+        let fg = gdk::RGBA::new(0.925, 0.933, 0.929, 1.0);
+        snapshot.save();
+        snapshot.translate(&graphene::Point::new(bx + 8.0, by + size + 6.0));
+        snapshot.append_layout(&layout, &fg);
+        snapshot.restore();
+    }
+
+    fn cached_layout<'c>(
+        &self,
+        cache: &'c mut OverlayCache,
+        a: &Active,
+        text: &str,
+        has_tool: bool,
+        last_line: Option<&String>,
+    ) -> &'c pango::Layout {
+        let layout = cache.layout.get_or_insert_with(|| {
+            let layout = a
+                .monitors
+                .first()
+                .map(|m| m.overlay.create_pango_layout(None))
+                .expect("at least one monitor");
+            let mut desc = pango::FontDescription::from_string("monospace");
+            desc.set_absolute_size(13.0 * f64::from(pango::SCALE));
+            layout.set_font_description(Some(&desc));
+            layout.set_spacing(3 * pango::SCALE);
+            layout
+        });
+        let key = (text.to_string(), has_tool, a.ink);
+        if cache.layout_key != key {
+            layout.set_text(text);
+            if has_tool && let Some(last) = last_line {
+                let start = text.len().saturating_sub(last.len()) as u32;
+                let end = text.len() as u32;
+                let attrs = pango::AttrList::new();
+                let mut col = pango::AttrColor::new_foreground(
+                    u16::from(a.ink.0) * 257,
+                    u16::from(a.ink.1) * 257,
+                    u16::from(a.ink.2) * 257,
+                );
+                col.set_start_index(start);
+                col.set_end_index(end);
+                attrs.insert(col);
+                layout.set_attributes(Some(&attrs));
+            } else {
+                layout.set_attributes(None);
             }
-            cr.move_to(bx + 8.0, by + size + 18.0 + i as f64 * 18.0);
-            let _ = cr.show_text(l);
+            cache.layout_key = key;
         }
+        layout
     }
 
     /// What is drawn on the selection so far, cut to it as the picture will
@@ -532,44 +736,55 @@ impl Picker {
         let _ = cr.restore();
     }
 
-    fn draw_loupe(&self, cr: &cairo::Context, f: &Frozen, (px, py): (i32, i32), x: f64, y: f64) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw_loupe(
+        &self,
+        snapshot: &gtk::Snapshot,
+        cache: &mut OverlayCache,
+        f: &Frozen,
+        (px, py): (i32, i32),
+        x: f32,
+        y: f32,
+        size: f32,
+    ) {
         let n = LOUPE_REACH * 2 + 1;
-        let Ok(mut surf) = cairo::ImageSurface::create(cairo::Format::Rgb24, n, n) else {
-            return;
-        };
-        let stride = surf.stride() as usize;
-        {
-            let Ok(mut data) = surf.data() else { return };
-            for j in 0..n {
-                for i in 0..n {
-                    let (r, g, b) = f
-                        .pixel(px - LOUPE_REACH + i, py - LOUPE_REACH + j)
-                        .unwrap_or((0, 0, 0));
-                    let o = j as usize * stride + i as usize * 4;
-                    // Cairo's RGB24 is native-endian 0xXXRRGGBB.
-                    let v = u32::from_ne_bytes([0, 0, 0, 0])
-                        | (r as u32) << 16
-                        | (g as u32) << 8
-                        | b as u32;
-                    data[o..o + 4].copy_from_slice(&v.to_ne_bytes());
+        let tex = match &cache.loupe {
+            Some((at, tex)) if *at == (px, py) => tex.clone(),
+            _ => {
+                let mut rgba = vec![0u8; (n * n * 4) as usize];
+                for j in 0..n {
+                    for i in 0..n {
+                        let (r, g, b) = f
+                            .pixel(px - LOUPE_REACH + i, py - LOUPE_REACH + j)
+                            .unwrap_or((0, 0, 0));
+                        let o = ((j * n + i) * 4) as usize;
+                        rgba[o] = r;
+                        rgba[o + 1] = g;
+                        rgba[o + 2] = b;
+                        rgba[o + 3] = 255;
+                    }
                 }
+                let tex = gdk::MemoryTexture::new(
+                    n,
+                    n,
+                    gdk::MemoryFormat::R8g8b8a8,
+                    &glib::Bytes::from_owned(rgba),
+                    (n * 4) as usize,
+                );
+                cache.loupe = Some(((px, py), tex.clone()));
+                tex
             }
-        }
-        let _ = cr.save();
-        rounded(cr, x, y, n as f64 * LOUPE_ZOOM, n as f64 * LOUPE_ZOOM, 8.0);
-        cr.clip();
-        cr.translate(x, y);
-        cr.scale(LOUPE_ZOOM, LOUPE_ZOOM);
-        let _ = cr.set_source_surface(&surf, 0.0, 0.0);
-        cr.source().set_filter(cairo::Filter::Nearest);
-        let _ = cr.paint();
-        let _ = cr.restore();
+        };
+        let bounds = graphene::Rect::new(x, y, size, size);
+        snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(bounds, 8.0));
+        snapshot.append_scaled_texture(&tex, gsk::ScalingFilter::Nearest, &bounds);
+        snapshot.pop();
         // The pixel under the pointer.
-        let c = LOUPE_REACH as f64 * LOUPE_ZOOM;
-        cr.set_source_rgba(FROST.0, FROST.1, FROST.2, 1.0);
-        cr.set_line_width(1.5);
-        cr.rectangle(x + c, y + c, LOUPE_ZOOM, LOUPE_ZOOM);
-        let _ = cr.stroke();
+        let c = LOUPE_REACH as f32 * LOUPE_ZOOM as f32;
+        let z = LOUPE_ZOOM as f32;
+        let outline = gsk::RoundedRect::from_rect(graphene::Rect::new(x + c, y + c, z, z), 0.0);
+        let frost = gdk::RGBA::new(FROST.0 as f32, FROST.1 as f32, FROST.2 as f32, 1.0);
+        snapshot.append_border(&outline, &[1.5; 4], &[frost; 4]);
     }
 
     /// The lines under the loupe: where the pointer is and what a click
@@ -711,14 +926,4 @@ fn draw_mark(cr: &cairo::Context, m: &Mark, ink: (u8, u8, u8)) {
         cr.set_line_width(width);
         let _ = cr.stroke();
     }
-}
-
-fn rounded(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
-    use std::f64::consts::{FRAC_PI_2, PI};
-    cr.new_sub_path();
-    cr.arc(x + w - r, y + r, r, -FRAC_PI_2, 0.0);
-    cr.arc(x + w - r, y + h - r, r, 0.0, FRAC_PI_2);
-    cr.arc(x + r, y + h - r, r, FRAC_PI_2, PI);
-    cr.arc(x + r, y + r, r, PI, 3.0 * FRAC_PI_2);
-    cr.close_path();
 }
