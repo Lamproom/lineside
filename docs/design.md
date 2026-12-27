@@ -346,8 +346,8 @@ hidden, embedded or as metadata. niri does the casting, through its
   `token`. The daemon answers with a `source`: the last answer again, else
   `share.monitor` with `ask = false`, else what `restore` names if it is
   still there, else the picker with those modes. An app that takes only
-  windows is always asked. If the app gives up first, `EndShare {token}`
-  takes the picker down.
+  windows is always asked. If the app gives up first, or the session ends any
+  other way, `EndShare {token}` takes the picker down.
 - Then Mutter's `CreateSession`, `RecordMonitor` or `RecordWindow`, and
   `Start`. niri may announce the PipeWire node (`PipeWireStreamAdded`)
   before its `Start` returns, so one match rule on Mutter's signals is in

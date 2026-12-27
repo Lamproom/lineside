@@ -596,7 +596,7 @@ fn one_pick_answers_both_asks_and_a_restore_none() {
 
 #[test]
 fn a_cancelled_share_takes_the_picker_down() {
-    let rig = Rig::new("cancel", ASK, false);
+    let mut rig = Rig::new("cancel", ASK, false);
     let board = rig.board();
     let f = rig.frontend();
 
@@ -626,6 +626,19 @@ fn a_cancelled_share_takes_the_picker_down() {
     f.close(3);
     assert_eq!(start.join().unwrap().0, 2);
     until("the picker to go", || (!rig.picking()).then_some(()));
+
+    // The portal is told to quit. Its answer to Start may not make it out.
+    f.prepare(4, options(vec![]));
+    let me = f.clone();
+    std::thread::spawn(move || {
+        let (h, s) = (path(&handle(4)), path(&session(4)));
+        let _ = me.call(PATH, CAST, "Start", &(&h, &s, "app", "", options(vec![])));
+    });
+    next_pick(&board);
+    // SAFETY: a signal to a child that has not been waited for.
+    unsafe { libc::kill(rig.portal.id() as i32, libc::SIGTERM) };
+    assert!(rig.portal.wait().unwrap().success());
+    assert!(!rig.picking(), "the picker goes before the portal does");
     assert_eq!(rig.niri.log(), Vec::<String>::new(), "nothing was cast");
 }
 

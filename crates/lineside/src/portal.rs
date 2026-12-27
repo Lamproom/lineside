@@ -320,10 +320,21 @@ struct Entry {
     mutter: Option<Mutter>,
     /// The Mutter stream whose node a `Start` waits for.
     stream: Option<String>,
+    /// The daemon's token for the share a `Start` waits on you for.
+    share_token: Option<String>,
 }
 
-/// The sessions by handle. Taking the [`Mutter`] out of an entry makes the
-/// taker the one who stops it, so each is stopped once.
+/// What a closed session leaves for its closer to clean up.
+#[derive(Debug, Default, PartialEq)]
+struct Left {
+    /// The cast to stop.
+    mutter: Option<Mutter>,
+    /// The picker to take off the screen.
+    share_token: Option<String>,
+}
+
+/// The sessions by handle. Taking the [`Mutter`] or the share token out of an
+/// entry makes the taker the one who stops it, so each is stopped once.
 #[derive(Default)]
 struct Table(HashMap<String, Entry>);
 
@@ -342,6 +353,7 @@ impl Table {
             wake: None,
             mutter: None,
             stream: None,
+            share_token: None,
         };
         self.0.insert(handle.to_string(), entry);
         Ok(())
@@ -374,6 +386,23 @@ impl Table {
         e.started = true;
         e.wake = Some(wake);
         Some(e.wanted.clone())
+    }
+
+    /// The daemon is about to be asked. False when the session closed
+    /// meanwhile: there is nobody to ask for.
+    fn asking(&mut self, handle: &str, token: &str) -> bool {
+        match self.0.get_mut(handle) {
+            Some(e) => {
+                e.share_token = Some(token.to_string());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The ask is over. Gives its token, unless the session's closer has it.
+    fn asked(&mut self, handle: &str) -> Option<String> {
+        self.0.get_mut(handle)?.share_token.take()
     }
 
     /// False when the session closed meanwhile: the caller stops `mutter`.
@@ -421,13 +450,16 @@ impl Table {
         e.mutter.take()
     }
 
-    /// Takes a session out, and the cast to stop when it has one.
-    fn close(&mut self, handle: &str) -> Option<Option<Mutter>> {
+    /// Takes a session out, with what the caller then has to clean up.
+    fn close(&mut self, handle: &str) -> Option<Left> {
         let e = self.0.remove(handle)?;
         if let Some(tx) = e.wake {
             let _ = tx.send(Wake::Gone);
         }
-        Some(e.mutter)
+        Some(Left {
+            mutter: e.mutter,
+            share_token: e.share_token,
+        })
     }
 
     /// The sessions a frontend made.
@@ -460,14 +492,23 @@ impl Portal {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Ends a session: its cast stops and its object goes. `say` tells the
+    /// Ends a session: its picker and its cast stop and its object goes. `say` tells the
     /// frontend, when it was not the one who ended it. `stop_mutter` is false
     /// when niri ended the cast or is gone: asking it to stop could only wait.
     async fn end(&self, conn: &Connection, handle: &str, say: bool, stop_mutter: bool) {
-        let Some(mutter) = self.lock().close(handle) else {
+        let Some(left) = self.lock().close(handle) else {
             return;
         };
-        if let Some(m) = mutter.filter(|_| stop_mutter) {
+        if let Some(token) = left.share_token {
+            // The daemon's socket blocks: not on the thread the bus is read on.
+            let (done, ended) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                end_share(token);
+                let _ = done.send_blocking(());
+            });
+            let _ = ended.recv().await;
+        }
+        if let Some(m) = left.mutter.filter(|_| stop_mutter) {
             stop(conn, &m).await;
         }
         if say {
@@ -480,6 +521,11 @@ impl Portal {
             .remove::<SessionObject, _>(handle)
             .await;
     }
+}
+
+/// Nobody waits for the pick any more: takes it off the screen.
+fn end_share(token: String) {
+    let _ = protocol::request_within(&Request::EndShare { token }, Duration::from_secs(1));
 }
 
 /// Stops a cast. One that niri already ended is an error nobody needs.
@@ -820,21 +866,33 @@ impl Start {
             token: Some(token.clone()),
             ..Default::default()
         };
+        // The table has the token before the daemon does, so whoever closes
+        // the session from here on can end the pick.
+        if !self.portal.lock().asking(&self.session, &token) {
+            return Err(anyhow!("the session closed").into());
+        }
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(Wake::Answer(ask_daemon(ask)));
         });
-        let ended = loop {
+        loop {
             match self.rx.recv()? {
-                Wake::Answer(a) => return a?.ok_or(Ended::Cancelled),
+                Wake::Answer(a) => {
+                    self.portal.lock().asked(&self.session);
+                    return a?.ok_or(Ended::Cancelled);
+                }
                 Wake::Added(_) => {}
-                Wake::Cancel => break Ended::Cancelled,
-                Wake::Gone => break Ended::Failed(anyhow!("the session closed")),
+                Wake::Cancel => {
+                    let token = self.portal.lock().asked(&self.session);
+                    if let Some(token) = token {
+                        end_share(token);
+                    }
+                    return Err(Ended::Cancelled);
+                }
+                // Its closer ends the pick.
+                Wake::Gone => return Err(anyhow!("the session closed").into()),
             }
-        };
-        // Nobody waits for the pick any more: take it off the screen.
-        let _ = protocol::request_within(&Request::EndShare { token }, Duration::from_secs(1));
-        Err(ended)
+        }
     }
 
     /// Waits for the stream's PipeWire node.
@@ -1216,7 +1274,7 @@ mod tests {
         }
         assert!(t.open("/more", ":1.5").is_err());
         assert_eq!(t.0.len(), MAX_SESSIONS);
-        assert_eq!(t.close("/s0"), Some(None));
+        assert_eq!(t.close("/s0"), Some(Left::default()));
         t.open("/more", ":1.5").unwrap();
     }
 
@@ -1239,7 +1297,7 @@ mod tests {
         // is told, and is the one to stop what it then made.
         let mut t = Table::default();
         let rx = begin(&mut t);
-        assert_eq!(t.close("/a"), Some(None));
+        assert_eq!(t.close("/a"), Some(Left::default()));
         assert!(matches!(rx.try_recv(), Ok(Wake::Gone)));
         assert!(!t.casting("/a", &mutter));
         assert!(!t.live("/a"));
@@ -1263,7 +1321,11 @@ mod tests {
         assert!(t.cast_by(":1.9", Some("/s/u2")).is_empty());
         assert_eq!(t.owned_by(":1.5"), ["/a"]);
         assert!(t.owned_by(":1.6").is_empty());
-        assert_eq!(t.close("/a"), Some(Some(mutter.clone())));
+        let left = Left {
+            mutter: Some(mutter.clone()),
+            share_token: None,
+        };
+        assert_eq!(t.close("/a"), Some(left));
         assert_eq!(t.close("/a"), None);
 
         // Cancelled or timed out: the start stops it, and the close that
@@ -1271,6 +1333,24 @@ mod tests {
         let _rx = begin(&mut t);
         t.casting("/a", &mutter);
         assert_eq!(t.failed("/a"), Some(mutter));
-        assert_eq!(t.close("/a"), Some(None));
+        assert_eq!(t.close("/a"), Some(Left::default()));
+    }
+
+    #[test]
+    fn each_pick_is_ended_once() {
+        let mut t = Table::default();
+        assert!(!t.asking("/a", "1"), "closed before it asked");
+
+        // Closed while it asks: the closer gets the token, the start none.
+        t.open("/a", ":1.5").unwrap();
+        assert!(t.asking("/a", "1"));
+        assert_eq!(t.close("/a").unwrap().share_token.as_deref(), Some("1"));
+        assert_eq!(t.asked("/a"), None);
+
+        // Answered or cancelled: the closer has nothing to end.
+        t.open("/a", ":1.5").unwrap();
+        assert!(t.asking("/a", "2"));
+        assert_eq!(t.asked("/a").as_deref(), Some("2"));
+        assert_eq!(t.close("/a"), Some(Left::default()));
     }
 }
