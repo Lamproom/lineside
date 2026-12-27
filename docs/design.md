@@ -313,12 +313,17 @@ With `share.ask = false` it prints `share.monitor` (`leftmost`, `focused`
 or a connector name) without opening anything. Otherwise it opens the
 picker with window and monitor modes. Either way the line is remembered
 for `share.remember_secs` and answers the portal's next request once:
-Chrome asks twice per share. When the portal passes `--allow-token` (the
+Chrome asks twice per share. A portal that names the app gets it back only
+for the same app. When the portal passes `--allow-token` (the
 app asked to persist the share) and `share.restore` is on (the default),
 the line carries the `r` flag (`[SELECTION]r/screen:DP-3`): the portal
 hands the app a restore token, and its next share of the same source
 starts without the picker. `share.restore = false` keeps every share
 asking.
+
+`lineside share-pick --wlr` is `chooser_cmd` for xdg-desktop-portal-wlr
+(`chooser_type = simple`). It offers monitors only and prints the bare
+output name (`DP-3`).
 
 ## Protocol
 
@@ -330,11 +335,11 @@ Requests: `Ping`, `Snapshot`, `Subscribe {kind: bar|board}`, `Toggle`,
 `Text {mode, now, session}`,
 `Pick {mode, modes, prompt, session}`, `Picked {id, selection}`, `Pin {id, session}`,
 `Ask {what, cwd, timeout_ms}`, `Answer {ask, shot}`, `Decline {ask}`,
-`Share {windows, allow_token, session}`, `Add {path, app, what, from}`, `Outgoing {id}`, `Presence {open}`, `Quit`.
+`Share {windows, allow_token, session, modes, app, restore, token}`, `EndShare {token}`, `Add {path, app, what, from}`, `Outgoing {id}`, `Presence {open}`, `Quit`.
 
 A selection has its mode, rectangle, monitor, window and `marks` (in layout
 coordinates). A reply has `ok` and, as needed, `error`, `snapshot`, `version`, `shot`,
-`selection`, `colour`, `text`, `line`, `path`, `redacted`, `cancelled`, `stale`.
+`selection`, `colour`, `text`, `line`, `source`, `path`, `redacted`, `cancelled`, `stale`.
 
 Events to the board: `Snapshot`, `Show {anchor}`, `Toggle {anchor}`,
 `Hide`, `Pick {spec}`, `EndPick {id}`, `Pin {path, monitor}`, `Quit`. The bar gets its line only.

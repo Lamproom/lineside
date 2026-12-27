@@ -4,7 +4,7 @@ use anyhow::{Result, anyhow};
 use lineside_core::config::{Config, TidyAction};
 use lineside_core::model::Shot;
 use lineside_core::pick::Mode;
-use lineside_core::protocol::{Reply, Request, Session, SubKind};
+use lineside_core::protocol::{Reply, Request, Session, ShareAsk, SubKind};
 use lineside_core::store::{Query, Store};
 use lineside_core::{now_ms, paths, time};
 use std::io::Write;
@@ -60,9 +60,11 @@ Usage:
                                     a selection on the live screen, no shot: prints
                                     X,Y WxH like slurp (MODE: region, window, monitor);
                                     TEXT tops the picker's banner
-  lineside share-pick [--allow-token]
+  lineside share-pick [--allow-token | --wlr]
                                     the screen-share picker for
-                                    xdg-desktop-portal-hyprland (custom_picker_binary)
+                                    xdg-desktop-portal-hyprland (custom_picker_binary);
+                                    --wlr: for xdg-desktop-portal-wlr (chooser_cmd),
+                                    monitors only, prints the bare output name
   lineside toggle [--center]        open or close the drawer from the clicked lamp
   lineside show [--center] | hide   open or close the drawer
   lineside status [--json]          today's count, the shelf and waiting asks
@@ -146,7 +148,7 @@ pub fn run(args: &[String]) -> Result<i32> {
         Some("ls" | "list") => ls(rest),
         Some("request") => request(rest),
         Some("pick") => pick(rest),
-        Some("share-pick") => share_pick(flag(rest, "--allow-token")),
+        Some("share-pick") => share_pick(flag(rest, "--allow-token"), flag(rest, "--wlr")),
         Some(cmd @ ("toggle" | "show")) => open(cmd == "toggle", rest),
         Some("hide") => {
             if lineside_core::transport::daemon_alive() {
@@ -732,21 +734,29 @@ fn pick(args: &[String]) -> Result<i32> {
 
 /// The portal's picker: prints its selection line, or nothing when you
 /// cancel (the portal then cancels the share).
-fn share_pick(allow_token: bool) -> Result<i32> {
-    let windows = std::env::var("XDPH_WINDOW_SHARING_LIST").unwrap_or_default();
+fn share_pick(allow_token: bool, wlr: bool) -> Result<i32> {
     ensure_daemon()?;
-    let r = lineside_core::protocol::request_waiting(&Request::Share {
-        windows,
+    let r = lineside_core::protocol::request_waiting(&Request::Share(ShareAsk {
+        windows: std::env::var("XDPH_WINDOW_SHARING_LIST").unwrap_or_default(),
         allow_token,
         session: Session::current(),
-    })?;
+        modes: if wlr { vec![Mode::Monitor] } else { vec![] },
+        ..Default::default()
+    }))?;
     if r.cancelled {
         return Ok(0);
     }
     if let Some(e) = r.error {
         return Err(anyhow!(e));
     }
-    if let Some(line) = r.line {
+    let Some(line) = r.line else {
+        return Ok(0);
+    };
+    if wlr {
+        let name = lineside_core::share::wlr(&line)
+            .ok_or_else(|| anyhow!("that is not a whole monitor: {line}"))?;
+        println!("{name}");
+    } else {
         println!("{line}");
     }
     Ok(0)
@@ -1132,6 +1142,7 @@ mod tests {
             "--timeout",
             "--mode",
             "--allow-token",
+            "--wlr",
             "--center",
             "--prompt",
         ] {

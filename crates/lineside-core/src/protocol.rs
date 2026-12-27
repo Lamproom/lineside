@@ -6,6 +6,7 @@ use crate::Anchor;
 use crate::geom::Desk;
 use crate::model::{Shot, Snapshot};
 use crate::pick::{Mode, Selection};
+use crate::share::Source;
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -126,16 +127,11 @@ pub enum Request {
     Decline {
         ask: u64,
     },
-    /// xdg-desktop-portal-hyprland's picker: what to share, as its
-    /// selection line.
-    Share {
-        /// `XDPH_WINDOW_SHARING_LIST`, to name a window the way it knows.
-        #[serde(default)]
-        windows: String,
-        #[serde(default)]
-        allow_token: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session: Option<Session>,
+    /// A portal asks what to share.
+    Share(ShareAsk),
+    /// The portal gave up on the share with this token: its picker closes.
+    EndShare {
+        token: String,
     },
     /// The drawer says whether it is open: a shot waits for it to close
     /// first, so it is not in the picture.
@@ -160,6 +156,32 @@ pub enum Request {
     Outgoing {
         id: u64,
     },
+}
+
+/// What a portal asks for a share. The reply has the selection line, and
+/// the source it names.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct ShareAsk {
+    /// `XDPH_WINDOW_SHARING_LIST`, to name a window the way
+    /// xdg-desktop-portal-hyprland knows it.
+    pub windows: String,
+    pub allow_token: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<Session>,
+    /// What the portal can cast; every mode when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<Mode>,
+    /// The app that shares, when the portal says.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub app: String,
+    /// What the app shared before and may share again without asking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore: Option<Source>,
+    /// Names this ask for [`Request::EndShare`]. A portal that sends one
+    /// knows windows by the compositor's id, not from `windows`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
 /// The desktop session a click came from, for starting the drawer in it.
@@ -228,6 +250,9 @@ pub struct Reply {
     /// The share picker's line for the portal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<String>,
+    /// What that line shares, unless it is a region.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
     /// The pick was cancelled (Esc), or the ask declined: not a failure of
     /// Lineside's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -410,6 +435,26 @@ mod tests {
                 session: None
             }
         );
+        // What a share-pick of 0.6 sends, and what the portal does.
+        let r: Request =
+            serde_json::from_str(r#"{"cmd":"share","windows":"","allow_token":true}"#).unwrap();
+        let ask = ShareAsk {
+            allow_token: true,
+            ..Default::default()
+        };
+        assert_eq!(r, Request::Share(ask));
+        let ask = Request::Share(ShareAsk {
+            modes: vec![Mode::Monitor],
+            restore: Some(Source::Screen("DP-3".into())),
+            token: Some("7-0".into()),
+            ..Default::default()
+        });
+        let s = serde_json::to_string(&ask).unwrap();
+        assert_eq!(
+            s,
+            r#"{"cmd":"share","windows":"","allow_token":false,"modes":["monitor"],"restore":{"screen":"DP-3"},"token":"7-0"}"#
+        );
+        assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), ask);
         let s = serde_json::to_string(&Request::Decline { ask: 4 }).unwrap();
         assert_eq!(s, r#"{"cmd":"decline","ask":4}"#);
         let r: Request = serde_json::from_str(r#"{"cmd":"picked","id":2}"#).unwrap();

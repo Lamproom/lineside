@@ -194,7 +194,7 @@ is region, window or monitor.
 .I text
 is shown at the top of the picker's banner, to say what the selection is for.
 .TP
-.BR share\-pick " [" \-\-allow\-token ]
+.BR share\-pick " [" \-\-allow\-token " | " \-\-wlr ]
 The screen-share picker for xdg-desktop-portal-hyprland
 .RB ( custom_picker_binary ).
 Reads the portal's window list, asks for a monitor, a window or a region (or
@@ -213,6 +213,11 @@ flag, so the app's next share of the same source starts without the picker
 (unless
 .B share.restore
 is false).
+With
+.BR \-\-wlr ,
+the picker for xdg-desktop-portal-wlr
+.RB ( chooser_cmd " with " "chooser_type = simple" ):
+it asks for a monitor only and prints the bare output name.
 .TP
 .BR toggle " [" \-\-center ]
 Open or close the drawer next to the lamp that was clicked (waybar runs this).

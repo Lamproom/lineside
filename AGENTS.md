@@ -12,7 +12,7 @@ for whatever you change.
   (`geom.rs`), the picker's rules (`pick.rs`: every input in, a selection
   or nothing out), the marks drawn on a shot (`mark.rs`), the frozen frame and PNG work (`frame.rs`), naming and
   describing a shot (`meta.rs`), the shelf (`store.rs`), the share
-  picker's portal format and memory (`share.rs`), the colour names
+  picker's portal formats, rules and memory (`share.rs`), the colour names
   (`colour.rs`), the bar line, config, paths and the socket protocol. A new
   rule about what a click picks belongs in `pick.rs` with a test.
 - `lineside`: the daemon (`daemon.rs`: the socket, asks, the lamp's clock),
@@ -97,7 +97,7 @@ Commits are conventional, scoped by area: `core`, `pick`, `store`, `share`,
 Linux only (`platforms` in `docs/assets/suite.toml`), on Hyprland: the
 desk (monitors and windows) comes from Hyprland's socket, the freeze from
 `grim` (wlr-screencopy) and the share picker answers
-xdg-desktop-portal-hyprland. Another compositor would need its own
+xdg-desktop-portal-hyprland and xdg-desktop-portal-wlr (`--wlr`). Another compositor would need its own
 `capture::read_desk`.
 
 ## The installed copy

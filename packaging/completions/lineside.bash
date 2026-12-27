@@ -31,7 +31,7 @@ _lineside() {
         ls | list) COMPREPLY=($(compgen -W "--since --app --text --limit --json" -- "$cur")) ;;
         request) COMPREPLY=($(compgen -W "--timeout --json" -- "$cur")) ;;
         pick) COMPREPLY=($(compgen -W "--mode --prompt --json" -- "$cur")) ;;
-        share-pick) COMPREPLY=($(compgen -W "--allow-token" -- "$cur")) ;;
+        share-pick) COMPREPLY=($(compgen -W "--allow-token --wlr" -- "$cur")) ;;
         toggle | show) COMPREPLY=($(compgen -W "--center" -- "$cur")) ;;
         status) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
     esac

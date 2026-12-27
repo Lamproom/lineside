@@ -48,6 +48,7 @@ complete -c lineside -n "__fish_seen_subcommand_from request" -l timeout -x -a "
 complete -c lineside -n "__fish_seen_subcommand_from pick" -l mode -x -a "region window monitor" -d 'what to pick'
 complete -c lineside -n "__fish_seen_subcommand_from pick" -l prompt -x -d 'what the selection is for'
 complete -c lineside -n "__fish_seen_subcommand_from share-pick" -l allow-token -d 'the portal allows a restore token'
+complete -c lineside -n "__fish_seen_subcommand_from share-pick" -l wlr -d 'print the bare output name, for xdg-desktop-portal-wlr'
 complete -c lineside -n "__fish_seen_subcommand_from toggle show" -l center -d 'open centered on the screen'
 complete -c lineside -n "__fish_seen_subcommand_from add" -l app -x -a "(__lineside_apps)" -d 'the app or tool it came from'
 complete -c lineside -n "__fish_seen_subcommand_from add" -l what -x -d 'what the picture shows'

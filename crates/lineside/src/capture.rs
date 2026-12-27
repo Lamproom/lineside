@@ -47,24 +47,7 @@ pub fn read_desk() -> Result<Desk> {
         .into_iter()
         .filter(|w| w.mapped && !w.hidden && w.has_geometry && w.width > 0.0 && w.height > 0.0)
         .filter(|w| w.pinned || shown(w.workspace_id))
-        .map(|w| geom::Window {
-            address: w.id,
-            class: w.app_id,
-            title: w.title,
-            pid: w.pid.unwrap_or(0),
-            rect: geom::Rect::new(
-                w.x.round() as i32,
-                w.y.round() as i32,
-                w.width.round() as i32,
-                w.height.round() as i32,
-            ),
-            workspace: w.workspace_id,
-            workspace_name: w.workspace_name,
-            floating: w.floating,
-            pinned: w.pinned,
-            fullscreen: w.fullscreen,
-            focus: w.focus_history_id.unwrap_or(i64::MAX),
-        })
+        .map(to_geom_window)
         .collect();
     windows.sort_by_key(|w| {
         let band = if w.pinned {
@@ -79,6 +62,19 @@ pub fn read_desk() -> Result<Desk> {
         (band, w.focus)
     });
     Ok(Desk { monitors, windows })
+}
+
+/// The monitors and every window that could be shared again, the ones on a
+/// hidden workspace and the ones niri gives no position for included.
+pub fn read_shareable() -> Result<Desk> {
+    if std::env::var_os("LINESIDE_DESK").is_some_and(|v| !v.is_empty()) {
+        return read_desk();
+    }
+    let windows = bar_anchor::windows().context("asking compositor for windows")?;
+    Ok(Desk {
+        monitors: read_monitors()?,
+        windows: windows.into_iter().map(to_geom_window).collect(),
+    })
 }
 
 /// The monitors alone (no window list), for callers that do not need windows.
@@ -102,6 +98,27 @@ pub fn read_monitors() -> Result<Vec<geom::Monitor>> {
         bail!("compositor lists no monitors");
     }
     Ok(monitors)
+}
+
+fn to_geom_window(w: bar_anchor::Window) -> geom::Window {
+    geom::Window {
+        address: w.id,
+        class: w.app_id,
+        title: w.title,
+        pid: w.pid.unwrap_or(0),
+        rect: geom::Rect::new(
+            w.x.round() as i32,
+            w.y.round() as i32,
+            w.width.round() as i32,
+            w.height.round() as i32,
+        ),
+        workspace: w.workspace_id,
+        workspace_name: w.workspace_name,
+        floating: w.floating,
+        pinned: w.pinned,
+        fullscreen: w.fullscreen,
+        focus: w.focus_history_id.unwrap_or(i64::MAX),
+    }
 }
 
 fn to_geom_monitor(m: bar_anchor::Monitor) -> geom::Monitor {

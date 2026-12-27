@@ -68,7 +68,7 @@ _lineside() {
             ;;
         request) _arguments '--timeout[give up after this long]:span:(30m 2h 1d)' $json ;;
         pick) _arguments '--mode[what to pick]:mode:(region window monitor)' '--prompt[what the selection is for]:text:' $json ;;
-        share-pick) _arguments '--allow-token[the portal allows a restore token (ignored)]' ;;
+        share-pick) _arguments '--allow-token[the portal allows a restore token (ignored)]' '--wlr[print the bare output name, for xdg-desktop-portal-wlr]' ;;
         toggle|show) _arguments '--center[open centered on the screen]' ;;
         status) _arguments $json ;;
     esac

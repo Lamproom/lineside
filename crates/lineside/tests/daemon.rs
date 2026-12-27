@@ -515,6 +515,21 @@ fn shares_without_asking_when_told() {
     );
 }
 
+#[test]
+fn a_wlroots_share_is_a_bare_output_name() {
+    let mut r = Rig::new("wlr", "[share]\nask = true\n");
+    r.up();
+    let board = r.board();
+    let share = r.spawn(&["share-pick", "--wlr"]);
+    let pick = next_pick(&board);
+    assert_eq!(pick.modes, [Mode::Monitor], "it casts whole monitors only");
+    r.request(&Request::Picked {
+        id: pick.id,
+        selection: select(Mode::Monitor, Rect::new(200, 0, 200, 100), "RIGHT"),
+    });
+    assert_eq!(done(share).1, "RIGHT");
+}
+
 /// Layover's night light is off for as long as a colour is picked, however
 /// the pick ends.
 #[test]

@@ -114,7 +114,7 @@ lineside last [N] [--path | --json] [--original]  the Nth newest outgoing shot (
 lineside ls [--since SPAN] [--app NAME] [--text WORDS] [--limit N] [--json]
 lineside request WHAT [--timeout SPAN] [--json]   ask for a shot and wait for it
 lineside pick [--mode MODE] [--prompt TEXT] [--json]  a selection, no shot (X,Y WxH like slurp)
-lineside share-pick                               the screen-share picker for the portal
+lineside share-pick [--wlr]                       the screen-share picker for the portal
 lineside toggle [--center] | show | hide          the drawer
 lineside status [--json]                          today's count, the shelf, waiting asks
 lineside bar                                      the waybar module (JSON lines)
@@ -215,6 +215,18 @@ screencopy {
 `systemctl --user restart xdg-desktop-portal-hyprland` picks that up. Shots
 already in `~/Pictures/Screenshots` join the shelf the first time the daemon
 starts; they keep their names.
+
+### Sharing the screen on sway and wlroots
+
+On sway and other wlroots compositors, Lineside is the chooser of
+xdg-desktop-portal-wlr:
+
+```ini
+# ~/.config/xdg-desktop-portal-wlr/config
+[screencast]
+chooser_type = simple
+chooser_cmd = lineside share-pick --wlr
+```
 
 ### Coming from grim, slurp and swappy
 

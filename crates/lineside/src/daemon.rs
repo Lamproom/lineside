@@ -6,7 +6,7 @@
 //!   it, write the PNG, put
 //!   it on the shelf, move the `current.png` links, answer the agent that
 //!   asked.
-//! - A pick (Logbook, the share portal): the same picker on the live
+//! - A pick (Logbook, a share portal): the same picker on the live
 //!   screen, and the selection back.
 //! - An ask: an agent waits on its socket until a shot answers it, you
 //!   decline it, or its time runs out. The lamp is amber meanwhile.
@@ -22,14 +22,14 @@ use lineside_core::geom::Desk;
 use lineside_core::mark::Mark;
 use lineside_core::model::{Ask, LastRegion, Level, RECENT, Shot, Snapshot};
 use lineside_core::pick::{Mode, Selection};
-use lineside_core::protocol::{Event, PickSpec, Reply, Request, Session, SubKind};
+use lineside_core::protocol::{Event, PickSpec, Reply, Request, Session, ShareAsk, SubKind};
 use lineside_core::redact::{self, RedactBox};
-use lineside_core::share::{self, Memory};
+use lineside_core::share::{self, Answer, Memory, Source};
 use lineside_core::store::{Query, Store};
 use lineside_core::tidy::Tidied;
 use lineside_core::transport::{Listener, Stream};
 use lineside_core::{meta, now_ms, paths, time};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -68,6 +68,11 @@ pub struct State {
     fresh_until: u64,
     drawer_open: bool,
     share: Memory,
+    /// The token of the share whose pick is on screen, so its portal can
+    /// close it.
+    share_token: Option<String>,
+    /// Shares their portal gave up before their pick was on screen.
+    ended_shares: VecDeque<String>,
     /// The last region shot, for a retake.
     last_region: Option<LastRegion>,
     last_sync: Option<Instant>,
@@ -168,6 +173,8 @@ const PICK_LIMIT: Duration = Duration::from_secs(600);
 const BOARD_START: Duration = Duration::from_secs(6);
 /// Minimum interval between folder sync walks triggered by opening the drawer.
 const SYNC_DEBOUNCE: Duration = Duration::from_secs(30);
+/// How many given-up shares are remembered until their ask arrives.
+const ENDED_SHARES: usize = 16;
 
 struct TempFile(std::path::PathBuf);
 
@@ -348,10 +355,19 @@ impl Drop for Busy<'_> {
 
 /// Shows the picker and waits for its answer: `None` when it was
 /// cancelled.
-fn pick(d: &Shared, mut spec: PickSpec) -> Result<Option<Selection>> {
+fn pick(d: &Shared, mut spec: PickSpec, token: Option<&str>) -> Result<Option<Selection>> {
     let (tx, rx) = mpsc::channel();
     let id = {
         let mut st = d.lock();
+        if let Some(i) = st
+            .ended_shares
+            .iter()
+            .position(|t| Some(t.as_str()) == token)
+        {
+            st.ended_shares.remove(i);
+            return Ok(None);
+        }
+        st.share_token = token.map(String::from);
         st.next_id += 1;
         let id = st.next_id;
         spec.id = id;
@@ -371,6 +387,7 @@ fn pick(d: &Shared, mut spec: PickSpec) -> Result<Option<Selection>> {
         if st.pick.as_ref().is_some_and(|(p, _)| *p == id) {
             st.pick = None;
         }
+        st.share_token = None;
         st.pending.retain(|e| !matches!(e, Event::Pick { .. }));
         broadcast(&mut st.boards, &event_line(&Event::EndPick { id }));
         refresh(d, &mut st);
@@ -774,6 +791,7 @@ fn capture(
                 prompt,
                 pen: (mode != Mode::Colour && !read).then(|| pen.clone()),
             },
+            None,
         )?
     };
     let Some(sel) = sel else {
@@ -1032,6 +1050,7 @@ fn live_pick(
     modes: Vec<Mode>,
     prompt: Option<String>,
     session: Option<Session>,
+    token: Option<&str>,
 ) -> Result<(Desk, Option<Selection>)> {
     let _busy = Busy::claim(d)?;
     {
@@ -1053,61 +1072,94 @@ fn live_pick(
             prompt,
             pen: None,
         },
+        token,
     )?;
     Ok((desk, sel))
 }
 
-fn share_line(
-    d: &Shared,
-    windows: &str,
-    allow_token: bool,
-    session: Option<Session>,
-) -> Result<Reply> {
-    let (remember, ask, want, restore) = {
+/// What a portal's share gets: the last answer again, the configured
+/// monitor, what the app shared before, or what is picked.
+fn share_answer(d: &Shared, ask: ShareAsk) -> Result<Reply> {
+    let (cfg, again) = {
         let mut st = d.lock();
-        let secs = st.cfg.share.remember_secs;
-        let restore = allow_token && st.cfg.share.restore;
-        if let Some(line) = st.share.recall(now_ms(), secs) {
-            return Ok(Reply {
-                line: Some(share::restorable(&line, restore)),
-                ..Reply::ok()
-            });
-        }
-        (
-            secs,
-            st.cfg.share.ask,
-            st.cfg.share.monitor.clone(),
-            restore,
-        )
+        let cfg = st.cfg.share.clone();
+        let again = st
+            .share
+            .recall(now_ms(), cfg.remember_secs, &ask.app, &ask.modes);
+        (cfg, again)
     };
-    let line = if ask {
-        let (desk, sel) = live_pick(
-            d,
-            Mode::Monitor,
-            vec![Mode::Monitor, Mode::Window, Mode::Region],
-            Some("Share: click a monitor, or Tab for a window or a region".into()),
-            session,
-        )?;
-        let Some(sel) = sel else {
-            return Ok(Reply::cancelled("cancelled"));
-        };
-        let list = share::parse_windows(windows);
-        share::line(&sel, &desk, &list)
-            .ok_or_else(|| anyhow!("the portal does not list that window"))?
-    } else {
-        let desk = Desk {
+    let reply = |a: Answer| Reply {
+        line: Some(share::restorable(&a.line, ask.allow_token && cfg.restore)),
+        source: a.source,
+        ..Reply::ok()
+    };
+    if let Some(a) = again {
+        return Ok(reply(a));
+    }
+    let known = if ask.restore.is_some() {
+        capture::read_shareable()?
+    } else if !cfg.ask {
+        Desk {
             monitors: capture::read_monitors()?,
             windows: vec![],
-        };
-        share::default_monitor(&desk, &want).ok_or_else(|| anyhow!("no monitor to share"))?
+        }
+    } else {
+        Desk::default()
     };
-    if remember > 0 {
-        d.lock().share.remember(&line, now_ms());
+    let answer = match share::at_once(&cfg, &known, &ask.modes, ask.restore.as_ref()) {
+        Some(a) => a,
+        None => match share_pick(d, &ask)? {
+            Some(a) => a,
+            None => return Ok(Reply::cancelled("cancelled")),
+        },
+    };
+    if cfg.remember_secs > 0 {
+        d.lock().share.remember(&answer, &ask.app, now_ms());
     }
-    Ok(Reply {
-        line: Some(share::restorable(&line, restore)),
-        ..Reply::ok()
-    })
+    Ok(reply(answer))
+}
+
+/// The picker for a share; `None` when it was cancelled.
+fn share_pick(d: &Shared, ask: &ShareAsk) -> Result<Option<Answer>> {
+    let modes = if ask.modes.is_empty() {
+        vec![Mode::Monitor, Mode::Window, Mode::Region]
+    } else {
+        ask.modes.clone()
+    };
+    let (desk, sel) = live_pick(
+        d,
+        modes[0],
+        modes.clone(),
+        Some(share::prompt(&modes, &ask.app)),
+        ask.session.clone(),
+        ask.token.as_deref(),
+    )?;
+    let Some(sel) = sel else {
+        return Ok(None);
+    };
+    let source = Source::of(&sel);
+    if ask.token.is_some() {
+        let source = source.ok_or_else(|| anyhow!("the portal cannot share a region"))?;
+        return Ok(Some(Answer::of(source)));
+    }
+    let line = share::line(&sel, &desk, &share::parse_windows(&ask.windows))
+        .ok_or_else(|| anyhow!("the portal does not list that window"))?;
+    Ok(Some(Answer { line, source }))
+}
+
+/// The portal gave a share up: its pick closes, or never opens.
+fn end_share(d: &Shared, token: String) {
+    let mut st = d.lock();
+    if st.share_token.as_ref() == Some(&token) {
+        if let Some((_, tx)) = st.pick.take() {
+            let _ = tx.send(None);
+        }
+        return;
+    }
+    if st.ended_shares.len() == ENDED_SHARES {
+        st.ended_shares.pop_front();
+    }
+    st.ended_shares.push_back(token);
 }
 
 fn ask(d: &Shared, what: String, cwd: String, timeout: Duration) -> Reply {
@@ -1363,15 +1415,15 @@ fn handle(d: Shared, stream: Stream) {
                 modes,
                 prompt,
                 session,
-            } => reply_of(
-                live_pick(&d, mode, modes, prompt, session).map(|(_, sel)| match sel {
+            } => reply_of(live_pick(&d, mode, modes, prompt, session, None).map(
+                |(_, sel)| match sel {
                     Some(sel) => Reply {
                         selection: Some(sel),
                         ..Reply::ok()
                     },
                     None => Reply::cancelled("cancelled"),
-                }),
-            ),
+                },
+            )),
             Request::Picked { id, selection } => {
                 let mut st = d.lock();
                 match st.pick.take() {
@@ -1444,11 +1496,11 @@ fn handle(d: Shared, stream: Stream) {
                     None => Reply::err("that ask is over"),
                 }
             }
-            Request::Share {
-                windows,
-                allow_token,
-                session,
-            } => reply_of(share_line(&d, &windows, allow_token, session)),
+            Request::Share(ask) => reply_of(share_answer(&d, ask)),
+            Request::EndShare { token } => {
+                end_share(&d, token);
+                Reply::ok()
+            }
             Request::Add {
                 path,
                 app,
@@ -1824,6 +1876,8 @@ pub fn run() -> Result<i32> {
             fresh_until: 0,
             drawer_open: false,
             share: Memory::default(),
+            share_token: None,
+            ended_shares: VecDeque::new(),
             last_region: load_last_region(),
             last_sync: Some(Instant::now()),
             syncing: false,
