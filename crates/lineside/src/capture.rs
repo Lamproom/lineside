@@ -19,44 +19,116 @@ pub const HIDE_SETTLE: Duration = Duration::from_millis(100);
 
 /// The monitors and the windows they show. `LINESIDE_DESK` names a JSON
 /// file with `monitors` and `clients` (what `hyprctl -j` prints), for tests
-/// and for compositors other than Hyprland.
+/// and for overrides.
 pub fn read_desk() -> Result<Desk> {
-    let (monitors, clients) = match std::env::var_os("LINESIDE_DESK").filter(|v| !v.is_empty()) {
-        Some(file) => {
-            let text = std::fs::read_to_string(&file)
-                .with_context(|| format!("reading {}", Path::new(&file).display()))?;
-            let v: serde_json::Value = serde_json::from_str(&text)?;
-            (v["monitors"].to_string(), v["clients"].to_string())
+    if let Some(file) = std::env::var_os("LINESIDE_DESK").filter(|v| !v.is_empty()) {
+        let text = std::fs::read_to_string(&file)
+            .with_context(|| format!("reading {}", Path::new(&file).display()))?;
+        let v: serde_json::Value = serde_json::from_str(&text)?;
+        let monitors = geom::parse_monitors(&v["monitors"].to_string());
+        if monitors.is_empty() {
+            bail!("compositor lists no monitors");
         }
-        None => (
-            bar_anchor::hypr::query("j/monitors").context("asking Hyprland for monitors")?,
-            bar_anchor::hypr::query("j/clients").context("asking Hyprland for windows")?,
-        ),
-    };
-    let monitors = geom::parse_monitors(&monitors);
-    if monitors.is_empty() {
-        bail!("Hyprland lists no monitors");
+        let windows = geom::parse_windows(&v["clients"].to_string(), &monitors);
+        return Ok(Desk { monitors, windows });
     }
-    let windows = geom::parse_windows(&clients, &monitors);
+    let monitors: Vec<geom::Monitor> = bar_anchor::monitors()
+        .context("asking compositor for monitors")?
+        .into_iter()
+        .map(to_geom_monitor)
+        .collect();
+    if monitors.is_empty() {
+        bail!("compositor lists no monitors");
+    }
+    let raw_windows = bar_anchor::windows().context("asking compositor for windows")?;
+    let shown = |ws: i64| monitors.iter().any(|m| m.workspaces.contains(&ws));
+    let mut windows: Vec<geom::Window> = raw_windows
+        .into_iter()
+        .filter(|w| w.mapped && !w.hidden && w.has_geometry && w.width > 0.0 && w.height > 0.0)
+        .filter(|w| w.pinned || shown(w.workspace_id))
+        .map(|w| geom::Window {
+            address: w.id,
+            class: w.app_id,
+            title: w.title,
+            pid: w.pid.unwrap_or(0),
+            rect: geom::Rect::new(
+                w.x.round() as i32,
+                w.y.round() as i32,
+                w.width.round() as i32,
+                w.height.round() as i32,
+            ),
+            workspace: w.workspace_id,
+            workspace_name: w.workspace_name,
+            floating: w.floating,
+            pinned: w.pinned,
+            fullscreen: w.fullscreen,
+            focus: w.focus_history_id.unwrap_or(i64::MAX),
+        })
+        .collect();
+    windows.sort_by_key(|w| {
+        let band = if w.pinned {
+            0
+        } else if w.fullscreen {
+            1
+        } else if w.floating {
+            2
+        } else {
+            3
+        };
+        (band, w.focus)
+    });
     Ok(Desk { monitors, windows })
 }
 
-/// The monitors alone (no window list), for callers that do not need `j/clients`.
+/// The monitors alone (no window list), for callers that do not need windows.
 pub fn read_monitors() -> Result<Vec<geom::Monitor>> {
-    let raw = match std::env::var_os("LINESIDE_DESK").filter(|v| !v.is_empty()) {
-        Some(file) => {
-            let text = std::fs::read_to_string(&file)
-                .with_context(|| format!("reading {}", Path::new(&file).display()))?;
-            let v: serde_json::Value = serde_json::from_str(&text)?;
-            v["monitors"].to_string()
+    if let Some(file) = std::env::var_os("LINESIDE_DESK").filter(|v| !v.is_empty()) {
+        let text = std::fs::read_to_string(&file)
+            .with_context(|| format!("reading {}", Path::new(&file).display()))?;
+        let v: serde_json::Value = serde_json::from_str(&text)?;
+        let monitors = geom::parse_monitors(&v["monitors"].to_string());
+        if monitors.is_empty() {
+            bail!("compositor lists no monitors");
         }
-        None => bar_anchor::hypr::query("j/monitors").context("asking Hyprland for monitors")?,
-    };
-    let monitors = geom::parse_monitors(&raw);
+        return Ok(monitors);
+    }
+    let monitors: Vec<geom::Monitor> = bar_anchor::monitors()
+        .context("asking compositor for monitors")?
+        .into_iter()
+        .map(to_geom_monitor)
+        .collect();
     if monitors.is_empty() {
-        bail!("Hyprland lists no monitors");
+        bail!("compositor lists no monitors");
     }
     Ok(monitors)
+}
+
+fn to_geom_monitor(m: bar_anchor::Monitor) -> geom::Monitor {
+    let mut workspaces = Vec::new();
+    let workspace_name = if let Some(active) = m.active_workspace {
+        workspaces.push(active.id);
+        active.name
+    } else {
+        String::new()
+    };
+    if let Some(special) = m.special_workspace
+        && special.id != 0
+    {
+        workspaces.push(special.id);
+    }
+    geom::Monitor {
+        name: m.name,
+        rect: geom::Rect::new(
+            m.x.round() as i32,
+            m.y.round() as i32,
+            m.width.round() as i32,
+            m.height.round() as i32,
+        ),
+        scale: if m.scale > 0.0 { m.scale } else { 1.0 },
+        focused: m.focused,
+        workspaces,
+        workspace_name,
+    }
 }
 
 /// Runs grim for the whole desk into `out` (a PPM, fast to write and read).
