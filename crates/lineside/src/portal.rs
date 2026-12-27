@@ -44,6 +44,10 @@ const CALL_WAIT: Duration = Duration::from_secs(5);
 /// How long niri gets to have a PipeWire stream ready.
 const STREAM_WAIT: Duration = Duration::from_secs(5);
 
+/// How many sessions are kept at once, so a caller that never closes its own
+/// cannot grow the table without end.
+const MAX_SESSIONS: usize = 64;
+
 /// `AvailableSourceTypes`, and a stream's `source_type`.
 const MONITOR: u32 = 1;
 const WINDOW: u32 = 2;
@@ -324,9 +328,12 @@ struct Entry {
 struct Table(HashMap<String, Entry>);
 
 impl Table {
-    fn open(&mut self, handle: &str, owner: &str) -> bool {
+    fn open(&mut self, handle: &str, owner: &str) -> Result<()> {
         if self.0.contains_key(handle) {
-            return false;
+            bail!("{handle} is already a session");
+        }
+        if self.0.len() >= MAX_SESSIONS {
+            bail!("no room for {handle}: {MAX_SESSIONS} sessions are open");
         }
         let entry = Entry {
             owner: owner.to_string(),
@@ -337,7 +344,7 @@ impl Table {
             stream: None,
         };
         self.0.insert(handle.to_string(), entry);
-        true
+        Ok(())
     }
 
     /// A session not started yet, for the one who made it.
@@ -528,8 +535,9 @@ impl Portal {
             log(format_args!("nobody to own {handle}"));
             return (FAILED, Vardict::new());
         };
-        if !self.lock().open(handle, owner) {
-            log(format_args!("{handle} is already a session"));
+        let opened = self.lock().open(handle, owner);
+        if let Err(e) = opened {
+            log(format_args!("{e:#}"));
             return (FAILED, Vardict::new());
         }
         let object = SessionObject {
@@ -1200,6 +1208,18 @@ mod tests {
     }
 
     #[test]
+    fn only_so_many_sessions_are_open() {
+        let mut t = Table::default();
+        for n in 0..MAX_SESSIONS {
+            t.open(&format!("/s{n}"), ":1.5").unwrap();
+        }
+        assert!(t.open("/more", ":1.5").is_err());
+        assert_eq!(t.0.len(), MAX_SESSIONS);
+        assert_eq!(t.close("/s0"), Some(None));
+        t.open("/more", ":1.5").unwrap();
+    }
+
+    #[test]
     fn each_cast_is_stopped_once() {
         let mutter = Mutter {
             bus: ":1.9".into(),
@@ -1208,7 +1228,7 @@ mod tests {
         let me = Some(":1.5");
         let begin = |t: &mut Table| {
             let (tx, rx) = mpsc::channel();
-            assert!(t.open("/a", ":1.5"));
+            t.open("/a", ":1.5").unwrap();
             assert!(t.select("/a", me, Wanted::default()));
             assert!(t.start("/a", me, tx).is_some());
             rx
@@ -1226,7 +1246,7 @@ mod tests {
 
         // Closed after that: the closer stops it, and only once.
         let rx = begin(&mut t);
-        assert!(!t.open("/a", ":1.6"), "a handle is one session");
+        assert!(t.open("/a", ":1.6").is_err(), "a handle is one session");
         assert!(t.casting("/a", &mutter));
         t.stream("/a", "/t/u1");
         t.added(":1.8", "/t/u1", 1);
