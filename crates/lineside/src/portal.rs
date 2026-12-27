@@ -257,9 +257,9 @@ impl Casting {
         }
     }
 
-    /// `Start`'s results. `saved` is what the app may share again without
-    /// asking.
-    fn results(&self, saved: Option<(u32, Saved)>) -> Result<Vardict> {
+    /// `Start`'s results. `persist` is what the app asked for, and `saved`
+    /// what it may share again without asking.
+    fn results(&self, persist: u32, saved: Option<Saved>) -> Result<Vardict> {
         let kind = match self.source {
             Source::Screen(_) => MONITOR,
             Source::Window { .. } => WINDOW,
@@ -275,9 +275,13 @@ impl Casting {
         }
         let streams = Variant::from(vec![(self.node, stream)]);
         let mut results: Vardict = HashMap::from([("streams".to_string(), owned(streams)?)]);
-        if let Some((persist, saved)) = saved {
-            results.insert("persist_mode".into(), owned(persist.into())?);
-            results.insert("restore_data".into(), owned(saved.variant())?);
+        if persist > 0 {
+            // 0 tells an app that asked to be remembered that it is not.
+            let given = if saved.is_some() { persist } else { 0 };
+            results.insert("persist_mode".into(), owned(given.into())?);
+            if let Some(saved) = saved {
+                results.insert("restore_data".into(), owned(saved.variant())?);
+            }
         }
         Ok(results)
     }
@@ -839,14 +843,11 @@ impl Start {
             Ok(p) => casting.describe(&p),
             Err(e) => log(format_args!("niri does not describe {stream}: {e:#}")),
         }
-        let saved = (self.wanted.persist > 0 && chosen.restorable).then(|| {
-            let saved = Saved {
-                desk: desk(),
-                source: chosen.source,
-            };
-            (self.wanted.persist, saved)
+        let saved = chosen.restorable.then(|| Saved {
+            desk: desk(),
+            source: chosen.source,
         });
-        Ok(casting.results(saved)?)
+        Ok(casting.results(self.wanted.persist, saved)?)
     }
 
     /// What to share: the daemon's answer, which may wait on you.
@@ -1250,7 +1251,7 @@ mod tests {
             desk: String::new(),
             source: c.source.clone(),
         };
-        let r = c.results(Some((2, saved))).unwrap();
+        let r = c.results(2, Some(saved)).unwrap();
         assert_eq!(r["streams"].value_signature().to_string(), "a(ua{sv})");
         assert_eq!(r["restore_data"].value_signature().to_string(), "(suv)");
         assert_eq!(*r["persist_mode"], Variant::U32(2));
@@ -1263,7 +1264,11 @@ mod tests {
             ("size", (1i32, 1i32).into()),
         ]));
         assert_eq!((c.position, c.size), (None, None));
-        assert!(!c.results(None).unwrap().contains_key("restore_data"));
+        // Asked to be remembered and not, then never asked.
+        let r = c.results(2, None).unwrap();
+        assert_eq!(*r["persist_mode"], Variant::U32(0));
+        assert!(!r.contains_key("restore_data"));
+        assert_eq!(c.results(0, None).unwrap().len(), 1);
     }
 
     #[test]

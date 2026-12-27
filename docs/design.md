@@ -358,7 +358,8 @@ hidden, embedded or as metadata. niri does the casting, through its
   The portal gives and gets `restore_data`, `(suv)`: `lineside`, 1 and a
   JSON string with the source and `NIRI_SOCKET`. A window is restored only
   in the same niri session and with the same class, since a new session
-  gives its ids to other windows.
+  gives its ids to other windows. An app that asked to be remembered and is
+  not gets `persist_mode` 0 and no `restore_data`.
 - niri keeps a cast until it is told to stop. So `Stop` is sent when the
   session or the request is closed, when the start fails, when the frontend
   leaves the bus and when the portal is told to quit. When niri ends the
