@@ -335,6 +335,9 @@ serves `org.freedesktop.impl.portal.ScreenCast` version 4 at
 hidden, embedded or as metadata. niri does the casting, through its
 `org.gnome.Mutter.ScreenCast`.
 
+- A session and its request belong to the bus name that made them. Any other
+  caller's `SelectSources` and `Start` fail, and its `Close` is
+  `AccessDenied`.
 - `SelectSources` keeps `types`, `cursor_mode`, `multiple` (one stream is
   given either way), `persist_mode` and `restore_data`. A cursor mode is one
   bit for the portal (1, 2, 4) and a number for Mutter (0, 1, 2).

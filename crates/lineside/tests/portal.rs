@@ -449,6 +449,15 @@ impl Frontend {
         self.call(&session(n), SESSION, "Close", &()).unwrap();
     }
 
+    /// Whether closing the object is refused, as it is for anyone but the
+    /// frontend that made it.
+    fn denied(&self, path: &str, iface: &str) -> bool {
+        matches!(
+            self.call(path, iface, "Close", &()),
+            Err(zbus::Error::FDO(e)) if matches!(*e, zbus::fdo::Error::AccessDenied(_))
+        )
+    }
+
     /// The object is served no more.
     fn gone(&self, path: &str, iface: &str) -> bool {
         self.call(path, iface, "Close", &()).is_err()
@@ -618,6 +627,47 @@ fn a_cancelled_share_takes_the_picker_down() {
     assert_eq!(start.join().unwrap().0, 2);
     until("the picker to go", || (!rig.picking()).then_some(()));
     assert_eq!(rig.niri.log(), Vec::<String>::new(), "nothing was cast");
+}
+
+#[test]
+fn only_its_frontend_reaches_a_session() {
+    let rig = Rig::new("owner", ASK, false);
+    let board = rig.board();
+    let f = rig.frontend();
+    let other = rig.frontend();
+    f.prepare(1, options(vec![("types", 2u32.into())]));
+
+    let (h, s) = (path(&handle(9)), path(&session(1)));
+    let monitors = options(vec![("types", 1u32.into())]);
+    let m = other
+        .call(PATH, CAST, "SelectSources", &(&h, &s, "app", monitors))
+        .unwrap();
+    let (code, _): (u32, Vardict) = m.body().deserialize().unwrap();
+    assert_eq!(code, 2);
+    assert_eq!(other.start(1).0, 2);
+    assert!(other.denied(&session(1), SESSION));
+
+    // None of that changed what the frontend asked for, or used up its start.
+    let start = f.starting(1);
+    let pick = next_pick(&board);
+    assert_eq!(pick.modes, [Mode::Window]);
+    assert!(other.denied(&handle(1), REQUEST));
+    assert!(other.denied(&session(1), SESSION));
+    assert!(rig.picking());
+    assert!(rig.request(&picked_kitty(&pick)).ok);
+    assert_eq!(start.join().unwrap().0, 0);
+    assert!(other.denied(&session(1), SESSION));
+    assert_eq!(rig.niri.count("stop"), 0);
+    f.close(1);
+    rig.stopped(1);
+
+    // The frontend's own cancel still works after someone else's.
+    f.prepare(2, options(vec![]));
+    let start = f.starting(2);
+    next_pick(&board);
+    assert!(other.denied(&handle(2), REQUEST));
+    f.call(&handle(2), REQUEST, "Close", &()).unwrap();
+    assert_eq!(start.join().unwrap().0, 1);
 }
 
 #[test]

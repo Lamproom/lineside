@@ -340,8 +340,14 @@ impl Table {
         true
     }
 
-    fn select(&mut self, handle: &str, wanted: Wanted) -> bool {
-        match self.0.get_mut(handle).filter(|e| !e.started) {
+    /// A session not started yet, for the one who made it.
+    fn unstarted(&mut self, handle: &str, caller: Option<&str>) -> Option<&mut Entry> {
+        let e = self.0.get_mut(handle)?;
+        (!e.started && caller == Some(e.owner.as_str())).then_some(e)
+    }
+
+    fn select(&mut self, handle: &str, caller: Option<&str>, wanted: Wanted) -> bool {
+        match self.unstarted(handle, caller) {
             Some(e) => {
                 e.wanted = wanted;
                 true
@@ -351,8 +357,13 @@ impl Table {
     }
 
     /// A session starts once.
-    fn start(&mut self, handle: &str, wake: mpsc::Sender<Wake>) -> Option<Wanted> {
-        let e = self.0.get_mut(handle).filter(|e| !e.started)?;
+    fn start(
+        &mut self,
+        handle: &str,
+        caller: Option<&str>,
+        wake: mpsc::Sender<Wake>,
+    ) -> Option<Wanted> {
+        let e = self.unstarted(handle, caller)?;
         e.started = true;
         e.wake = Some(wake);
         Some(e.wanted.clone())
@@ -476,6 +487,22 @@ async fn stop(conn: &Connection, m: &Mutter) {
         .await;
 }
 
+/// Who sent a call: its unique name, which the bus fills in.
+fn caller<'a>(header: &'a Header<'_>) -> Option<&'a str> {
+    header.sender().map(|s| s.as_str())
+}
+
+/// Any peer on the session bus can call an object here. Only the frontend
+/// that made it may close it.
+fn only_owner(header: &Header<'_>, owner: &str) -> zbus::fdo::Result<()> {
+    if caller(header) == Some(owner) {
+        return Ok(());
+    }
+    Err(zbus::fdo::Error::AccessDenied(
+        "only the caller that made it may close it".into(),
+    ))
+}
+
 fn log(what: impl std::fmt::Display) {
     eprintln!("lineside portal: {what}");
 }
@@ -497,14 +524,18 @@ impl Portal {
         #[zbus(connection)] conn: &Connection,
     ) -> (u32, Vardict) {
         let handle = session_handle.as_str();
-        let owner = header.sender().map(|s| s.to_string()).unwrap_or_default();
-        if !self.lock().open(handle, &owner) {
+        let Some(owner) = caller(&header) else {
+            log(format_args!("nobody to own {handle}"));
+            return (FAILED, Vardict::new());
+        };
+        if !self.lock().open(handle, owner) {
             log(format_args!("{handle} is already a session"));
             return (FAILED, Vardict::new());
         }
         let object = SessionObject {
             portal: self.clone(),
             handle: handle.to_string(),
+            owner: owner.to_string(),
         };
         match conn.object_server().at(handle, object).await {
             Ok(None) => (DONE, Vardict::new()),
@@ -525,12 +556,13 @@ impl Portal {
         session_handle: OwnedObjectPath,
         _app_id: String,
         options: Vardict,
+        #[zbus(header)] header: Header<'_>,
     ) -> (u32, Vardict) {
         let handle = session_handle.as_str();
         let chosen = Wanted::parse(&options, &desk()).and_then(|w| {
-            let open = self.lock().select(handle, w);
+            let open = self.lock().select(handle, caller(&header), w);
             open.then_some(())
-                .ok_or_else(|| anyhow!("{handle} is no session to choose for"))
+                .ok_or_else(|| anyhow!("{handle} is no session of the caller's to choose for"))
         });
         match chosen {
             Ok(()) => (DONE, Vardict::new()),
@@ -541,6 +573,8 @@ impl Portal {
         }
     }
 
+    // The portal's own arguments, and who sent them.
+    #[allow(clippy::too_many_arguments)]
     async fn start(
         &self,
         handle: OwnedObjectPath,
@@ -548,15 +582,22 @@ impl Portal {
         app_id: String,
         _parent_window: String,
         _options: Vardict,
+        #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] conn: &Connection,
     ) -> (u32, Vardict) {
         let session = session_handle.as_str().to_string();
         let (tx, rx) = mpsc::channel();
-        let Some(wanted) = self.lock().start(&session, tx.clone()) else {
-            log(format_args!("{session} is no session to start"));
+        let owner = caller(&header);
+        let Some(wanted) = self.lock().start(&session, owner, tx.clone()) else {
+            log(format_args!(
+                "{session} is no session of the caller's to start"
+            ));
             return (FAILED, Vardict::new());
         };
-        let request = RequestObject { wake: tx.clone() };
+        let request = RequestObject {
+            wake: tx.clone(),
+            owner: owner.unwrap_or_default().to_string(),
+        };
         let exported = matches!(
             conn.object_server().at(handle.as_str(), request).await,
             Ok(None)
@@ -605,12 +646,19 @@ impl Portal {
 struct SessionObject {
     portal: Portal,
     handle: String,
+    owner: String,
 }
 
 #[interface(name = "org.freedesktop.impl.portal.Session")]
 impl SessionObject {
-    async fn close(&self, #[zbus(connection)] conn: &Connection) {
+    async fn close(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+    ) -> zbus::fdo::Result<()> {
+        only_owner(&header, &self.owner)?;
         self.portal.end(conn, &self.handle, false).await;
+        Ok(())
     }
 
     #[zbus(signal)]
@@ -625,12 +673,15 @@ impl SessionObject {
 /// A `Start` under way, for the frontend to cancel.
 struct RequestObject {
     wake: mpsc::Sender<Wake>,
+    owner: String,
 }
 
 #[interface(name = "org.freedesktop.impl.portal.Request")]
 impl RequestObject {
-    async fn close(&self) {
+    async fn close(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<()> {
+        only_owner(&header, &self.owner)?;
         let _ = self.wake.send(Wake::Cancel);
+        Ok(())
     }
 }
 
@@ -1154,11 +1205,12 @@ mod tests {
             bus: ":1.9".into(),
             path: "/s/u1".into(),
         };
+        let me = Some(":1.5");
         let begin = |t: &mut Table| {
             let (tx, rx) = mpsc::channel();
             assert!(t.open("/a", ":1.5"));
-            assert!(t.select("/a", Wanted::default()));
-            assert!(t.start("/a", tx).is_some());
+            assert!(t.select("/a", me, Wanted::default()));
+            assert!(t.start("/a", me, tx).is_some());
             rx
         };
 
@@ -1183,8 +1235,8 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Wake::Added(3))));
         assert!(t.live("/a"));
         let (tx, _rx) = mpsc::channel();
-        assert!(t.start("/a", tx).is_none(), "a session starts once");
-        assert!(!t.select("/a", Wanted::default()));
+        assert!(t.start("/a", me, tx).is_none(), "a session starts once");
+        assert!(!t.select("/a", me, Wanted::default()));
         assert_eq!(t.cast_by(":1.9", Some("/s/u1")), ["/a"]);
         assert_eq!(t.cast_by(":1.9", None), ["/a"]);
         assert!(t.cast_by(":1.9", Some("/s/u2")).is_empty());
