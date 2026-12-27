@@ -65,6 +65,8 @@ Usage:
                                     xdg-desktop-portal-hyprland (custom_picker_binary);
                                     --wlr: for xdg-desktop-portal-wlr (chooser_cmd),
                                     monitors only, prints the bare output name
+  lineside portal                   the screen cast portal for niri, which D-Bus
+                                    starts when an app shares the screen
   lineside toggle [--center]        open or close the drawer from the clicked lamp
   lineside show [--center] | hide   open or close the drawer
   lineside status [--json]          today's count, the shelf and waiting asks
@@ -149,6 +151,8 @@ pub fn run(args: &[String]) -> Result<i32> {
         Some("request") => request(rest),
         Some("pick") => pick(rest),
         Some("share-pick") => share_pick(flag(rest, "--allow-token"), flag(rest, "--wlr")),
+        #[cfg(target_os = "linux")]
+        Some("portal") => crate::portal::run(),
         Some(cmd @ ("toggle" | "show")) => open(cmd == "toggle", rest),
         Some("hide") => {
             if lineside_core::transport::daemon_alive() {
@@ -937,7 +941,7 @@ fn restart() -> Result<i32> {
 
 /// Starts the daemon in the background when it is not running. One whose
 /// binary an upgrade replaced is swapped for the new one first.
-fn ensure_daemon() -> Result<()> {
+pub fn ensure_daemon() -> Result<()> {
     if let Ok(r) = lineside_core::protocol::request_within(&Request::Ping, Duration::from_secs(1))
         && (!r.stale || !stop_daemon())
     {
@@ -1143,6 +1147,7 @@ mod tests {
             "--mode",
             "--allow-token",
             "--wlr",
+            "portal",
             "--center",
             "--prompt",
         ] {

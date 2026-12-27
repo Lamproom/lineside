@@ -219,6 +219,18 @@ the picker for xdg-desktop-portal-wlr
 .RB ( chooser_cmd " with " "chooser_type = simple" ):
 it asks for a monitor only and prints the bare output name.
 .TP
+.B portal
+The screen cast portal for niri
+.RB ( org.freedesktop.impl.portal.ScreenCast ).
+D-Bus starts it when an app shares the screen. What is shared follows
+.B [share]
+in the config, as for
+.BR share\-pick ,
+and niri casts it.
+Name it in
+.I ~/.config/xdg\-desktop\-portal/niri\-portals.conf
+to use it.
+.TP
 .BR toggle " [" \-\-center ]
 Open or close the drawer next to the lamp that was clicked (waybar runs this).
 With

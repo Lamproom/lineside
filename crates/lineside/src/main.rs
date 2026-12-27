@@ -5,13 +5,15 @@ mod capture;
 mod cli;
 mod daemon;
 mod ocr;
+#[cfg(target_os = "linux")]
+mod portal;
 mod tidy;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // `lineside ls | head` should end quietly. The daemon keeps Rust's
-    // ignored SIGPIPE: a board or bar that goes away must not kill it.
-    if !matches!(args.first().map(String::as_str), Some("daemon")) {
+    // `lineside ls | head` should end quietly. The daemon and the portal
+    // keep Rust's ignored SIGPIPE: a peer that goes away must not kill them.
+    if !matches!(args.first().map(String::as_str), Some("daemon" | "portal")) {
         unsafe {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
         }

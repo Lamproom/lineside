@@ -115,6 +115,7 @@ lineside ls [--since SPAN] [--app NAME] [--text WORDS] [--limit N] [--json]
 lineside request WHAT [--timeout SPAN] [--json]   ask for a shot and wait for it
 lineside pick [--mode MODE] [--prompt TEXT] [--json]  a selection, no shot (X,Y WxH like slurp)
 lineside share-pick [--wlr]                       the screen-share picker for the portal
+lineside portal                                   the screen cast portal for niri
 lineside toggle [--center] | show | hide          the drawer
 lineside status [--json]                          today's count, the shelf, waiting asks
 lineside bar                                      the waybar module (JSON lines)
@@ -216,7 +217,23 @@ screencopy {
 already in `~/Pictures/Screenshots` join the shelf the first time the daemon
 starts; they keep their names.
 
-### Sharing the screen on sway and wlroots
+### Sharing the screen on niri, sway and wlroots
+
+On niri, Lineside is the screen cast portal itself: D-Bus starts
+`lineside portal` when an app shares the screen, and `[share]` in the config
+says whether you are asked. niri's own portal list goes first, so name
+Lineside in yours (`packaging/examples/niri-portals.conf`):
+
+```ini
+# ~/.config/xdg-desktop-portal/niri-portals.conf, beside niri's own lines
+org.freedesktop.impl.portal.ScreenCast=lineside;
+```
+
+A source build also needs `packaging/portal/lineside.portal` in
+`/usr/share/xdg-desktop-portal/portals/` and the file in `packaging/dbus` in
+`~/.local/share/dbus-1/services/`, with `Exec` set to the binary's full path.
+Then `systemctl --user restart xdg-desktop-portal`. The picker offers any
+monitor, and the windows niri gives a position for (the floating ones).
 
 On sway and other wlroots compositors, Lineside is the chooser of
 xdg-desktop-portal-wlr:

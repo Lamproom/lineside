@@ -25,6 +25,7 @@ _lineside() {
         'request:ask for a shot and wait for it'
         'pick:a selection on the live screen, no shot'
         'share-pick:the screen-share picker for the portal'
+        'portal:the screen cast portal for niri (D-Bus starts it)'
         'toggle:open or close the drawer from the clicked lamp'
         'show:open the drawer'
         'hide:close the drawer'

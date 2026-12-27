@@ -17,7 +17,8 @@ for whatever you change.
   rule about what a click picks belongs in `pick.rs` with a test.
 - `lineside`: the daemon (`daemon.rs`: the socket, asks, the lamp's clock),
   the capture glue (`capture.rs`: grim, wl-copy, the `current.png` links),
-  the CLI and the waybar module (one binary, `lineside`).
+  the screen cast portal for niri (`portal.rs`), the CLI and the waybar
+  module (one binary, `lineside`).
 - `lineside-board`: the Linux GTK4 layer-shell picker (`picker.rs`) and
   drawer (`drawer.rs`), and what their buttons do (`act.rs`). The drawer
   window, its placement next to the bar and the click outside are
@@ -32,7 +33,9 @@ Run cargo under `lowprio` on this desktop, one build at a time:
 `crates/lineside/tests/daemon.rs` runs the real daemon and CLI against a
 fake `grim` (a made-up frame), a fake `wl-copy` and a made-up desk
 (`LINESIDE_DESK`), and plays the board over the socket, so the tests never
-open a window or read the real screen. CI runs all of them plus
+open a window or read the real screen.
+`crates/lineside/tests/portal.rs` runs the portal on a private `dbus-daemon`
+with a stand-in for niri's `org.gnome.Mutter.ScreenCast`. CI runs all of them plus
 `cargo deny check` (`deny.toml`). Releases go through bar-anchor's shared
 release workflow: a `build: X.Y.Z` commit (the workspace version and the
 lock) with notes in `docs/releases/X.Y.Z.md`, written for users, then the
@@ -97,7 +100,8 @@ Commits are conventional, scoped by area: `core`, `pick`, `store`, `share`,
 Linux only (`platforms` in `docs/assets/suite.toml`), on Hyprland: the
 desk (monitors and windows) comes from Hyprland's socket, the freeze from
 `grim` (wlr-screencopy) and the share picker answers
-xdg-desktop-portal-hyprland and xdg-desktop-portal-wlr (`--wlr`). Another compositor would need its own
+xdg-desktop-portal-hyprland, xdg-desktop-portal-wlr (`--wlr`) and, on niri,
+Lineside's own portal. Another compositor would need its own
 `capture::read_desk`.
 
 ## The installed copy

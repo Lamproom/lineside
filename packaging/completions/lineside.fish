@@ -3,7 +3,7 @@ function __lineside_apps
     lineside ls --json --limit 300 2>/dev/null | string match -r -g '"app": *"([^"]*)"' | sort -u
 end
 
-set -l commands region retake window monitor colour color text pin keep tidy add last ls list request pick share-pick toggle show hide status bar daemon restart help
+set -l commands region retake window monitor colour color text pin keep tidy add last ls list request pick share-pick portal toggle show hide status bar daemon restart help
 complete -c lineside -f
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -l version -d 'print the version'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a region -d 'pick a region with two clicks and keep it'
@@ -24,6 +24,7 @@ complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a ls -d 'th
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a request -d 'ask for a shot and wait for it'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a pick -d 'a selection on the live screen, no shot'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a share-pick -d 'the screen-share picker for the portal'
+complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a portal -d 'the screen cast portal for niri (D-Bus starts it)'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a toggle -d 'open or close the drawer from the clicked lamp'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a show -d 'open the drawer'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a hide -d 'close the drawer'

@@ -20,3 +20,11 @@ serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The screen cast portal (`lineside portal`) on the session bus.
+zbus = { version = "6", default-features = false, features = ["default-rt", "service"] }
+# The Stream trait, to read zbus's signal streams one at a time.
+futures-core = "0.3"
+# Hands a cast made on its own thread back to the D-Bus method waiting on it.
+async-channel = "2"

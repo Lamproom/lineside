@@ -16,6 +16,8 @@ in the same commit as the behavior.
   something to show and no board is listening.
 - `lineside bar` is the waybar module: it subscribes to the socket and
   prints the daemon's lines.
+- `lineside portal` is the screen cast portal for niri, a process of its own
+  that D-Bus starts. It asks the daemon what to share.
 - The CLI talks to the socket and starts the daemon when none runs. A
   daemon whose binary an upgrade replaced is swapped for the new one by
   the next command.
@@ -324,6 +326,42 @@ asking.
 `lineside share-pick --wlr` is `chooser_cmd` for xdg-desktop-portal-wlr
 (`chooser_type = simple`). It offers monitors only and prints the bare
 output name (`DP-3`).
+
+## The portal
+
+`lineside portal` owns `org.freedesktop.impl.portal.desktop.lineside` and
+serves `org.freedesktop.impl.portal.ScreenCast` version 4 at
+`/org/freedesktop/portal/desktop`: monitors and windows, with the cursor
+hidden, embedded or as metadata. niri does the casting, through its
+`org.gnome.Mutter.ScreenCast`.
+
+- `SelectSources` keeps `types`, `cursor_mode`, `multiple` (one stream is
+  given either way), `persist_mode` and `restore_data`. A cursor mode is one
+  bit for the portal (1, 2, 4) and a number for Mutter (0, 1, 2).
+- `Start` sends the daemon `Share` with `modes`, `app`, `restore` and a
+  `token`. The daemon answers with a `source`: the last answer again, else
+  `share.monitor` with `ask = false`, else what `restore` names if it is
+  still there, else the picker with those modes. An app that takes only
+  windows is always asked. If the app gives up first, `EndShare {token}`
+  takes the picker down.
+- Then Mutter's `CreateSession`, `RecordMonitor` or `RecordWindow`, and
+  `Start`. niri may announce the PipeWire node (`PipeWireStreamAdded`)
+  before its `Start` returns, so one match rule on Mutter's signals is in
+  place before the portal owns its name, and the stream is known to the
+  session before `Start` is called. A node that is not there in 5 s fails
+  the share.
+- Restoring: the app holds a `restore_token` that only the frontend knows.
+  The portal gives and gets `restore_data`, `(suv)`: `lineside`, 1 and a
+  JSON string with the source and `NIRI_SOCKET`. A window is restored only
+  in the same niri session and with the same class, since a new session
+  gives its ids to other windows.
+- niri keeps a cast until it is told to stop. So `Stop` is sent when the
+  session or the request is closed, when the start fails, when the frontend
+  leaves the bus and when the portal is told to quit. When niri ends the
+  cast, or leaves the bus, the session says `Closed`. Either way its object
+  is gone; the request's goes when `Start` returns.
+- The picker offers the windows that have a position. niri gives one only to
+  floating windows.
 
 ## Protocol
 
