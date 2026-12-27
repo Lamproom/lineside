@@ -719,6 +719,9 @@ fn capture(
         )
     };
     capture::pause(wait + delay);
+    // The night light steps aside while a colour is picked, so the screen
+    // shows the colours that are read. It comes back when this ends.
+    let _true_colours = (mode == Mode::Colour).then(capture::TrueColours::ask);
     // Clean capture: other apps' popups and titles leave the frame while we
     // read the desk from Hyprland.
     let desk = if hide.is_empty() {
@@ -1142,6 +1145,8 @@ fn ask(d: &Shared, what: String, cwd: String, timeout: Duration) -> Reply {
 }
 
 fn retire(st: &mut State) -> ! {
+    // Exiting drops nothing, and a colour may be being picked.
+    capture::TrueColours::done();
     broadcast(&mut st.boards, &event_line(&Event::Quit));
     std::thread::sleep(Duration::from_millis(200));
     std::process::exit(0);

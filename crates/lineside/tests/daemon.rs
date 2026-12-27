@@ -104,6 +104,7 @@ impl Rig {
             .env("XDG_DATA_HOME", r.join("data"))
             .env_remove("TELEGRAPH_RUNTIME_DIR")
             .env_remove("TANNOY_RUNTIME_DIR")
+            .env_remove("LAYOVER_RUNTIME_DIR")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
             .env_remove("XDPH_WINDOW_SHARING_LIST")
@@ -512,6 +513,60 @@ fn shares_without_asking_when_told() {
         String::from_utf8_lossy(&o.stdout).trim(),
         "[SELECTION]/screen:LEFT"
     );
+}
+
+/// Layover's night light is off for as long as a colour is picked, however
+/// the pick ends.
+#[test]
+fn the_night_light_steps_aside_for_a_colour() {
+    let mut r = Rig::new("layover", "");
+    std::fs::create_dir_all(r.root.join("xdg/layover")).unwrap();
+    let layover =
+        std::os::unix::net::UnixListener::bind(r.root.join("xdg/layover/daemon.sock")).unwrap();
+    let (tx, heard) = mpsc::channel();
+    std::thread::spawn(move || {
+        for s in layover.incoming().flatten() {
+            let mut line = String::new();
+            let _ = BufReader::new(&s).read_line(&mut line);
+            let _ = tx.send(line);
+            // It answers with its lamp.
+            let _ =
+                (&s).write_all(b"{\"text\":\"\",\"alt\":\"\",\"class\":\"\",\"tooltip\":\"\"}\n");
+        }
+    });
+    let on = "{\"cmd\":\"picking\",\"on\":true}\n";
+    let off = "{\"cmd\":\"picking\",\"on\":false}\n";
+    let hear = || heard.recv_timeout(Duration::from_secs(5)).unwrap();
+    r.up();
+    let board = r.board();
+    for (selection, code) in [
+        (select(Mode::Colour, Rect::new(300, 5, 1, 1), "RIGHT"), 0),
+        (None, 1),
+    ] {
+        let c = r.spawn(&["colour"]);
+        let pick = next_pick(&board);
+        assert_eq!(hear(), on);
+        assert!(heard.try_recv().is_err(), "still off while picking");
+        r.request(&Request::Picked {
+            id: pick.id,
+            selection,
+        });
+        assert_eq!(done(c).0, Some(code));
+        assert_eq!(hear(), off);
+    }
+    // The daemon is told to quit in the middle of a pick.
+    let c = r.spawn(&["colour"]);
+    next_pick(&board);
+    assert_eq!(hear(), on);
+    let mut s = UnixStream::connect(r.root.join("run/lineside.sock")).unwrap();
+    writeln!(s, "{}", serde_json::to_string(&Request::Quit).unwrap()).unwrap();
+    assert_eq!(hear(), off);
+    done(c);
+    // A region leaves it alone: a shot is meant to look like the screen.
+    let _ = r.daemon.take().map(|mut d| d.wait());
+    r.up();
+    assert_eq!(r.run(&["monitor", "--focused"]).status.code(), Some(0));
+    assert!(heard.try_recv().is_err());
 }
 
 #[test]

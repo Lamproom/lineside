@@ -6,6 +6,7 @@ use lineside_core::geom::{self, Desk};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// How long the apps hide for: enough for grim, short enough that a title
@@ -156,6 +157,11 @@ pub fn grab(out: &Path) -> Result<()> {
 /// Lamproom app honours it), else `$XDG_RUNTIME_DIR/<app>/<app>.sock`.
 /// `None` for a name that is not a plain app name.
 pub fn app_socket(app: &str) -> Option<PathBuf> {
+    Some(app_dir(app)?.join(format!("{app}.sock")))
+}
+
+/// The directory an app keeps its socket in.
+fn app_dir(app: &str) -> Option<PathBuf> {
     let plain = !app.is_empty()
         && app
             .bytes()
@@ -164,13 +170,13 @@ pub fn app_socket(app: &str) -> Option<PathBuf> {
         return None;
     }
     let var = format!("{}_RUNTIME_DIR", app.to_ascii_uppercase().replace('-', "_"));
-    let dir = match std::env::var_os(&var).filter(|v| !v.is_empty()) {
-        Some(d) => PathBuf::from(d),
+    match std::env::var_os(&var).filter(|v| !v.is_empty()) {
+        Some(d) => Some(PathBuf::from(d)),
         None => {
-            PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?).join(app)
+            let run = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty())?;
+            Some(PathBuf::from(run).join(app))
         }
-    };
-    Some(dir.join(format!("{app}.sock")))
+    }
 }
 
 /// Asks each app to hide its popups and titles for `ms` milliseconds and
@@ -190,20 +196,67 @@ pub fn hide_for_capture(apps: &[String], ms: u64, wait: Duration) -> Vec<String>
 }
 
 fn ask_hide(sock: &Path, ms: u64, deadline: Instant) -> bool {
-    let ask = || -> std::io::Result<bool> {
-        let s = UnixStream::connect(sock)?;
-        let left = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(1));
-        s.set_read_timeout(Some(left))?;
-        s.set_write_timeout(Some(left))?;
-        (&s).write_all(format!("{{\"cmd\":\"hide_for_capture\",\"ms\":{ms}}}\n").as_bytes())?;
-        let mut line = String::new();
-        BufReader::new(&s).read_line(&mut line)?;
-        Ok(serde_json::from_str::<serde_json::Value>(&line)
-            .is_ok_and(|v| v["ok"] == serde_json::Value::Bool(true)))
-    };
-    ask().unwrap_or(false)
+    let left = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_millis(1));
+    let line = format!("{{\"cmd\":\"hide_for_capture\",\"ms\":{ms}}}\n");
+    ask_app(sock, &line, left).unwrap_or(false)
+}
+
+/// One request line on an app's socket, and whether it said yes. An error
+/// is an app that is not there or did not answer in time.
+fn ask_app(sock: &Path, line: &str, wait: Duration) -> std::io::Result<bool> {
+    let s = UnixStream::connect(sock)?;
+    s.set_read_timeout(Some(wait))?;
+    s.set_write_timeout(Some(wait))?;
+    (&s).write_all(line.as_bytes())?;
+    let mut said = String::new();
+    BufReader::new(&s).read_line(&mut said)?;
+    Ok(serde_json::from_str::<serde_json::Value>(&said)
+        .is_ok_and(|v| v["ok"] == serde_json::Value::Bool(true)))
+}
+
+/// How long Layover gets to answer.
+const LAYOVER_WAIT: Duration = Duration::from_millis(100);
+
+/// The Layover that was told a colour is being picked, until it is told the
+/// pick is over.
+static TOLD: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// While this lives, Layover's night light is off, so the screen shows the
+/// colours that are read from it. Costs nothing when Layover is not
+/// running, or too old to know the request.
+pub struct TrueColours(());
+
+impl TrueColours {
+    pub fn ask() -> TrueColours {
+        // Layover's socket is not named after it, as the other apps' are.
+        let sock = app_dir("layover").map(|d| d.join("daemon.sock"));
+        if let Some(sock) = sock.filter(|s| s.exists()) {
+            // Told the end too even when no answer comes: it may have heard.
+            *TOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(sock.clone());
+            let _ = ask_app(&sock, &picking_line(true), LAYOVER_WAIT);
+        }
+        TrueColours(())
+    }
+
+    /// Gives the night light back, once.
+    pub fn done() {
+        let told = TOLD.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(sock) = told {
+            let _ = ask_app(&sock, &picking_line(false), LAYOVER_WAIT);
+        }
+    }
+}
+
+impl Drop for TrueColours {
+    fn drop(&mut self) {
+        TrueColours::done();
+    }
+}
+
+fn picking_line(on: bool) -> String {
+    format!("{{\"cmd\":\"picking\",\"on\":{on}}}\n")
 }
 
 /// Puts a PNG on the clipboard. wl-copy stays behind to serve it; it is

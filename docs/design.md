@@ -49,6 +49,14 @@ runs no processes and has no GTK, so every rule below has a test there.
    that does not connect within 6 s fails the shot with "the picker did not
    start; see board.log". A pick open for 10 minutes is cancelled.
    `--active` and `--focused` skip the picker.
+
+   While a colour is picked (from before the freeze until the pick ends)
+   Layover's night light is off: the daemon sends
+   `{"cmd":"picking","on":true}` to its socket
+   (`LAYOVER_RUNTIME_DIR/daemon.sock`, else
+   `$XDG_RUNTIME_DIR/layover/daemon.sock`) and `"on":false` when the pick is made, cancelled or failed, or the
+   daemon is told to quit. It waits at most 100 ms for each answer, and an
+   absent or older Layover changes nothing.
 5. **Keep.** The daemon crops the frame, draws the marks on it, writes the PNG (to `.png.part`,
    then renamed), describes it, indexes it, answers an ask, starts the
    frost, makes the thumbnail, moves the links and copies it. Only the
