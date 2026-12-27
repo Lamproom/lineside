@@ -699,15 +699,15 @@ fn a_cast_niri_ends_closes_the_session() {
     until("the session to go", || {
         f.gone(&session(1), SESSION).then_some(())
     });
+    assert_eq!(rig.niri.count("stop"), 0, "niri had ended it already");
 
     // Told to quit, the portal leaves no cast behind.
     f.prepare(2, options(vec![]));
     assert_eq!(f.start(2).0, 0);
-    let before = rig.niri.count("stop");
     // SAFETY: a signal to a child that has not been waited for.
     unsafe { libc::kill(rig.portal.id() as i32, libc::SIGTERM) };
     assert!(rig.portal.wait().unwrap().success());
-    rig.stopped(before + 1);
+    rig.stopped(1);
     assert_eq!(rx.recv_timeout(WAIT).unwrap(), session(2));
 }
 

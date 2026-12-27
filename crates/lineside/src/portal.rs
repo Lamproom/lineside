@@ -461,12 +461,13 @@ impl Portal {
     }
 
     /// Ends a session: its cast stops and its object goes. `say` tells the
-    /// frontend, when it was not the one who ended it.
-    async fn end(&self, conn: &Connection, handle: &str, say: bool) {
+    /// frontend, when it was not the one who ended it. `stop_mutter` is false
+    /// when niri ended the cast or is gone: asking it to stop could only wait.
+    async fn end(&self, conn: &Connection, handle: &str, say: bool, stop_mutter: bool) {
         let Some(mutter) = self.lock().close(handle) else {
             return;
         };
-        if let Some(m) = mutter {
+        if let Some(m) = mutter.filter(|_| stop_mutter) {
             stop(conn, &m).await;
         }
         if say {
@@ -665,7 +666,7 @@ impl SessionObject {
         #[zbus(connection)] conn: &Connection,
     ) -> zbus::fdo::Result<()> {
         only_owner(&header, &self.owner)?;
-        self.portal.end(conn, &self.handle, false).await;
+        self.portal.end(conn, &self.handle, false, true).await;
         Ok(())
     }
 
@@ -931,7 +932,7 @@ async fn hear_niri(portal: Portal, conn: Connection, mut signals: MessageStream)
             (MUTTER_SESSION, "Closed") => {
                 let ended = portal.lock().cast_by(from.as_str(), Some(path.as_str()));
                 for handle in ended {
-                    portal.end(&conn, &handle, true).await;
+                    portal.end(&conn, &handle, true, false).await;
                 }
             }
             _ => {}
@@ -951,10 +952,10 @@ async fn hear_departures(portal: Portal, conn: Connection, mut signals: MessageS
             (table.owned_by(&name), table.cast_by(&name, None))
         };
         for handle in orphans {
-            portal.end(&conn, &handle, false).await;
+            portal.end(&conn, &handle, false, true).await;
         }
         for handle in uncast {
-            portal.end(&conn, &handle, true).await;
+            portal.end(&conn, &handle, true, false).await;
         }
     }
 }
@@ -1027,7 +1028,7 @@ pub fn run() -> Result<i32> {
             let handles = portal.lock().handles(|_| true);
             zbus::block_on(async {
                 for handle in handles {
-                    portal.end(&conn, &handle, true).await;
+                    portal.end(&conn, &handle, true, true).await;
                 }
                 let _ = conn.flush().await;
             });
