@@ -30,7 +30,7 @@ package = "lamproom-lineside-bin"
 # Run once after the package is installed and its stow package is linked.
 setup = [
   "systemctl --user enable --now lineside.service",
-  "systemctl --user restart xdg-desktop-portal-hyprland",
+  "systemctl --user restart xdg-desktop-portal",
 ]
 # Run after that, to check it.
 check = [
