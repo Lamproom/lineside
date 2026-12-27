@@ -230,7 +230,8 @@ org.freedesktop.impl.portal.ScreenCast=lineside;
 ```
 
 A source build also needs `packaging/portal/lineside.portal` in
-`/usr/share/xdg-desktop-portal/portals/` and the file in `packaging/dbus` in
+`/usr/share/xdg-desktop-portal/portals/` and
+`packaging/dbus/org.freedesktop.impl.portal.desktop.lineside.service` in
 `~/.local/share/dbus-1/services/`, with `Exec` set to the binary's full path.
 Then `systemctl --user restart xdg-desktop-portal`. The picker offers any
 monitor, and the windows niri gives a position for (the floating ones).
