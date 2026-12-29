@@ -358,7 +358,12 @@ mod tests {
         let key = vec![0x42_u8; 32];
         let key_hex = redact::hex_encode(&key);
         let want = redact::hex_encode(&redact::hmac_sha256(&key, b"01m_custom"));
-        let srv = std::thread::spawn(move || {
+        // The server says what it was asked on a channel, never joined: a
+        // client that stops short (one batch, not two) fails the test below
+        // instead of leaving it in accept() forever. Joined, it once hung a
+        // test run on a build machine for 61 hours (2026-12-26).
+        let (heard, asked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
             let mut batch_num = 0usize;
             for conn in listener.incoming().take(3) {
                 let Ok(mut s) = conn else { return };
@@ -367,7 +372,9 @@ mod tests {
                     return;
                 }
                 let req: serde_json::Value = serde_json::from_str(&line).unwrap();
-                let reply = match req.get("op").and_then(serde_json::Value::as_str) {
+                let op = req.get("op").and_then(serde_json::Value::as_str);
+                let _ = heard.send(op.unwrap_or("").to_string());
+                let reply = match op {
                     Some("digest_key") => json!({
                         "key": key_hex,
                         "key_id": "k1",
@@ -410,7 +417,14 @@ mod tests {
             });
         }
         assert_eq!(match_words_on(&partial_sock, &many_words), want_box);
-        let _ = srv.join();
+        let ops: Vec<String> = (0..3)
+            .map_while(|_| asked.recv_timeout(std::time::Duration::from_secs(5)).ok())
+            .collect();
+        assert_eq!(
+            ops,
+            ["digest_key", "match_digests", "match_digests"],
+            "the second batch is the one that fails"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
