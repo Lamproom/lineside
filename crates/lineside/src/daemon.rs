@@ -965,6 +965,7 @@ fn answer_ask(
     Some(place)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture(
     d: &Shared,
     mode: Mode,
@@ -973,6 +974,7 @@ fn capture(
     answer: Option<u64>,
     session: Option<Session>,
     read: bool,
+    token: Option<String>,
 ) -> Result<Reply> {
     let _busy = Busy::claim(d)?;
     let last = d.lock().last_region.clone();
@@ -1064,7 +1066,7 @@ fn capture(
                 prompt,
                 pen: (mode != Mode::Colour && !read).then(|| pen.clone()),
             },
-            None,
+            token.as_deref(),
         )?
     };
     let Some(sel) = sel else {
@@ -1663,6 +1665,7 @@ fn handle(d: Shared, stream: Stream) {
                 None,
                 session,
                 false,
+                None,
             )),
             Request::Pin { id, session } => reply_of(pin(&d, id, session)),
             Request::Keep { id, on } => {
@@ -1686,6 +1689,7 @@ fn handle(d: Shared, stream: Stream) {
                 delay_ms,
                 answer,
                 session,
+                token,
             } => reply_of(capture(
                 &d,
                 mode,
@@ -1694,6 +1698,7 @@ fn handle(d: Shared, stream: Stream) {
                 answer,
                 session,
                 false,
+                token,
             )),
             Request::Text { mode, now, session } => reply_of(capture(
                 &d,
@@ -1703,6 +1708,7 @@ fn handle(d: Shared, stream: Stream) {
                 None,
                 session,
                 true,
+                None,
             )),
             Request::Pick {
                 mode,

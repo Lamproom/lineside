@@ -94,6 +94,9 @@ pub enum Request {
         answer: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<Session>,
+        /// Names this capture for [`Request::EndShare`] cancellation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
     },
     /// A selection on the live screen, no shot: for Logbook's screen
     /// recording and the share picker.
@@ -448,7 +451,8 @@ mod tests {
                 now: false,
                 delay_ms: 0,
                 answer: None,
-                session: None
+                session: None,
+                token: None,
             }
         );
         // What a share-pick of 0.6 sends, and what the portal does.

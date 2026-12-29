@@ -240,8 +240,18 @@ impl Rig {
         // Not under target/: a Unix socket's path must be short.
         let dir = std::env::temp_dir().join(format!("lineside-p-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        for d in ["config", "xdg", "shots"] {
+        for d in ["bin", "config", "xdg", "shots"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let grim = dir.join("bin/grim");
+            std::fs::write(
+                &grim,
+                "#!/bin/sh\nout=\"$3\"\n{ printf 'P6\\n400 100\\n255\\n'; i=0; while [ $i -lt 100 ]; do head -c 600 /dev/zero; head -c 600 /dev/zero | tr '\\0' '\\200'; i=$((i+1)); done; } > \"$out\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&grim, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         std::fs::write(dir.join("config/config.toml"), config).unwrap();
         std::fs::write(dir.join("desk.json"), DESK).unwrap();
@@ -258,9 +268,15 @@ impl Rig {
                 .await
         })
         .unwrap();
+        let path_env = format!(
+            "{}:{}",
+            dir.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
         let spawn = |what: &str| {
             Command::new(env!("CARGO_BIN_EXE_lineside"))
                 .arg(what)
+                .env("PATH", &path_env)
                 .env("HOME", &dir)
                 .env("LINESIDE_CONFIG_DIR", dir.join("config"))
                 .env("LINESIDE_STATE_DIR", dir.join("state"))
@@ -745,4 +761,99 @@ fn a_stream_that_never_comes_is_given_up() {
     f.call(&handle(2), REQUEST, "Close", &()).unwrap();
     assert_eq!(start.join().unwrap().0, 1);
     rig.stopped(2);
+}
+
+#[test]
+fn screenshot_portal_exposes_targets_and_supports_cancel_and_pick_color() {
+    let rig = Rig::new("shot", NOASK, false);
+    let f = rig.frontend();
+    let shot_iface = "org.freedesktop.impl.portal.Screenshot";
+
+    for (name, want) in [("AvailableTargets", 15u32), ("version", 3u32)] {
+        let m = f
+            .call(
+                PATH,
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                &(shot_iface, name),
+            )
+            .unwrap();
+        let v: OwnedVariant = m.body().deserialize().unwrap();
+        assert_eq!(*v, Variant::U32(want), "{name}");
+    }
+
+    // Non-interactive Screenshot returns a file:// URI to a saved PNG.
+    let h_now = path(&handle(88));
+    let m_now = f
+        .call(
+            PATH,
+            shot_iface,
+            "Screenshot",
+            &(
+                &h_now,
+                "app",
+                "",
+                options(vec![("interactive", false.into())]),
+            ),
+        )
+        .unwrap();
+    let (now_code, now_res): (u32, Vardict) = m_now.body().deserialize().unwrap();
+    assert_eq!(now_code, 0);
+    let uri: String = now_res["uri"].try_clone().unwrap().try_into().unwrap();
+    assert!(uri.starts_with("file://"), "unexpected uri: {uri}");
+    assert!(std::path::Path::new(uri.trim_start_matches("file://")).is_file());
+
+    // PickColor returns normalized (ddd) sRGB tuple from the grey right half (0x80).
+    let board = rig.board();
+    let f_col = f.clone();
+    let col_t = std::thread::spawn(move || {
+        let h = path(&handle(89));
+        let m = f_col
+            .call(
+                PATH,
+                shot_iface,
+                "PickColor",
+                &(&h, "app", "", options(vec![])),
+            )
+            .unwrap();
+        m.body().deserialize::<(u32, Vardict)>().unwrap()
+    });
+    let col_pick = next_pick(&board);
+    assert!(
+        rig.request(&Request::Picked {
+            id: col_pick.id,
+            selection: Some(Selection {
+                mode: Mode::Colour,
+                rect: Rect::new(250, 20, 1, 1),
+                monitor: "RIGHT".into(),
+                window: None,
+                marks: vec![],
+            }),
+        })
+        .ok
+    );
+    let (col_code, col_res) = col_t.join().unwrap();
+    assert_eq!(col_code, 0);
+    let (r, g, b): (f64, f64, f64) = col_res["color"].try_clone().unwrap().try_into().unwrap();
+    assert!((r - 128.0 / 255.0).abs() < 0.01, "r={r}");
+    assert!((g - 128.0 / 255.0).abs() < 0.01, "g={g}");
+    assert!((b - 128.0 / 255.0).abs() < 0.01, "b={b}");
+
+    // Cancel an interactive screenshot request via Request.Close.
+    let f_bg = f.clone();
+    let handle_t = std::thread::spawn(move || {
+        let h = path(&handle(90));
+        let m = f_bg
+            .call(
+                PATH,
+                shot_iface,
+                "Screenshot",
+                &(&h, "app", "", options(vec![("interactive", true.into())])),
+            )
+            .unwrap();
+        m.body().deserialize::<(u32, Vardict)>().unwrap()
+    });
+    let _pick = next_pick(&board);
+    f.call(&handle(90), REQUEST, "Close", &()).unwrap();
+    assert_eq!(handle_t.join().unwrap().0, 1);
 }

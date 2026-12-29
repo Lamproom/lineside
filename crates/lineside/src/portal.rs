@@ -1001,7 +1001,12 @@ async fn hear_niri(portal: Portal, conn: Connection, mut signals: MessageStream)
 
 /// Names that leave the bus: a frontend takes its sessions with it, and a
 /// compositor its casts.
-async fn hear_departures(portal: Portal, conn: Connection, mut signals: MessageStream) {
+async fn hear_departures(
+    portal: Portal,
+    shots: ScreenshotPortal,
+    conn: Connection,
+    mut signals: MessageStream,
+) {
     while let Some(m) = next(&mut signals).await {
         let Ok((name, _, _)) = m.body().deserialize::<(String, String, String)>() else {
             continue;
@@ -1016,6 +1021,7 @@ async fn hear_departures(portal: Portal, conn: Connection, mut signals: MessageS
         for handle in uncast {
             portal.end(&conn, &handle, true, false).await;
         }
+        shots.cancel_owner(&name);
     }
 }
 
@@ -1054,13 +1060,307 @@ fn when_told_to_quit(then: impl FnOnce() + Send + 'static) -> Result<()> {
     Ok(())
 }
 
+/// `org.freedesktop.impl.portal.Screenshot` (version 3) targets bitmask.
+const TARGET_SCREEN: u32 = 1;
+const TARGET_WINDOW: u32 = 2;
+const TARGET_AREA: u32 = 4;
+const TARGET_ACTIVE_WINDOW: u32 = 8;
+
+/// Converts a filesystem path into a percent-encoded `file://` URI.
+fn file_uri(path: &str) -> String {
+    let mut out = String::from("file://");
+    for b in path.bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Parses `#rrggbb` into normalized sRGB `(r, g, b)` in `[0.0, 1.0]`.
+fn parse_rgb_tuple(hex: &str) -> Result<(f64, f64, f64)> {
+    let clean = hex.trim().trim_start_matches('#');
+    if clean.len() != 6 {
+        bail!("invalid hex color `{hex}`");
+    }
+    let v = u32::from_str_radix(clean, 16).with_context(|| format!("invalid hex color `{hex}`"))?;
+    let r = ((v >> 16) & 0xff) as f64 / 255.0;
+    let g = ((v >> 8) & 0xff) as f64 / 255.0;
+    let b = (v & 0xff) as f64 / 255.0;
+    Ok((r, g, b))
+}
+
+fn screenshot_mode(options: &Vardict) -> Result<(Mode, bool)> {
+    let interactive = matches!(
+        options.get("interactive").map(|v| &**v),
+        Some(Variant::Bool(true))
+    );
+    match uint(options, "target") {
+        Some(TARGET_SCREEN) => Ok((Mode::Monitor, !interactive)),
+        Some(TARGET_WINDOW) => Ok((Mode::Window, false)),
+        Some(TARGET_AREA) => Ok((Mode::Region, false)),
+        Some(TARGET_ACTIVE_WINDOW) => Ok((Mode::Window, true)),
+        Some(other) => bail!("unsupported screenshot target: {other}"),
+        None if interactive => Ok((Mode::Region, false)),
+        None => Ok((Mode::Monitor, true)),
+    }
+}
+
+enum ShotWake {
+    Cancel,
+    Done(Result<Option<Vardict>>),
+}
+
+struct ShotRequestObject {
+    wake: mpsc::Sender<ShotWake>,
+    owner: String,
+}
+
+#[interface(name = "org.freedesktop.impl.portal.Request")]
+impl ShotRequestObject {
+    async fn close(&self, #[zbus(header)] header: Header<'_>) -> zbus::fdo::Result<()> {
+        only_owner(&header, &self.owner)?;
+        let _ = self.wake.send(ShotWake::Cancel);
+        Ok(())
+    }
+}
+
+struct ActiveShot {
+    owner: String,
+    token: String,
+    wake: mpsc::Sender<ShotWake>,
+}
+
+#[derive(Clone, Default)]
+struct ScreenshotPortal {
+    active: Arc<Mutex<HashMap<String, ActiveShot>>>,
+}
+
+impl ScreenshotPortal {
+    fn cancel_entries(&self, entries: Vec<ActiveShot>) {
+        for entry in entries {
+            let _ = entry.wake.send(ShotWake::Cancel);
+            end_share(entry.token);
+        }
+    }
+
+    fn cancel_owner(&self, owner: &str) {
+        let removed: Vec<ActiveShot> = {
+            let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, v)| v.owner == owner)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+        };
+        self.cancel_entries(removed);
+    }
+
+    fn cancel_all(&self) {
+        let removed: Vec<ActiveShot> = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        self.cancel_entries(removed);
+    }
+
+    async fn run_capture(
+        &self,
+        handle: OwnedObjectPath,
+        owner: String,
+        conn: &Connection,
+        mode: Mode,
+        now: bool,
+        want_colour: bool,
+    ) -> (u32, Vardict) {
+        static SHOT_ASKS: AtomicU64 = AtomicU64::new(0);
+        let handle_str = handle.as_str().to_owned();
+        if self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&handle_str)
+        {
+            return (FAILED, Vardict::new());
+        }
+        let token = format!(
+            "shot-{}-{}",
+            std::process::id(),
+            SHOT_ASKS.fetch_add(1, Ordering::Relaxed)
+        );
+        let (tx, rx) = mpsc::channel::<ShotWake>();
+        let request = ShotRequestObject {
+            wake: tx.clone(),
+            owner: owner.clone(),
+        };
+        if !matches!(
+            conn.object_server().at(handle_str.as_str(), request).await,
+            Ok(None)
+        ) {
+            return (FAILED, Vardict::new());
+        }
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                handle_str.clone(),
+                ActiveShot {
+                    owner,
+                    token: token.clone(),
+                    wake: tx.clone(),
+                },
+            );
+
+        let token_bg = token.clone();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<Option<Vardict>> {
+                crate::cli::ensure_daemon()?;
+                let r = protocol::request_waiting(&Request::Capture {
+                    mode,
+                    now,
+                    delay_ms: 0,
+                    answer: None,
+                    session: Session::current(),
+                    token: Some(token_bg),
+                })?;
+                if r.cancelled {
+                    return Ok(None);
+                }
+                if let Some(e) = r.error {
+                    bail!(e);
+                }
+                let mut results = Vardict::new();
+                if want_colour {
+                    let hex = r
+                        .colour
+                        .ok_or_else(|| anyhow!("daemon returned no colour"))?;
+                    let rgb = parse_rgb_tuple(&hex)?;
+                    results.insert("color".into(), owned(Variant::from(rgb))?);
+                } else {
+                    let shot = r
+                        .shot
+                        .ok_or_else(|| anyhow!("daemon returned no screenshot"))?;
+                    let out_r = protocol::request_within(
+                        &Request::Outgoing {
+                            id: shot.id,
+                            edited: false,
+                            crop: None,
+                            base_size: None,
+                            base_mtime: None,
+                        },
+                        Duration::from_secs(15),
+                    )?;
+                    if let Some(e) = out_r.error {
+                        bail!(e);
+                    }
+                    if !out_r.ok {
+                        bail!("outgoing screenshot refused");
+                    }
+                    let out_path = out_r
+                        .path
+                        .ok_or_else(|| anyhow!("daemon returned no outgoing screenshot path"))?;
+                    results.insert("uri".into(), owned(Variant::from(file_uri(&out_path)))?);
+                }
+                Ok(Some(results))
+            })();
+            let _ = tx.send(ShotWake::Done(res));
+        });
+
+        let (done_tx, done_rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let reply = match rx.recv() {
+                Ok(ShotWake::Cancel) => {
+                    end_share(token);
+                    (CANCELLED, Vardict::new())
+                }
+                Ok(ShotWake::Done(Ok(Some(results)))) => (DONE, results),
+                Ok(ShotWake::Done(Ok(None))) => (CANCELLED, Vardict::new()),
+                Ok(ShotWake::Done(Err(e))) => {
+                    log(format_args!("screenshot portal error: {e:#}"));
+                    (FAILED, Vardict::new())
+                }
+                Err(_) => (FAILED, Vardict::new()),
+            };
+            let _ = done_tx.send_blocking(reply);
+        });
+
+        let reply = done_rx.recv().await;
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&handle_str);
+        let _ = conn
+            .object_server()
+            .remove::<ShotRequestObject, _>(handle_str.as_str())
+            .await;
+        reply.unwrap_or_else(|_| (FAILED, Vardict::new()))
+    }
+}
+
+#[interface(name = "org.freedesktop.impl.portal.Screenshot")]
+impl ScreenshotPortal {
+    async fn screenshot(
+        &self,
+        handle: OwnedObjectPath,
+        _app_id: String,
+        _parent_window: String,
+        options: Vardict,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+    ) -> (u32, Vardict) {
+        let (mode, now) = match screenshot_mode(&options) {
+            Ok(m) => m,
+            Err(e) => {
+                log(format_args!("screenshot options error: {e:#}"));
+                return (FAILED, Vardict::new());
+            }
+        };
+        let owner = caller(&header).unwrap_or_default().to_string();
+        self.run_capture(handle, owner, conn, mode, now, false)
+            .await
+    }
+
+    async fn pick_color(
+        &self,
+        handle: OwnedObjectPath,
+        _app_id: String,
+        _parent_window: String,
+        _options: Vardict,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+    ) -> (u32, Vardict) {
+        let owner = caller(&header).unwrap_or_default().to_string();
+        self.run_capture(handle, owner, conn, Mode::Colour, false, true)
+            .await
+    }
+
+    #[zbus(property)]
+    async fn available_targets(&self) -> u32 {
+        TARGET_SCREEN | TARGET_WINDOW | TARGET_AREA | TARGET_ACTIVE_WINDOW
+    }
+
+    #[zbus(property, name = "version")]
+    async fn version(&self) -> u32 {
+        3
+    }
+}
+
 /// `lineside portal`. Runs until the bus goes away.
 pub fn run() -> Result<i32> {
     let portal = Portal::default();
+    let shots = ScreenshotPortal::default();
     let (conn, niri, departures) = zbus::block_on(async {
         let conn = zbus::connection::Builder::session()
             .method_timeout(CALL_WAIT)
             .serve_at(PATH, portal.clone())
+            .serve_at(PATH, shots.clone())
             .build()
             .await?;
         // Before the name is ours, so before any cast can start.
@@ -1082,8 +1382,9 @@ pub fn run() -> Result<i32> {
     .context("connecting to the session bus")?;
 
     {
-        let (portal, conn) = (portal.clone(), conn.clone());
+        let (portal, shots, conn) = (portal.clone(), shots.clone(), conn.clone());
         when_told_to_quit(move || {
+            shots.cancel_all();
             let handles = portal.lock().handles(|_| true);
             zbus::block_on(async {
                 for handle in handles {
@@ -1095,8 +1396,10 @@ pub fn run() -> Result<i32> {
         })?;
     }
     {
-        let (portal, conn) = (portal.clone(), conn.clone());
-        std::thread::spawn(move || zbus::block_on(hear_departures(portal, conn, departures)));
+        let (portal, shots, conn) = (portal.clone(), shots.clone(), conn.clone());
+        std::thread::spawn(move || {
+            zbus::block_on(hear_departures(portal, shots, conn, departures))
+        });
     }
     let flags = zbus::fdo::RequestNameFlags::DO_NOT_QUEUE;
     match zbus::block_on(conn.request_name_with_flags(NAME, flags)) {

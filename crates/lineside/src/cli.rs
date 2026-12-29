@@ -219,6 +219,7 @@ fn shoot(mode: Mode, args: &[String]) -> Result<i32> {
         delay_ms: delay(args)?,
         answer: None,
         session: Session::current(),
+        token: None,
     };
     let Some(r) = send_waiting(&req)? else {
         return Ok(1);
@@ -329,6 +330,7 @@ fn colour(notify: bool) -> Result<i32> {
         delay_ms: 0,
         answer: None,
         session: Session::current(),
+        token: None,
     };
     let Some(r) = send_waiting(&req)? else {
         return Ok(1);

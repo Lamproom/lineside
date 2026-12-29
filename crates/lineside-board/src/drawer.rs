@@ -1553,6 +1553,7 @@ impl Board {
                 delay_ms: 0,
                 answer,
                 session: lineside_core::protocol::Session::current(),
+                token: None,
             },
         );
     }
