@@ -13,6 +13,8 @@ fn main() {
 #[cfg(target_os = "linux")]
 mod act;
 #[cfg(target_os = "linux")]
+mod annotate;
+#[cfg(target_os = "linux")]
 mod drawer;
 #[cfg(target_os = "linux")]
 mod linux;

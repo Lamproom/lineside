@@ -474,12 +474,82 @@ impl Store {
         Ok(())
     }
 
+    /// Saves OCR text, word bounding boxes (with file mtime), redaction boxes,
+    /// current pixel dimensions, and optionally clears stale vector marks in one
+    /// statement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_scan_full(
+        &self,
+        id: u64,
+        width: u32,
+        height: u32,
+        clear_marks: bool,
+        text: &str,
+        words: &[crate::ocr::Word],
+        mtime_ms: u64,
+        boxes: &[crate::redact::RedactBox],
+    ) -> Result<()> {
+        let sql = if clear_marks {
+            "UPDATE shots SET width = ?1, height = ?2, marks = '[]', text = ?3, words = ?4, words_mtime = ?5, redactions = ?6 WHERE id = ?7"
+        } else {
+            "UPDATE shots SET width = ?1, height = ?2, text = ?3, words = ?4, words_mtime = ?5, redactions = ?6 WHERE id = ?7"
+        };
+        self.conn.execute(
+            sql,
+            params![
+                width,
+                height,
+                text,
+                serde_json::to_string(words)?,
+                mtime_ms as i64,
+                serde_json::to_string(boxes)?,
+                id as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Updates a shot's persisted redaction boxes.
     pub fn set_redactions(&self, id: u64, boxes: &[crate::redact::RedactBox]) -> Result<()> {
         self.conn.execute(
             "UPDATE shots SET redactions = ?1 WHERE id = ?2",
             params![serde_json::to_string(boxes)?, id as i64],
         )?;
+        Ok(())
+    }
+
+    /// Updates a shot's stored pixel dimensions after an edit (such as a crop).
+    pub fn set_size(&self, id: u64, width: u32, height: u32) -> Result<()> {
+        self.conn.execute(
+            "UPDATE shots SET width = ?1, height = ?2 WHERE id = ?3",
+            params![width, height, id as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Invalidates stale marks and OCR metadata after a shot file was edited
+    /// in place. When `clear_redactions` is false, existing `redactions` stay
+    /// intact until a rescan succeeds so secret handling can still fail closed.
+    pub fn mark_edited(
+        &self,
+        id: u64,
+        width: u32,
+        height: u32,
+        clear_redactions: bool,
+    ) -> Result<()> {
+        let mut sets = vec!["width = ?1", "height = ?2", "marks = '[]'"];
+        if self.has_text {
+            sets.push("text = NULL");
+        }
+        if self.has_words {
+            sets.push("words = NULL");
+            sets.push("words_mtime = 0");
+        }
+        if clear_redactions && self.has_redactions {
+            sets.push("redactions = '[]'");
+        }
+        let sql = format!("UPDATE shots SET {} WHERE id = ?3", sets.join(", "));
+        self.conn.execute(&sql, params![width, height, id as i64])?;
         Ok(())
     }
 

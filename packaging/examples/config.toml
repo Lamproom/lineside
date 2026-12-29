@@ -17,6 +17,9 @@ read_text = true
 # Black out detected secrets (token shapes and, when Signal Box answers,
 # granted secrets) on outgoing copies only, never on the kept shot.
 redact = true
+# How the screen is frozen before a pick: "auto" (built-in
+# zwlr-screencopy-v1 when advertised, else grim), "builtin", or "grim".
+capture = "auto"
 
 [shim]
 # Keep current.png (the newest captured shot) and last.png (the one before)
@@ -45,8 +48,10 @@ remember_secs = 60
 restore = true
 
 [edit]
-# The editor `e` opens a shot in; {file} is the shot. Unset: satty, else
-# swappy, writing the edit back over the shot.
+# Editor backend for `e`: "auto" (built-in Quick Annotate unless `command` is
+# set), "builtin", or "external" (`command`, else satty, else swappy).
+backend = "auto"
+# External editor command; {file} is the shot.
 # command = ["satty", "--filename", "{file}", "--output-filename", "{file}"]
 
 [bar]

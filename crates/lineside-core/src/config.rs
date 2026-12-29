@@ -47,6 +47,19 @@ pub enum TidyAction {
     Delete,
 }
 
+/// How the whole desk is frozen before a pick.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureBackend {
+    /// Built-in zwlr-screencopy-v1 when advertised, else grim.
+    #[default]
+    Auto,
+    /// Require built-in zwlr-screencopy-v1.
+    Builtin,
+    /// Always run grim.
+    Grim,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ShotsConfig {
@@ -66,6 +79,9 @@ pub struct ShotsConfig {
     /// Black out detected secrets (token shapes and, when broker answers,
     /// granted secrets) on outgoing copies only, never on the kept shot.
     pub redact: bool,
+    /// Which capture backend freezes the screen (`auto`, `builtin`, `grim`).
+    #[serde(default)]
+    pub capture: CaptureBackend,
 }
 
 impl Default for ShotsConfig {
@@ -76,6 +92,7 @@ impl Default for ShotsConfig {
             hide: vec!["telegraph".into(), "tannoy".into()],
             read_text: true,
             redact: true,
+            capture: CaptureBackend::Auto,
         }
     }
 }
@@ -185,13 +202,29 @@ impl Default for ShareConfig {
     }
 }
 
+/// Which editor `e` opens for a shot.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum EditBackend {
+    /// Built-in quick annotate unless `[edit] command` is set.
+    #[default]
+    Auto,
+    /// Always open the built-in quick annotate window.
+    Builtin,
+    /// Always run `[edit] command`, else satty, else swappy.
+    External,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct EditConfig {
     /// The editor `e` opens a shot in, as words; `{file}` is the shot. When
-    /// unset: satty, else swappy, whichever is installed. Either writes the
-    /// edit back over the shot.
+    /// unset and `backend` is `external`: satty, else swappy, whichever is
+    /// installed. Either writes the edit back over the shot.
     pub command: Option<Vec<String>>,
+    /// Editor backend (`auto`, `builtin`, `external`).
+    #[serde(default)]
+    pub backend: EditBackend,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -308,5 +341,27 @@ mod tests {
         assert_eq!(c.share.monitor, "DP-3");
         let c = Config::parse("[edit]\ncommand = [\"satty\", \"-f\", \"{file}\"]").unwrap();
         assert_eq!(c.edit.command.unwrap()[2], "{file}");
+        assert_eq!(c.shots.capture, CaptureBackend::Auto);
+        assert_eq!(c.edit.backend, EditBackend::Auto);
+    }
+
+    #[test]
+    fn capture_and_edit_backends_parse() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c.shots.capture, CaptureBackend::Auto);
+        assert_eq!(c.edit.backend, EditBackend::Auto);
+
+        let c = Config::parse("[shots]\ncapture = \"builtin\"\n[edit]\nbackend = \"external\"")
+            .unwrap();
+        assert_eq!(c.shots.capture, CaptureBackend::Builtin);
+        assert_eq!(c.edit.backend, EditBackend::External);
+
+        let c =
+            Config::parse("[shots]\ncapture = \"grim\"\n[edit]\nbackend = \"builtin\"").unwrap();
+        assert_eq!(c.shots.capture, CaptureBackend::Grim);
+        assert_eq!(c.edit.backend, EditBackend::Builtin);
+
+        assert!(Config::parse("[shots]\ncapture = \"slurp\"").is_err());
+        assert!(Config::parse("[edit]\nbackend = \"paint\"").is_err());
     }
 }

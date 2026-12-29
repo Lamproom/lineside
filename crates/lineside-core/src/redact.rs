@@ -1613,6 +1613,38 @@ pub fn merge_boxes(existing: &[RedactBox], extra: &[RedactBox]) -> Vec<RedactBox
     set.into_iter().collect()
 }
 
+/// Shifts and clips redaction boxes into `crop`'s coordinate space, dropping
+/// boxes that fall completely outside `crop`.
+pub fn shift_boxes(boxes: &[RedactBox], crop: &crate::geom::Rect) -> Vec<RedactBox> {
+    if crop.is_empty() {
+        return vec![];
+    }
+    let cx0 = i64::from(crop.x);
+    let cy0 = i64::from(crop.y);
+    let cx1 = i64::from(crop.right());
+    let cy1 = i64::from(crop.bottom());
+    let mut out = Vec::new();
+    for b in boxes {
+        let bx0 = i64::from(b.x);
+        let by0 = i64::from(b.y);
+        let bx1 = bx0 + i64::from(b.w);
+        let by1 = by0 + i64::from(b.h);
+        let ix0 = bx0.max(cx0);
+        let iy0 = by0.max(cy0);
+        let ix1 = bx1.min(cx1);
+        let iy1 = by1.min(cy1);
+        if ix1 > ix0 && iy1 > iy0 {
+            out.push(RedactBox {
+                x: (ix0 - cx0) as u32,
+                y: (iy0 - cy0) as u32,
+                w: (ix1 - ix0) as u32,
+                h: (iy1 - iy0) as u32,
+            });
+        }
+    }
+    out
+}
+
 /// Fills every box (expanded by [`PAD`] and clamped to the image) with solid
 /// [`FILL`].
 pub fn paint(img: &mut Image, boxes: &[RedactBox]) {
@@ -2337,5 +2369,36 @@ mod tests {
         assert_eq!(boxes_tag(100, &a).len(), 16);
         assert_ne!(boxes_tag(100, &a), boxes_tag(101, &a));
         assert_ne!(boxes_tag(100, &a), boxes_tag(100, &b));
+    }
+
+    #[test]
+    fn shift_boxes_shifts_and_clips_across_crops() {
+        let box_a = RedactBox {
+            x: 10,
+            y: 10,
+            w: 80,
+            h: 20,
+        };
+        let box_b = RedactBox {
+            x: 120,
+            y: 40,
+            w: 40,
+            h: 20,
+        };
+        let existing = [box_a, box_b];
+
+        // Shift, clip partial overlap, and drop out-of-bounds boxes.
+        let crop = crate::geom::Rect::new(100, 50, 50, 40);
+        let shifted = shift_boxes(&existing, &crop);
+        assert_eq!(
+            shifted,
+            vec![RedactBox {
+                x: 20,
+                y: 0,
+                w: 30,
+                h: 10,
+            }]
+        );
+        assert!(shift_boxes(&existing, &crate::geom::Rect::new(0, 0, 0, 10)).is_empty());
     }
 }

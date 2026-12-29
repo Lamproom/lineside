@@ -9,11 +9,11 @@
 //! pointer from any mode, Tab steps to the next mode, a right click takes
 //! back the first corner (or cancels when there is none), Esc cancels.
 //!
-//! A letter (A arrow, C circle, D draw) any time before the pick is made
-//! arms a pen: the pick then stays open on what was picked, and marks are
-//! placed on it the same way a region is, with two clicks or a drag. Space
-//! takes the shot, a right click takes back the last mark. Without a letter
-//! none of this happens.
+//! A letter (A arrow, B box, C circle, D draw, R redact) any time before the
+//! pick is made arms a pen: the pick then stays open on what was picked, and
+//! marks are placed on it the same way a region is, with two clicks or a drag.
+//! Space takes the shot, a right click takes back the last mark. Without a
+//! letter none of this happens.
 //!
 //! While Shift is held, a region's corners snap to the nearest edge of a
 //! window shown on that monitor (or of the monitor) within [`SNAP`]
@@ -107,7 +107,7 @@ pub enum Input {
     /// Enter: the thing under the pointer, or the region's second corner,
     /// or the shot while marking.
     Enter,
-    /// A, C or D: what to draw with.
+    /// A, B, C, D or R: what to draw with.
     Tool(Tool),
     /// A digit: that monitor, counting from the left.
     Number(usize),
@@ -518,6 +518,7 @@ impl Picker {
         let far = apart(first, p) > DRAG;
         match placing.tool {
             Tool::Arrow => far.then_some(Mark::Arrow { from: first, to: p }),
+            Tool::Box => far.then(|| Mark::rect_box(first, p)),
             Tool::Circle => far.then(|| Mark::circle(first, p)),
             Tool::Draw => (far || placing.left).then(|| {
                 let mut points = placing.points.clone();
@@ -526,6 +527,7 @@ impl Picker {
                 }
                 Mark::Draw(points)
             }),
+            Tool::Redact => far.then(|| Mark::redact(first, p)),
         }
     }
 
@@ -980,5 +982,23 @@ mod tests {
         let s = done(p.input(Input::Press(7, 9)));
         assert_eq!(s.rect, Rect::new(7, 9, 1, 1));
         assert_eq!(p.modes(), &[Mode::Colour]);
+    }
+
+    #[test]
+    fn box_and_redact_place_marks() {
+        let mut p = marking(Tool::Box);
+        click(&mut p, 120, 130);
+        click(&mut p, 180, 170);
+        p.input(Input::Tool(Tool::Redact));
+        click(&mut p, 200, 150);
+        click(&mut p, 260, 190);
+        let s = done(p.input(Input::SnapWindow));
+        assert_eq!(
+            s.marks,
+            vec![
+                Mark::rect_box((120, 130), (180, 170)),
+                Mark::redact((200, 150), (260, 190)),
+            ]
+        );
     }
 }

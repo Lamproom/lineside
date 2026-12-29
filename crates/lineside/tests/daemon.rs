@@ -1135,7 +1135,13 @@ fn redacts_secrets_on_outgoing_copies_never_the_kept_shot() {
     let ls = r.run(&["ls", "--json"]);
     let list: serde_json::Value = serde_json::from_slice(&ls.stdout).unwrap();
     assert_eq!(list[0]["redacted"], 2);
-    let out_reply = r.request(&Request::Outgoing { id });
+    let out_reply = r.request(&Request::Outgoing {
+        id,
+        edited: false,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
     assert!(out_reply.ok);
     assert_eq!(out_reply.redacted, 2);
     let red_path = PathBuf::from(out_reply.path.unwrap());
@@ -1185,7 +1191,13 @@ fn redacts_secrets_on_outgoing_copies_never_the_kept_shot() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = srv.join();
     let _ = std::fs::remove_file(&sock);
-    let out_after = r.request(&Request::Outgoing { id });
+    let out_after = r.request(&Request::Outgoing {
+        id,
+        edited: false,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
     assert!(out_after.ok);
     assert_eq!(out_after.redacted, 2);
     assert_eq!(PathBuf::from(out_after.path.unwrap()), red_path);
@@ -1203,14 +1215,15 @@ fn redacts_secrets_on_outgoing_copies_never_the_kept_shot() {
         })
     }));
 
-    // 9. Post-edit relink: editing shot2 to clean text updates current.png on next Outgoing.
+    // 9. Post-edit relink: cropping shot2 to exclude the token updates current.png on next Outgoing.
     let id2 = shot2["id"].as_u64().unwrap();
     let kept2_path = PathBuf::from(shot2["path"].as_str().unwrap());
+    let m2 = lineside_core::paths::file_mtime_ms(&kept2_path);
     std::thread::sleep(Duration::from_millis(20));
     let clean_img = lineside_core::frame::Image {
-        width: 200,
-        height: 100,
-        rgb: vec![99; 200 * 100 * 3],
+        width: 80,
+        height: 50,
+        rgb: vec![99; 80 * 50 * 3],
     };
     lineside_core::frame::save_png(&clean_img, &kept2_path).unwrap();
     script(
@@ -1218,7 +1231,13 @@ fn redacts_secrets_on_outgoing_copies_never_the_kept_shot() {
         "#!/bin/sh\ncat > /dev/null\nprintf 'level\\tpage_num\\tblock_num\\tpar_num\\tline_num\\tword_num\\tleft\\ttop\\twidth\\theight\\tconf\\ttext\\n\
 5\\t1\\t1\\t1\\t1\\t1\\t60\\t255\\t120\\t30\\t95\\tclean\\n'\n",
     );
-    let edited_reply = r.request(&Request::Outgoing { id: id2 });
+    let edited_reply = r.request(&Request::Outgoing {
+        id: id2,
+        edited: true,
+        crop: Some(Rect::new(110, 40, 80, 50)),
+        base_size: Some((200, 100)),
+        base_mtime: Some(m2),
+    });
     assert!(edited_reply.ok);
     assert_eq!(edited_reply.redacted, 0);
     assert_eq!(
@@ -1268,12 +1287,24 @@ fn redacts_secrets_on_outgoing_copies_never_the_kept_shot() {
         std::fs::read_link(r.root.join("downloads/current.png")).is_err(),
         "current.png must not link to unredacted original"
     );
-    let out3 = r.request(&Request::Outgoing { id: id3 });
+    let out3 = r.request(&Request::Outgoing {
+        id: id3,
+        edited: false,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
     assert!(!out3.ok, "Outgoing must fail closed: {out3:?}");
     let _ = std::fs::remove_file(&red_dir);
     std::fs::rename(&red_bak, &red_dir).unwrap();
     // R6: once painting succeeds again, Outgoing restores current.png.
-    let out3_ok = r.request(&Request::Outgoing { id: id3 });
+    let out3_ok = r.request(&Request::Outgoing {
+        id: id3,
+        edited: false,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
     assert!(
         out3_ok.ok,
         "Outgoing must recover after cache restored: {out3_ok:?}"
@@ -1304,7 +1335,13 @@ fn redacts_secrets_on_outgoing_copies_never_the_kept_shot() {
         std::fs::read_link(r.root.join("downloads/current.png")).is_err(),
         "current.png must be removed when OCR crashes"
     );
-    let out4 = r.request(&Request::Outgoing { id: id4 });
+    let out4 = r.request(&Request::Outgoing {
+        id: id4,
+        edited: false,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
     assert!(!out4.ok, "Outgoing must refuse after OCR crash: {out4:?}");
 
     // 13. Offline `last --path` on an unscanned shot starts the daemon and redacts it.
@@ -1394,4 +1431,814 @@ fn redacts_secrets_on_outgoing_copies_never_the_kept_shot() {
         "expected redacted copy after enabling redact, got {r3_path:?}"
     );
     let _ = r.request(&Request::Quit);
+}
+
+#[test]
+fn copy_requests_validate_and_fallback_to_wl_copy() {
+    let mut r = Rig::new("copy", "[shots]\nread_text = false\n");
+    let shot = r.root.join("sample.png");
+    let img = lineside_core::frame::Image {
+        width: 2,
+        height: 2,
+        rgb: vec![10; 12],
+    };
+    lineside_core::frame::save_png(&img, &shot).unwrap();
+    r.up();
+
+    // Missing file and directory are rejected.
+    let missing = r.request(&Request::CopyImage {
+        path: r.root.join("nope.png").display().to_string(),
+    });
+    assert!(!missing.ok, "missing file should fail: {missing:?}");
+    let dir = r.request(&Request::CopyImage {
+        path: r.root.join("shots").display().to_string(),
+    });
+    assert!(!dir.ok, "directory should fail: {dir:?}");
+
+    // Valid PNG falls back to fake wl-copy when headless.
+    let ok_img = r.request(&Request::CopyImage {
+        path: shot.display().to_string(),
+    });
+    assert!(ok_img.ok, "{ok_img:?}");
+    let want = std::fs::read(&shot).unwrap();
+    assert!(clipboard(&r, |c| c == want));
+
+    // Oversized text (>16 MiB) is rejected; normal text succeeds.
+    let too_big = r.request(&Request::CopyText {
+        text: "a".repeat(16 * 1024 * 1024 + 1),
+    });
+    assert!(!too_big.ok, "oversized text should fail: {too_big:?}");
+    let ok_txt = r.request(&Request::CopyText {
+        text: "hello lineside".into(),
+    });
+    assert!(ok_txt.ok, "{ok_txt:?}");
+    assert!(clipboard(&r, |c| c == b"hello lineside"));
+}
+
+#[test]
+fn doctor_exits_zero_without_external_clis() {
+    let mut r = Rig::new("doctor", "[shots]\nread_text = false\n");
+    let empty_bin = r.root.join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    r.up();
+
+    let mut cmd = r.command(&["doctor", "--json"]);
+    cmd.env("PATH", &empty_bin);
+    let o = cmd.output().unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    let names: Vec<&str> = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    for expected in ["capture", "clipboard", "editor", "daemon"] {
+        assert!(
+            names.contains(&expected),
+            "missing doctor check {expected}: {v}"
+        );
+    }
+}
+
+#[test]
+fn outgoing_stale_dimensions_preserves_saved_redactions_and_edited_clears_metadata() {
+    use lineside_core::mark::Mark;
+    use lineside_core::model::Shot;
+    use lineside_core::redact::RedactBox;
+    use lineside_core::store::Store;
+
+    // 1. redact = true: stale width/height with matching words_mtime must update
+    //    size without wiping saved broker redactions when no broker is reachable.
+    let mut r = Rig::new("stale-dims", "[shots]\nredact = true\nread_text = false\n");
+    let ocr_fail_flag = r.root.join("ocr-fail");
+    script(
+        &r.root.join("bin/tesseract"),
+        &format!(
+            "#!/bin/sh\ncat > /dev/null\nif [ -f '{}' ]; then exit 1; fi\nprintf 'level\\tpage_num\\tblock_num\\tpar_num\\tline_num\\tword_num\\tleft\\ttop\\twidth\\theight\\tconf\\ttext\\n'\n",
+            ocr_fail_flag.display()
+        ),
+    );
+    let shot_path = r.root.join("shots/broker.png");
+    std::fs::create_dir_all(shot_path.parent().unwrap()).unwrap();
+    let img = lineside_core::frame::Image {
+        width: 200,
+        height: 100,
+        rgb: vec![128; 200 * 100 * 3],
+    };
+    lineside_core::frame::save_png(&img, &shot_path).unwrap();
+    let mtime = lineside_core::paths::file_mtime_ms(&shot_path);
+    let store = Store::open(&r.root.join("state/shelf.db")).unwrap();
+    let shot = Shot {
+        path: shot_path.display().to_string(),
+        at: mtime,
+        width: 150, // stale width (actual PNG is 200x100)
+        height: 100,
+        mode: "region".into(),
+        ..Default::default()
+    };
+    let id = store.insert(&shot).unwrap();
+    let box1 = RedactBox {
+        x: 10,
+        y: 10,
+        w: 40,
+        h: 20,
+    };
+    store
+        .set_scan(id, "custom_grant", &[], mtime, &[box1])
+        .unwrap();
+    drop(store);
+
+    r.up();
+    let first = r.request(&Request::Outgoing {
+        id,
+        edited: false,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
+    assert!(first.ok, "{first:?}");
+    assert_eq!(first.redacted, 1, "{first:?}");
+    let second = r.request(&Request::Outgoing {
+        id,
+        edited: false,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
+    assert!(second.ok, "{second:?}");
+    assert_eq!(second.redacted, 1, "{second:?}");
+    // An editor exiting cleanly without changing the file must keep saved redactions.
+    let noop_edit = r.request(&Request::Outgoing {
+        id,
+        edited: true,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
+    assert!(noop_edit.ok, "{noop_edit:?}");
+    assert_eq!(noop_edit.redacted, 1, "{noop_edit:?}");
+    assert_ne!(
+        PathBuf::from(noop_edit.path.unwrap()),
+        shot_path,
+        "unchanged edited=true must not return unredacted original"
+    );
+    let checked = Store::open_read(&r.root.join("state/shelf.db"))
+        .unwrap()
+        .unwrap()
+        .get(id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(checked.width, 200);
+    assert_eq!(checked.height, 100);
+
+    // Same-size rewrite with expired/absent broker keeps persisted broker box.
+    std::thread::sleep(Duration::from_millis(20));
+    let same_size = lineside_core::frame::Image {
+        width: 200,
+        height: 100,
+        rgb: vec![180; 200 * 100 * 3],
+    };
+    lineside_core::frame::save_png(&same_size, &shot_path).unwrap();
+    let same_edit = r.request(&Request::Outgoing {
+        id,
+        edited: true,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
+    assert!(same_edit.ok, "{same_edit:?}");
+    assert_eq!(same_edit.redacted, 1, "{same_edit:?}");
+    let same_out = PathBuf::from(same_edit.path.unwrap());
+    assert_ne!(same_out, shot_path);
+    assert_eq!(
+        lineside_core::frame::load_png(&same_out)
+            .unwrap()
+            .pixel(10, 10),
+        Some((0, 0, 0))
+    );
+
+    // Built-in crop shifts persisted broker box accurately when base matches.
+    let same_mtime = lineside_core::paths::file_mtime_ms(&shot_path);
+    std::thread::sleep(Duration::from_millis(20));
+    let cropped = lineside_core::frame::Image {
+        width: 100,
+        height: 80,
+        rgb: vec![190; 100 * 80 * 3],
+    };
+    lineside_core::frame::save_png(&cropped, &shot_path).unwrap();
+    let crop_rect = lineside_core::geom::Rect::new(5, 5, 100, 80);
+    let crop_edit = r.request(&Request::Outgoing {
+        id,
+        edited: true,
+        crop: Some(crop_rect),
+        base_size: Some((200, 100)),
+        base_mtime: Some(same_mtime),
+    });
+    assert!(crop_edit.ok, "{crop_edit:?}");
+    assert_eq!(crop_edit.redacted, 1, "{crop_edit:?}");
+    let crop_out = PathBuf::from(crop_edit.path.unwrap());
+    assert_eq!(
+        lineside_core::frame::load_png(&crop_out)
+            .unwrap()
+            .pixel(5, 5),
+        Some((0, 0, 0))
+    );
+
+    // External unknown resize while holding persisted broker box refuses fail-closed
+    // on the first AND subsequent requests, leaving old metadata intact.
+    std::thread::sleep(Duration::from_millis(20));
+    let resized = lineside_core::frame::Image {
+        width: 80,
+        height: 60,
+        rgb: vec![200; 80 * 60 * 3],
+    };
+    lineside_core::frame::save_png(&resized, &shot_path).unwrap();
+    let unknown_resize = r.request(&Request::Outgoing {
+        id,
+        edited: true,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
+    assert!(
+        !unknown_resize.ok,
+        "unknown resize with persisted secret boxes must refuse: {unknown_resize:?}"
+    );
+    let repeat_false = r.request(&Request::Outgoing {
+        id,
+        edited: false,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
+    assert!(
+        !repeat_false.ok,
+        "repeat edited=false after unknown resize must still refuse: {repeat_false:?}"
+    );
+    let repeat_true = r.request(&Request::Outgoing {
+        id,
+        edited: true,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
+    assert!(
+        !repeat_true.ok,
+        "repeat edited=true after unknown resize must still refuse: {repeat_true:?}"
+    );
+    let ro = Store::open_read(&r.root.join("state/shelf.db"))
+        .unwrap()
+        .unwrap();
+    let kept_row = ro.get(id).unwrap().unwrap();
+    assert_eq!(kept_row.width, 100);
+    assert_eq!(kept_row.height, 80);
+    let kept_scan = ro.scan_state(id).unwrap().unwrap();
+    assert_eq!(kept_scan.boxes.len(), 1);
+    assert!(kept_scan.mtime > 0);
+    assert!(kept_scan.words.is_some());
+    drop(ro);
+
+    // Same-size edit: OCR failure refuses without mutating DB, recovery keeps redaction.
+    let p_same = r.root.join("shots/same-ocr-recover.png");
+    lineside_core::frame::save_png(&img, &p_same).unwrap();
+    let m0 = lineside_core::paths::file_mtime_ms(&p_same);
+    let store_rw = Store::open(&r.root.join("state/shelf.db")).unwrap();
+    let id_same = store_rw
+        .insert(&Shot {
+            path: p_same.display().to_string(),
+            at: m0,
+            width: 200,
+            height: 100,
+            mode: "region".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store_rw
+        .set_scan(id_same, "custom_grant", &[], m0, &[box1])
+        .unwrap();
+    std::fs::write(&ocr_fail_flag, b"1").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    lineside_core::frame::save_png(&same_size, &p_same).unwrap();
+    let same_fail = r.request(&Request::Outgoing {
+        id: id_same,
+        edited: true,
+        crop: None,
+        base_size: Some((200, 100)),
+        base_mtime: Some(m0),
+    });
+    assert!(!same_fail.ok, "OCR failure must refuse: {same_fail:?}");
+    let _ = std::fs::remove_file(&ocr_fail_flag);
+    let same_recover = r.request(&Request::Outgoing {
+        id: id_same,
+        edited: false,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
+    assert!(same_recover.ok, "{same_recover:?}");
+    assert_eq!(same_recover.redacted, 1, "{same_recover:?}");
+    let same_rec_out = PathBuf::from(same_recover.path.unwrap());
+    assert_ne!(same_rec_out, p_same);
+    assert_eq!(
+        lineside_core::frame::load_png(&same_rec_out)
+            .unwrap()
+            .pixel(10, 10),
+        Some((0, 0, 0))
+    );
+
+    // Built-in crop: OCR failure keeps old metadata, rejects mismatched base,
+    // and succeeds when Retry Copy forwards the original base size and mtime.
+    let p_crop = r.root.join("shots/crop-ocr-recover.png");
+    lineside_core::frame::save_png(&img, &p_crop).unwrap();
+    let c0 = lineside_core::paths::file_mtime_ms(&p_crop);
+    let id_crop = store_rw
+        .insert(&Shot {
+            path: p_crop.display().to_string(),
+            at: c0,
+            width: 200,
+            height: 100,
+            mode: "region".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store_rw
+        .set_scan(id_crop, "custom_grant", &[], c0, &[box1])
+        .unwrap();
+    std::fs::write(&ocr_fail_flag, b"1").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    lineside_core::frame::save_png(&cropped, &p_crop).unwrap();
+    let c1 = lineside_core::paths::file_mtime_ms(&p_crop);
+    let crop_fail = r.request(&Request::Outgoing {
+        id: id_crop,
+        edited: true,
+        crop: Some(crop_rect),
+        base_size: Some((200, 100)),
+        base_mtime: Some(c0),
+    });
+    assert!(!crop_fail.ok, "crop OCR failure must refuse: {crop_fail:?}");
+    let _ = std::fs::remove_file(&ocr_fail_flag);
+    let crop_repeat_plain = r.request(&Request::Outgoing {
+        id: id_crop,
+        edited: false,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
+    assert!(
+        !crop_repeat_plain.ok,
+        "plain outgoing after failed crop must still refuse: {crop_repeat_plain:?}"
+    );
+    let crop_bad_size = r.request(&Request::Outgoing {
+        id: id_crop,
+        edited: true,
+        crop: Some(crop_rect),
+        base_size: Some((100, 80)),
+        base_mtime: Some(c1),
+    });
+    assert!(
+        !crop_bad_size.ok,
+        "crop with wrong base_size must refuse: {crop_bad_size:?}"
+    );
+    let crop_bad_mtime = r.request(&Request::Outgoing {
+        id: id_crop,
+        edited: true,
+        crop: Some(crop_rect),
+        base_size: Some((200, 100)),
+        base_mtime: Some(c0 + 1),
+    });
+    assert!(
+        !crop_bad_mtime.ok,
+        "crop with wrong base_mtime must refuse: {crop_bad_mtime:?}"
+    );
+    let crop_retry = r.request(&Request::Outgoing {
+        id: id_crop,
+        edited: true,
+        crop: Some(crop_rect),
+        base_size: Some((200, 100)),
+        base_mtime: Some(c0),
+    });
+    assert!(crop_retry.ok, "{crop_retry:?}");
+    assert_eq!(crop_retry.redacted, 1, "{crop_retry:?}");
+    let crop_retry_out = PathBuf::from(crop_retry.path.unwrap());
+    assert_eq!(
+        lineside_core::frame::load_png(&crop_retry_out)
+            .unwrap()
+            .pixel(5, 5),
+        Some((0, 0, 0))
+    );
+
+    // Unresolved safeguard: words=NULL, words_mtime=0, !boxes.is_empty() refuses fail-closed.
+    let p_unres = r.root.join("shots/unresolved.png");
+    lineside_core::frame::save_png(&img, &p_unres).unwrap();
+    let u0 = lineside_core::paths::file_mtime_ms(&p_unres);
+    let id_unres = store_rw
+        .insert(&Shot {
+            path: p_unres.display().to_string(),
+            at: u0,
+            width: 200,
+            height: 100,
+            mode: "region".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store_rw
+        .set_scan(id_unres, "custom_grant", &[], u0, &[box1])
+        .unwrap();
+    store_rw.mark_edited(id_unres, 200, 100, false).unwrap();
+    drop(store_rw);
+    let unres = r.request(&Request::Outgoing {
+        id: id_unres,
+        edited: false,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
+    assert!(!unres.ok, "unresolved row must refuse: {unres:?}");
+    let ro_unres = Store::open_read(&r.root.join("state/shelf.db"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ro_unres.scan_state(id_unres).unwrap().unwrap().boxes.len(),
+        1
+    );
+    drop(ro_unres);
+
+    // 2. redact = false: edited = true clears text and marks even when words_mtime == 0.
+    let mut r2 = Rig::new(
+        "edited-no-mtime",
+        "[shots]\nredact = false\nread_text = false\n",
+    );
+    let p2 = r2.root.join("shots/legacy.png");
+    std::fs::create_dir_all(p2.parent().unwrap()).unwrap();
+    lineside_core::frame::save_png(&img, &p2).unwrap();
+    let store2 = Store::open(&r2.root.join("state/shelf.db")).unwrap();
+    let id2 = store2
+        .insert(&Shot {
+            path: p2.display().to_string(),
+            at: 1000,
+            width: 200,
+            height: 100,
+            mode: "region".into(),
+            marks: vec![Mark::Arrow {
+                from: (1, 1),
+                to: (10, 10),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    store2.set_text(id2, "secret text").unwrap();
+    drop(store2);
+
+    r2.up();
+    let res = r2.request(&Request::Outgoing {
+        id: id2,
+        edited: true,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
+    assert!(res.ok, "{res:?}");
+    let s2 = Store::open_read(&r2.root.join("state/shelf.db"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(s2.text(id2).unwrap(), None);
+    assert!(s2.get(id2).unwrap().unwrap().marks.is_empty());
+}
+
+#[test]
+fn annotated_shape_secret_keeps_redaction_when_ocr_drops_it() {
+    use lineside_core::model::Shot;
+    use lineside_core::store::Store;
+
+    let mut r = Rig::new(
+        "annotated-shape",
+        "[shots]\nredact = true\nread_text = false\n",
+    );
+    let ocr_fail_flag = r.root.join("ocr-fail");
+    let ocr_empty_flag = r.root.join("ocr-empty");
+    // On a 200x100 frame (factor = 3, margin = 30), orig (10,10,60,10) maps to prepped (60,60,180,30).
+    script(
+        &r.root.join("bin/tesseract"),
+        &format!(
+            "#!/bin/sh\ncat > /dev/null\n\
+if [ -f '{}' ]; then exit 1; fi\n\
+printf 'level\\tpage_num\\tblock_num\\tpar_num\\tline_num\\tword_num\\tleft\\ttop\\twidth\\theight\\tconf\\ttext\\n'\n\
+if [ -f '{}' ]; then exit 0; fi\n\
+printf '5\\t1\\t1\\t1\\t1\\t1\\t60\\t60\\t180\\t30\\t95\\tghp_1234567890abcdefghijklmnopqrstuvwx12\\n'\n",
+            ocr_fail_flag.display(),
+            ocr_empty_flag.display()
+        ),
+    );
+    let img = lineside_core::frame::Image {
+        width: 200,
+        height: 100,
+        rgb: vec![160; 200 * 100 * 3],
+    };
+    let p1 = r.root.join("shots/tok1.png");
+    std::fs::create_dir_all(p1.parent().unwrap()).unwrap();
+    lineside_core::frame::save_png(&img, &p1).unwrap();
+    let m0 = lineside_core::paths::file_mtime_ms(&p1);
+    let store = Store::open(&r.root.join("state/shelf.db")).unwrap();
+    let id1 = store
+        .insert(&Shot {
+            path: p1.display().to_string(),
+            at: m0,
+            width: 200,
+            height: 100,
+            mode: "region".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let p2 = r.root.join("shots/tok2.png");
+    lineside_core::frame::save_png(&img, &p2).unwrap();
+    let m2_init = lineside_core::paths::file_mtime_ms(&p2);
+    let id2 = store
+        .insert(&Shot {
+            path: p2.display().to_string(),
+            at: m2_init,
+            width: 200,
+            height: 100,
+            mode: "region".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    drop(store);
+
+    r.up();
+    let init1 = r.request(&Request::Outgoing {
+        id: id1,
+        edited: false,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
+    assert!(init1.ok, "{init1:?}");
+    assert_eq!(init1.redacted, 1, "{init1:?}");
+
+    // 1. Same-size built-in annotation save keeps shape box when OCR drops the token.
+    std::fs::write(&ocr_empty_flag, b"1").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let annotated = lineside_core::frame::Image {
+        width: 200,
+        height: 100,
+        rgb: vec![170; 200 * 100 * 3],
+    };
+    lineside_core::frame::save_png(&annotated, &p1).unwrap();
+    let builtin_save = r.request(&Request::Outgoing {
+        id: id1,
+        edited: true,
+        crop: None,
+        base_size: Some((200, 100)),
+        base_mtime: Some(m0),
+    });
+    assert!(builtin_save.ok, "{builtin_save:?}");
+    assert_eq!(builtin_save.redacted, 1, "{builtin_save:?}");
+    let out1 = PathBuf::from(builtin_save.path.unwrap());
+    assert_ne!(out1, p1);
+    assert_eq!(
+        lineside_core::frame::load_png(&out1).unwrap().pixel(10, 10),
+        Some((0, 0, 0))
+    );
+
+    // 2. Same-size external save keeps shape box when OCR drops the token.
+    std::thread::sleep(Duration::from_millis(20));
+    let ext_save = lineside_core::frame::Image {
+        width: 200,
+        height: 100,
+        rgb: vec![180; 200 * 100 * 3],
+    };
+    lineside_core::frame::save_png(&ext_save, &p1).unwrap();
+    let ext_res = r.request(&Request::Outgoing {
+        id: id1,
+        edited: true,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
+    assert!(ext_res.ok, "{ext_res:?}");
+    assert_eq!(ext_res.redacted, 1, "{ext_res:?}");
+    let out2 = PathBuf::from(ext_res.path.unwrap());
+    assert_eq!(
+        lineside_core::frame::load_png(&out2).unwrap().pixel(10, 10),
+        Some((0, 0, 0))
+    );
+
+    // 3. Built-in crop cutting off prefix shifts and keeps the shape box.
+    let m_before = lineside_core::paths::file_mtime_ms(&p1);
+    std::thread::sleep(Duration::from_millis(20));
+    let cropped = lineside_core::frame::Image {
+        width: 150,
+        height: 80,
+        rgb: vec![190; 150 * 80 * 3],
+    };
+    lineside_core::frame::save_png(&cropped, &p1).unwrap();
+    let crop_res = r.request(&Request::Outgoing {
+        id: id1,
+        edited: true,
+        crop: Some(Rect::new(5, 5, 150, 80)),
+        base_size: Some((200, 100)),
+        base_mtime: Some(m_before),
+    });
+    assert!(crop_res.ok, "{crop_res:?}");
+    assert_eq!(crop_res.redacted, 1, "{crop_res:?}");
+    let out3 = PathBuf::from(crop_res.path.unwrap());
+    assert_eq!(
+        lineside_core::frame::load_png(&out3).unwrap().pixel(5, 5),
+        Some((0, 0, 0))
+    );
+
+    // 4. Built-in crop excluding the token completely drops its redaction cleanly.
+    let _ = std::fs::remove_file(&ocr_empty_flag);
+    let init2 = r.request(&Request::Outgoing {
+        id: id2,
+        edited: false,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
+    assert!(init2.ok, "{init2:?}");
+    assert_eq!(init2.redacted, 1, "{init2:?}");
+    std::fs::write(&ocr_empty_flag, b"1").unwrap();
+    let m2 = lineside_core::paths::file_mtime_ms(&p2);
+    std::thread::sleep(Duration::from_millis(20));
+    let excl = lineside_core::frame::Image {
+        width: 80,
+        height: 50,
+        rgb: vec![200; 80 * 50 * 3],
+    };
+    lineside_core::frame::save_png(&excl, &p2).unwrap();
+    let excl_res = r.request(&Request::Outgoing {
+        id: id2,
+        edited: true,
+        crop: Some(Rect::new(110, 40, 80, 50)),
+        base_size: Some((200, 100)),
+        base_mtime: Some(m2),
+    });
+    assert!(excl_res.ok, "{excl_res:?}");
+    assert_eq!(excl_res.redacted, 0, "{excl_res:?}");
+
+    let insert_shape_shot = |name: &str| -> (u64, PathBuf, u64) {
+        let p = r.root.join(format!("shots/{name}.png"));
+        lineside_core::frame::save_png(&img, &p).unwrap();
+        let m = lineside_core::paths::file_mtime_ms(&p);
+        let st = Store::open(&r.root.join("state/shelf.db")).unwrap();
+        let id = st
+            .insert(&Shot {
+                path: p.display().to_string(),
+                at: m,
+                width: 200,
+                height: 100,
+                mode: "region".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(st);
+        let _ = std::fs::remove_file(&ocr_fail_flag);
+        let _ = std::fs::remove_file(&ocr_empty_flag);
+        let init = r.request(&Request::Outgoing {
+            id,
+            edited: false,
+            crop: None,
+            base_size: None,
+            base_mtime: None,
+        });
+        assert!(init.ok, "{init:?}");
+        assert_eq!(init.redacted, 1, "{init:?}");
+        (id, p, m)
+    };
+
+    // 5. Trace A: OCR fails after built-in save, later plain edited=false keeps shape box.
+    let (id_a, p_a, m_a) = insert_shape_shot("trace-a");
+    std::fs::write(&ocr_fail_flag, b"1").unwrap();
+    std::fs::write(&ocr_empty_flag, b"1").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    lineside_core::frame::save_png(&annotated, &p_a).unwrap();
+    let fail_a = r.request(&Request::Outgoing {
+        id: id_a,
+        edited: true,
+        crop: None,
+        base_size: Some((200, 100)),
+        base_mtime: Some(m_a),
+    });
+    assert!(!fail_a.ok, "Trace A OCR failure must refuse: {fail_a:?}");
+    let _ = std::fs::remove_file(&ocr_fail_flag);
+    let plain_a = r.request(&Request::Outgoing {
+        id: id_a,
+        edited: false,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
+    assert!(plain_a.ok, "{plain_a:?}");
+    assert_eq!(plain_a.redacted, 1, "{plain_a:?}");
+    let out_a = PathBuf::from(plain_a.path.unwrap());
+    assert_ne!(out_a, p_a);
+    assert_eq!(
+        lineside_core::frame::load_png(&out_a)
+            .unwrap()
+            .pixel(10, 10),
+        Some((0, 0, 0))
+    );
+
+    // 6. Trace B: crop refused on wrong base_mtime, plain edited=false still refuses, retry succeeds.
+    let (id_b, p_b, m_b) = insert_shape_shot("trace-b");
+    std::fs::write(&ocr_empty_flag, b"1").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    lineside_core::frame::save_png(&cropped, &p_b).unwrap();
+    let crop_b = Rect::new(5, 5, 150, 80);
+    let bad_b = r.request(&Request::Outgoing {
+        id: id_b,
+        edited: true,
+        crop: Some(crop_b),
+        base_size: Some((200, 100)),
+        base_mtime: Some(m_b + 1),
+    });
+    assert!(
+        !bad_b.ok,
+        "Trace B mismatched base_mtime must refuse: {bad_b:?}"
+    );
+    let plain_b = r.request(&Request::Outgoing {
+        id: id_b,
+        edited: false,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
+    assert!(
+        !plain_b.ok,
+        "Trace B plain request after refused crop must still refuse: {plain_b:?}"
+    );
+    let retry_b = r.request(&Request::Outgoing {
+        id: id_b,
+        edited: true,
+        crop: Some(crop_b),
+        base_size: Some((200, 100)),
+        base_mtime: Some(m_b),
+    });
+    assert!(retry_b.ok, "{retry_b:?}");
+    assert_eq!(retry_b.redacted, 1, "{retry_b:?}");
+    let out_b = PathBuf::from(retry_b.path.unwrap());
+    assert_eq!(
+        lineside_core::frame::load_png(&out_b).unwrap().pixel(5, 5),
+        Some((0, 0, 0))
+    );
+
+    // 7. Trace C: external editor saved same-size while still open; plain edited=false keeps shape box.
+    let (id_c, p_c, _) = insert_shape_shot("trace-c");
+    std::fs::write(&ocr_empty_flag, b"1").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    lineside_core::frame::save_png(&annotated, &p_c).unwrap();
+    let plain_c = r.request(&Request::Outgoing {
+        id: id_c,
+        edited: false,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
+    assert!(plain_c.ok, "{plain_c:?}");
+    assert_eq!(plain_c.redacted, 1, "{plain_c:?}");
+    let out_c = PathBuf::from(plain_c.path.unwrap());
+    assert_ne!(out_c, p_c);
+    assert_eq!(
+        lineside_core::frame::load_png(&out_c)
+            .unwrap()
+            .pixel(10, 10),
+        Some((0, 0, 0))
+    );
+
+    // 8. R7-S2: external crop of shape-only shot refuses on edited=true and repeat edited=false.
+    let (id_s2, p_s2, _) = insert_shape_shot("trace-s2");
+    std::fs::write(&ocr_empty_flag, b"1").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    lineside_core::frame::save_png(&cropped, &p_s2).unwrap();
+    let s2_true = r.request(&Request::Outgoing {
+        id: id_s2,
+        edited: true,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
+    assert!(
+        !s2_true.ok,
+        "R7-S2 external crop of shape-only shot must refuse (edited=true): {s2_true:?}"
+    );
+    let s2_false = r.request(&Request::Outgoing {
+        id: id_s2,
+        edited: false,
+        crop: None,
+        base_size: None,
+        base_mtime: None,
+    });
+    assert!(
+        !s2_false.ok,
+        "R7-S2 external crop of shape-only shot must refuse (edited=false): {s2_false:?}"
+    );
 }

@@ -3,10 +3,14 @@
 mod broker;
 mod capture;
 mod cli;
+#[cfg(target_os = "linux")]
+mod clipboard;
 mod daemon;
 mod ocr;
 #[cfg(target_os = "linux")]
 mod portal;
+#[cfg(target_os = "linux")]
+mod screencopy;
 mod tidy;
 
 fn main() {

@@ -51,8 +51,9 @@ told them to look, and had no way to ask for a shot themselves.
   `--delay 3` stays open while you pick it.
 - **An arrow when you want one.** Press <kbd>A</kbd> before the second click
   and the picker stays open on the region with a pen: click an arrow's tail,
-  then its tip, and <kbd>Space</kbd> takes it. <kbd>C</kbd> circles a thing and
-  <kbd>D</kbd> draws. The marked picture is the one that gets copied and sent.
+  then its tip, and <kbd>Space</kbd> takes it. <kbd>B</kbd> draws a box,
+  <kbd>C</kbd> circles a thing, <kbd>D</kbd> draws and <kbd>R</kbd> redacts
+  a box with solid fill. The marked picture is the one that gets copied and sent.
 - **Shots with names.** Each shot is named for the window it shows and the
   repo that window's shell is in:
   `~/Pictures/Screenshots/2026/12/17-1432-firefox-settings.png`. The shelf
@@ -71,7 +72,8 @@ A click on the camera opens the drawer out of it. **Today**, **This week**
 and **Shelf** show shots two to a row as thumbnails, newest first, each with
 what it shows, its number, how long ago, its size and who it was sent to.
 **Copy** puts the picture on the clipboard, **Path** its path, **Edit**
-opens it in satty (or swappy) and writes the edit back. Double-click opens
+opens the built-in Quick Annotate editor (or satty/swappy/custom command when
+configured) and writes the edit back. Double-click opens
 it; drag one into Slack or a browser to attach it. Outgoing copies (Copy,
 Path, Pair, drag, agent answers and `current.png`) black out detected secret
 tokens and, when Signal Box answers, granted secrets without changing the kept
@@ -90,12 +92,14 @@ nearest window edge, <kbd>Space</kbd> takes the window under the pointer,
 <kbd>Esc</kbd> cancels. A loupe shows the pixels under the pointer.
 
 To draw on a shot, press a letter any time before the click that would take
-it: <kbd>A</kbd> for an arrow (tail, then tip), <kbd>C</kbd> for a circle (two
-corners of the thing it goes around) or <kbd>D</kbd> to draw (click to put the
-pen down, click to lift it). Dragging works for all three. Letters switch
+it: <kbd>A</kbd> for an arrow (tail, then tip), <kbd>B</kbd> for a box,
+<kbd>C</kbd> for a circle (two corners of the thing it goes around),
+<kbd>D</kbd> to draw (click to put the pen down, click to lift it) or
+<kbd>R</kbd> to redact a box with solid fill. Dragging works for all five. Letters switch
 between them, right-click or <kbd>Backspace</kbd> takes back the last one and
 <kbd>Space</kbd> takes the shot. Without a letter a region is still two clicks.
-Text, boxes and blur are the editor's job: **Edit** in the drawer.
+Quick Annotate (<kbd>e</kbd> in the drawer) adds cropping and undo over saved
+shots.
 
 ## Commands
 
@@ -151,8 +155,8 @@ shot lands on the shelf with the rest.
 
 When the person drew on the shot, `--json` says where in its `marks`, in the
 picture's pixels: an arrow has `from` and `to` (the tip is what it points at),
-a circle has the box it goes around as `at` and `size`, and a drawn line is a
-list of points.
+a box, circle or redact region has `at` and `size`, and a drawn line is a list
+of points.
 
 `last` returns the outgoing (redacted when needed) path unless `--original` is
 passed; `ls --json` includes `outgoing` on redacted shots, sets
@@ -182,8 +186,8 @@ carries the man page, shell completions, the systemd unit and example
 configs) or build from source:
 
 ```sh
-# Arch: the drawer's libraries and the tools it runs
-sudo pacman -S --needed gtk4 gtk4-layer-shell grim wl-clipboard
+# Arch: the drawer's libraries (grim, wl-clipboard and swappy are optional)
+sudo pacman -S --needed gtk4 gtk4-layer-shell
 # optional: lineside text reads words with tesseract
 sudo pacman -S --needed tesseract tesseract-data-eng
 
@@ -248,8 +252,11 @@ chooser_cmd = lineside share-pick --wlr
 
 ### Coming from grim, slurp and swappy
 
-Lineside runs `grim` itself, so keep it installed. Swap your screenshot
-binds for `lineside region` and `lineside monitor --focused`, and
+Lineside captures natively with `zwlr-screencopy-v1`, owns clipboard selections
+natively with `ext-data-control-v1` (or `zwlr-data-control-v1`), notifies over
+session D-Bus, and includes a built-in Quick Annotate editor. `grim`,
+`wl-clipboard` and `swappy`/`satty` remain optional fallbacks. Swap your
+screenshot binds for `lineside region` and `lineside monitor --focused`, and
 `hyprpicker -a` for `lineside colour`. Nothing is uninstalled and nothing in
 your screenshot folder moves. To go back, put the old binds back, set
 `custom_picker_binary` to what it was (or remove it for

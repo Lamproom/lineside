@@ -727,8 +727,11 @@ impl Picker {
         cr.translate(-origin.0 as f64, -origin.1 as f64);
         cr.rectangle(sel.x as f64, sel.y as f64, sel.w as f64, sel.h as f64);
         cr.clip();
-        for m in a.rules.marks().iter().chain(a.rules.preview().iter()) {
-            draw_mark(cr, m, a.ink);
+        for m in a.rules.marks() {
+            draw_mark(cr, m, a.frozen.as_ref(), a.ink, false);
+        }
+        if let Some(m) = a.rules.preview() {
+            draw_mark(cr, &m, a.frozen.as_ref(), a.ink, true);
         }
         if let Some((x, y)) = a.rules.placing().and_then(|p| p.points.first()) {
             first_click(cr, (*x as f64, *y as f64));
@@ -865,8 +868,10 @@ fn banner(rules: &Rules, ink: (u8, u8, u8)) -> (String, String) {
     if rules.marking().is_some() {
         let how = match rules.tool() {
             Some(Tool::Arrow) => "click the tail, then the tip",
+            Some(Tool::Box) => "click two corners of the box",
             Some(Tool::Circle) => "click two corners of the thing",
             Some(Tool::Draw) => "click to put the pen down, click to lift it",
+            Some(Tool::Redact) => "click two corners to redact",
             None => "press a letter to draw",
         };
         let hint = format!("{how} \u{b7} Space takes it \u{b7} right-click undo \u{b7} Esc cancel");
@@ -906,9 +911,48 @@ fn banner(rules: &Rules, ink: (u8, u8, u8)) -> (String, String) {
     (names, format!("{hint}{tab} \u{b7} Esc cancel"))
 }
 
-/// One mark over the screen: its dark edge, then its line, the way
-/// [`mark::paint`] puts it in the picture.
-fn draw_mark(cr: &cairo::Context, m: &Mark, ink: (u8, u8, u8)) {
+/// One mark over the screen: solid redaction for `Mark::Redact`, otherwise its
+/// dark edge and line, matching [`mark::paint`].
+fn draw_mark(
+    cr: &cairo::Context,
+    m: &Mark,
+    frozen: Option<&Frozen>,
+    ink: (u8, u8, u8),
+    dashed: bool,
+) {
+    if let Mark::Redact { at, size } = m {
+        if size.0 <= 0 || size.1 <= 0 {
+            return;
+        }
+        let x0 = at.0;
+        let y0 = at.1;
+        cr.set_source_rgb(
+            f64::from(mark::REDACT_FILL[0]) / 255.0,
+            f64::from(mark::REDACT_FILL[1]) / 255.0,
+            f64::from(mark::REDACT_FILL[2]) / 255.0,
+        );
+        cr.rectangle(
+            f64::from(x0),
+            f64::from(y0),
+            f64::from(size.0),
+            f64::from(size.1),
+        );
+        let _ = cr.fill();
+        if dashed || frozen.is_none() {
+            cr.set_source_rgba(FROST.0, FROST.1, FROST.2, 0.9);
+            cr.set_line_width(1.5);
+            cr.set_dash(&[4.0, 4.0], 0.0);
+            cr.rectangle(
+                f64::from(x0),
+                f64::from(y0),
+                f64::from(size.0),
+                f64::from(size.1),
+            );
+            let _ = cr.stroke();
+            cr.set_dash(&[], 0.0);
+        }
+        return;
+    }
     let part = |v: u8| f64::from(v) / 255.0;
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_line_join(cairo::LineJoin::Round);

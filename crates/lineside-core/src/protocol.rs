@@ -155,6 +155,22 @@ pub enum Request {
     /// detected, otherwise the kept shot).
     Outgoing {
         id: u64,
+        #[serde(default)]
+        edited: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crop: Option<crate::geom::Rect>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_size: Option<(u32, u32)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_mtime: Option<u64>,
+    },
+    /// Copies a PNG file to the clipboard through the daemon's Wayland owner.
+    CopyImage {
+        path: String,
+    },
+    /// Copies UTF-8 text to the clipboard through the daemon's Wayland owner.
+    CopyText {
+        text: String,
     },
 }
 
@@ -478,6 +494,38 @@ mod tests {
                 from: Some("yard:forge/123".into()),
             }
         );
+        let ci = Request::CopyImage {
+            path: "/tmp/shot.png".into(),
+        };
+        let s = serde_json::to_string(&ci).unwrap();
+        assert_eq!(s, r#"{"cmd":"copy_image","path":"/tmp/shot.png"}"#);
+        assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), ci);
+        let ct = Request::CopyText {
+            text: "#88c0d0".into(),
+        };
+        let s = serde_json::to_string(&ct).unwrap();
+        assert_eq!(s, r##"{"cmd":"copy_text","text":"#88c0d0"}"##);
+        assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), ct);
+        let r: Request = serde_json::from_str(r#"{"cmd":"outgoing","id":1}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::Outgoing {
+                id: 1,
+                edited: false,
+                crop: None,
+                base_size: None,
+                base_mtime: None,
+            }
+        );
+        let out = Request::Outgoing {
+            id: 7,
+            edited: true,
+            crop: Some(crate::geom::Rect::new(5, 6, 100, 80)),
+            base_size: Some((200, 100)),
+            base_mtime: Some(42_000),
+        };
+        let s = serde_json::to_string(&out).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), out);
     }
 
     #[test]

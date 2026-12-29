@@ -340,6 +340,47 @@ pub fn save_png(img: &Image, path: &Path) -> Result<()> {
     save_png_with(img, path, png::Compression::Balanced)
 }
 
+/// Writes a PNG beside `path`, re-checking `expected_mtime` immediately before
+/// renaming so an external modification made during encode is never clobbered.
+pub fn save_png_if_mtime(
+    img: &Image,
+    path: &Path,
+    expected_mtime: Option<std::time::SystemTime>,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "shot.png".into());
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.png.part", std::process::id()));
+    let write = (|| -> Result<()> {
+        let f =
+            std::fs::File::create(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+        encode_png_with(img, std::io::BufWriter::new(f), png::Compression::Balanced)
+    })();
+    if let Err(e) = write {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if expected_mtime.is_some() {
+        let cur_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        if cur_mtime != expected_mtime {
+            let _ = std::fs::remove_file(&tmp);
+            bail!("shot changed on disk since opened; close and reopen to edit");
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(())
+}
+
 /// Writes a cached PNG (thumbnail or pair) with fast compression.
 pub fn save_cached_png(img: &Image, path: &Path) -> Result<()> {
     save_png_with(img, path, png::Compression::Fast)
@@ -348,16 +389,30 @@ pub fn save_cached_png(img: &Image, path: &Path) -> Result<()> {
 /// Reads a PNG as RGB, dropping alpha over black: enough for thumbnails of
 /// shots taken by other tools.
 pub fn load_png(path: &Path) -> Result<Image> {
+    load_png_over(path, [0, 0, 0])
+}
+
+/// Decodes a PNG from disk as RGB, compositing any alpha channel over `bg`.
+pub fn load_png_over(path: &Path, bg: [u8; 3]) -> Result<Image> {
     let f = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
-    decode_png(std::io::BufReader::new(f), &path.display().to_string())
+    decode_png(std::io::BufReader::new(f), &path.display().to_string(), bg)
+}
+
+/// Reads a PNG's `(width, height)` from its header without decoding pixels.
+pub fn png_dimensions(path: &Path) -> Result<(u32, u32)> {
+    let f = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let dec = png::Decoder::new(std::io::BufReader::new(f));
+    let reader = dec.read_info()?;
+    let info = reader.info();
+    Ok((info.width, info.height))
 }
 
 /// Decodes an in-memory PNG as RGB, dropping alpha over black.
 pub fn load_png_bytes(bytes: &[u8]) -> Result<Image> {
-    decode_png(std::io::Cursor::new(bytes), "PNG")
+    decode_png(std::io::Cursor::new(bytes), "PNG", [0, 0, 0])
 }
 
-fn decode_png<R: BufRead + Seek>(r: R, label: &str) -> Result<Image> {
+fn decode_png<R: BufRead + Seek>(r: R, label: &str, bg: [u8; 3]) -> Result<Image> {
     let mut dec = png::Decoder::new(r);
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = dec.read_info()?;
@@ -378,7 +433,8 @@ fn decode_png<R: BufRead + Seek>(r: R, label: &str) -> Result<Image> {
             .iter()
             .flat_map(|p| {
                 let a = p[3] as u16;
-                [0, 1, 2].map(|i| (p[i] as u16 * a / 255) as u8)
+                let inv = 255 - a;
+                [0, 1, 2].map(|i| ((p[i] as u16 * a + bg[i] as u16 * inv) / 255) as u8)
             })
             .collect(),
         png::ColorType::Grayscale => buf[..len].iter().flat_map(|g| [*g, *g, *g]).collect(),
@@ -387,8 +443,9 @@ fn decode_png<R: BufRead + Seek>(r: R, label: &str) -> Result<Image> {
             .0
             .iter()
             .flat_map(|p| {
-                let g = (p[0] as u16 * p[1] as u16 / 255) as u8;
-                [g, g, g]
+                let a = p[1] as u16;
+                let inv = 255 - a;
+                [0, 1, 2].map(|i| ((p[0] as u16 * a + bg[i] as u16 * inv) / 255) as u8)
             })
             .collect(),
         png::ColorType::Indexed => bail!("{label}: palette left after expanding"),

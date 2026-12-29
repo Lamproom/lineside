@@ -16,6 +16,9 @@ pub const EDGE_WIDTH: f64 = 8.5;
 pub const INK: Rgb = (0xff, 0x5a, 0x4f);
 pub const EDGE: Rgb = (0x14, 0x17, 0x1b);
 pub const EDGE_ALPHA: f64 = 0.6;
+/// Solid fill color used for irreversible [`Mark::Redact`] boxes, matching
+/// automatic secret redaction.
+pub const REDACT_FILL: [u8; 3] = [0x00, 0x00, 0x00];
 /// The longest an arrow's head gets and how wide it opens, in radians each
 /// side.
 const HEAD: f64 = 24.0;
@@ -25,18 +28,28 @@ const HEAD_ANGLE: f64 = 0.52;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
     Arrow,
+    Box,
     Circle,
     Draw,
+    Redact,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 3] = [Tool::Arrow, Tool::Circle, Tool::Draw];
+    pub const ALL: [Tool; 5] = [
+        Tool::Arrow,
+        Tool::Box,
+        Tool::Circle,
+        Tool::Draw,
+        Tool::Redact,
+    ];
 
     pub fn key(self) -> char {
         match self {
             Tool::Arrow => 'a',
+            Tool::Box => 'b',
             Tool::Circle => 'c',
             Tool::Draw => 'd',
+            Tool::Redact => 'r',
         }
     }
 
@@ -50,8 +63,10 @@ impl Tool {
     pub fn label(self) -> &'static str {
         match self {
             Tool::Arrow => "Arrow",
+            Tool::Box => "Box",
             Tool::Circle => "Circle",
             Tool::Draw => "Draw",
+            Tool::Redact => "Redact",
         }
     }
 }
@@ -65,15 +80,34 @@ pub enum Mark {
         from: (i32, i32),
         to: (i32, i32),
     },
+    /// Rectangle outline around the box between two corners.
+    Box {
+        at: (i32, i32),
+        size: (i32, i32),
+    },
     /// The box that was clicked; the line goes around it.
     Circle {
         at: (i32, i32),
         size: (i32, i32),
     },
     Draw(Vec<(i32, i32)>),
+    /// Irreversible solid fill box over the region.
+    Redact {
+        at: (i32, i32),
+        size: (i32, i32),
+    },
 }
 
 impl Mark {
+    /// The rectangle outline between two corners.
+    pub fn rect_box(a: (i32, i32), b: (i32, i32)) -> Mark {
+        let r = Rect::from_corners(a, b);
+        Mark::Box {
+            at: (r.x, r.y),
+            size: (r.w, r.h),
+        }
+    }
+
     /// The circle around the box between two corners.
     pub fn circle(a: (i32, i32), b: (i32, i32)) -> Mark {
         let r = Rect::from_corners(a, b);
@@ -83,9 +117,43 @@ impl Mark {
         }
     }
 
+    /// The solid redaction box between two corners.
+    pub fn redact(a: (i32, i32), b: (i32, i32)) -> Mark {
+        let r = Rect::from_corners(a, b);
+        Mark::Redact {
+            at: (r.x, r.y),
+            size: (r.w, r.h),
+        }
+    }
+
+    /// Shifts this mark by `(dx, dy)`.
+    pub fn translate(&self, dx: i32, dy: i32) -> Mark {
+        let shift = |p: &(i32, i32)| (p.0.saturating_add(dx), p.1.saturating_add(dy));
+        match self {
+            Mark::Arrow { from, to } => Mark::Arrow {
+                from: shift(from),
+                to: shift(to),
+            },
+            Mark::Box { at, size } => Mark::Box {
+                at: shift(at),
+                size: *size,
+            },
+            Mark::Circle { at, size } => Mark::Circle {
+                at: shift(at),
+                size: *size,
+            },
+            Mark::Draw(points) => Mark::Draw(points.iter().map(shift).collect()),
+            Mark::Redact { at, size } => Mark::Redact {
+                at: shift(at),
+                size: *size,
+            },
+        }
+    }
+
     /// The mark as a shot of `area` has it: from layout coordinates to the
-    /// shot's pixels, `scale` of them to a logical pixel.
-    pub fn in_shot(&self, area: &Rect, scale: f64) -> Mark {
+    /// shot's pixels, `scale` of them to a logical pixel, relative to the
+    /// desk frame's top-left corner `desk_origin`.
+    pub fn in_shot(&self, area: &Rect, desk_origin: (i32, i32), scale: f64) -> Mark {
         // A point is the middle of its logical pixel.
         let at = |p: &(i32, i32)| {
             let f = |v: i32, o: i32| ((v as f64 - o as f64 + 0.5) * scale).floor() as i32;
@@ -97,11 +165,32 @@ impl Mark {
                 from: at(from),
                 to: at(to),
             },
+            Mark::Box { at, size } => Mark::Box {
+                at: (edge(at.0, area.x), edge(at.1, area.y)),
+                size: (edge(size.0, 0), edge(size.1, 0)),
+            },
             Mark::Circle { at, size } => Mark::Circle {
                 at: (edge(at.0, area.x), edge(at.1, area.y)),
                 size: (edge(size.0, 0), edge(size.1, 0)),
             },
             Mark::Draw(points) => Mark::Draw(points.iter().map(at).collect()),
+            Mark::Redact { at, size } => {
+                // Compute from the rounded crop origin relative to the desk
+                // frame and round both edges outward so fractional scales never
+                // leave a 1 px sliver.
+                let ox = ((area.x - desk_origin.0) as f64 * scale).round();
+                let oy = ((area.y - desk_origin.1) as f64 * scale).round();
+                let x0 = (((at.0 - desk_origin.0) as f64 * scale).floor() - ox) as i32;
+                let y0 = (((at.1 - desk_origin.1) as f64 * scale).floor() - oy) as i32;
+                let x1 = (((at.0.saturating_add(size.0) - desk_origin.0) as f64 * scale).ceil()
+                    - ox) as i32;
+                let y1 = (((at.1.saturating_add(size.1) - desk_origin.1) as f64 * scale).ceil()
+                    - oy) as i32;
+                Mark::Redact {
+                    at: (x0, y0),
+                    size: ((x1 - x0).max(0), (y1 - y0).max(0)),
+                }
+            }
         }
     }
 }
@@ -127,6 +216,16 @@ pub fn strokes(mark: &Mark, scale: f64) -> Vec<Vec<Point>> {
                 (b.0 - head * t.cos(), b.1 - head * t.sin())
             };
             vec![vec![a, b], vec![barb(1.0), b, barb(-1.0)]]
+        }
+        Mark::Box { at, size } => {
+            if size.0 <= 0 || size.1 <= 0 {
+                return vec![];
+            }
+            let x0 = at.0 as f64 + 0.5;
+            let y0 = at.1 as f64 + 0.5;
+            let x1 = at.0.saturating_add(size.0 - 1).max(at.0) as f64 + 0.5;
+            let y1 = at.1.saturating_add(size.1 - 1).max(at.1) as f64 + 0.5;
+            vec![vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]]
         }
         Mark::Circle { at, size } => {
             // Through the box's corners, so it goes around what was
@@ -169,12 +268,71 @@ pub fn strokes(mark: &Mark, scale: f64) -> Vec<Vec<Point>> {
             line.push(*last);
             vec![line]
         }
+        // Solid redaction is painted directly onto pixels in `paint`.
+        Mark::Redact { .. } => vec![],
     }
+}
+
+/// Crops `img` to `rect`, clamped to the image bounds. Returns an empty image
+/// when `rect` falls completely outside `img`.
+pub fn crop(img: &Image, rect: &Rect) -> Image {
+    let bounds = Rect::new(0, 0, img.width as i32, img.height as i32);
+    let p = rect.intersect(&bounds);
+    if p.is_empty() {
+        return Image {
+            width: 0,
+            height: 0,
+            rgb: vec![],
+        };
+    }
+    let src_stride = img.width as usize * 3;
+    let row_bytes = p.w as usize * 3;
+    let mut rgb = Vec::with_capacity(row_bytes * p.h as usize);
+    for row in p.y..p.bottom() {
+        let start = row as usize * src_stride + p.x as usize * 3;
+        rgb.extend_from_slice(&img.rgb[start..start + row_bytes]);
+    }
+    Image {
+        width: p.w as u32,
+        height: p.h as u32,
+        rgb,
+    }
+}
+
+/// Applies an optional crop (shifting marks into cropped coordinates) and
+/// paints `marks` onto a copy of `img`.
+pub fn apply_edits(
+    img: &Image,
+    crop_rect: Option<&Rect>,
+    marks: &[Mark],
+    ink: Rgb,
+    scale: f64,
+) -> Image {
+    if let Some(r) = crop_rect {
+        let bounds = Rect::new(0, 0, img.width as i32, img.height as i32);
+        let clipped = r.intersect(&bounds);
+        if !clipped.is_empty() {
+            let mut out = crop(img, &clipped);
+            let shifted: Vec<Mark> = marks
+                .iter()
+                .map(|m| m.translate(-clipped.x, -clipped.y))
+                .collect();
+            paint(&mut out, &shifted, ink, scale);
+            return out;
+        }
+    }
+    let mut out = img.clone();
+    paint(&mut out, marks, ink, scale);
+    out
 }
 
 /// Draws marks (in the picture's pixels) into it, cut to its edges.
 pub fn paint(img: &mut Image, marks: &[Mark], ink: Rgb, scale: f64) {
     for m in marks {
+        if let Mark::Redact { at, size } = m {
+            redact_solid(img, *at, *size);
+            continue;
+        }
         let lines = strokes(m, scale);
         let (edge, width) = (EDGE_WIDTH * scale / 2.0, WIDTH * scale / 2.0);
         let Some(mut cover) = Cover::new(img, &lines, edge + 1.0) else {
@@ -187,6 +345,31 @@ pub fn paint(img: &mut Image, marks: &[Mark], ink: Rgb, scale: f64) {
         }
         cover.ink(img, edge, EDGE, EDGE_ALPHA);
         cover.ink(img, width, ink, 1.0);
+    }
+}
+
+/// Irreversibly fills the rectangle `[at, at + size)` with [`REDACT_FILL`],
+/// clamped to `img`.
+fn redact_solid(img: &mut Image, at: (i32, i32), size: (i32, i32)) {
+    if size.0 <= 0 || size.1 <= 0 || img.width == 0 || img.height == 0 {
+        return;
+    }
+    let w = img.width as i32;
+    let h = img.height as i32;
+    let x0 = at.0.clamp(0, w) as u32;
+    let y0 = at.1.clamp(0, h) as u32;
+    let x1 = at.0.saturating_add(size.0).clamp(0, w) as u32;
+    let y1 = at.1.saturating_add(size.1).clamp(0, h) as u32;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let stride = img.width as usize;
+    for y in y0..y1 {
+        let row = y as usize * stride;
+        for x in x0..x1 {
+            let i = (row + x as usize) * 3;
+            img.rgb[i..i + 3].copy_from_slice(&REDACT_FILL);
+        }
     }
 }
 
@@ -276,8 +459,12 @@ mod tests {
     #[test]
     fn letters_pick_tools() {
         assert_eq!(Tool::from_key('a'), Some(Tool::Arrow));
+        assert_eq!(Tool::from_key('b'), Some(Tool::Box));
+        assert_eq!(Tool::from_key('B'), Some(Tool::Box));
         assert_eq!(Tool::from_key('C'), Some(Tool::Circle));
         assert_eq!(Tool::from_key('d'), Some(Tool::Draw));
+        assert_eq!(Tool::from_key('r'), Some(Tool::Redact));
+        assert_eq!(Tool::from_key('R'), Some(Tool::Redact));
         assert_eq!(Tool::from_key('x'), None);
     }
 
@@ -290,11 +477,13 @@ mod tests {
             },
             Mark::circle((10, 10), (19, 14)),
             Mark::Draw(vec![(5, 6), (7, 8)]),
+            Mark::rect_box((2, 3), (11, 7)),
+            Mark::redact((4, 5), (15, 16)),
         ];
         let text = serde_json::to_string(&marks).unwrap();
         assert_eq!(
             text,
-            r#"[{"arrow":{"from":[1,2],"to":[3,4]}},{"circle":{"at":[10,10],"size":[10,5]}},{"draw":[[5,6],[7,8]]}]"#
+            r#"[{"arrow":{"from":[1,2],"to":[3,4]}},{"circle":{"at":[10,10],"size":[10,5]}},{"draw":[[5,6],[7,8]]},{"box":{"at":[2,3],"size":[10,5]}},{"redact":{"at":[4,5],"size":[12,12]}}]"#
         );
         assert_eq!(serde_json::from_str::<Vec<Mark>>(&text).unwrap(), marks);
     }
@@ -307,7 +496,7 @@ mod tests {
             to: (2299, 299),
         };
         assert_eq!(
-            m.in_shot(&area, 2.0),
+            m.in_shot(&area, (0, 0), 2.0),
             Mark::Arrow {
                 from: (1, 1),
                 to: (599, 399)
@@ -315,10 +504,60 @@ mod tests {
         );
         let c = Mark::circle((2010, 110), (2029, 119));
         assert_eq!(
-            c.in_shot(&area, 1.5),
+            c.in_shot(&area, (0, 0), 1.5),
             Mark::Circle {
                 at: (15, 15),
                 size: (30, 15)
+            }
+        );
+        let b = Mark::rect_box((2010, 110), (2029, 119));
+        assert_eq!(
+            b.in_shot(&area, (0, 0), 1.5),
+            Mark::Box {
+                at: (15, 15),
+                size: (30, 15)
+            }
+        );
+        let r = Mark::redact((2010, 110), (2029, 119));
+        assert_eq!(
+            r.in_shot(&area, (0, 0), 1.5),
+            Mark::Redact {
+                at: (15, 15),
+                size: (30, 15)
+            }
+        );
+        // Fractional offset rounds outward from the rounded crop origin.
+        let r_frac = Mark::redact((2001, 101), (2003, 103));
+        assert_eq!(
+            r_frac.in_shot(&area, (0, 0), 1.5),
+            Mark::Redact {
+                at: (1, 1),
+                size: (5, 5)
+            }
+        );
+        let r_area1 = Rect::new(1, 1, 20, 20);
+        let r_origin = Mark::Redact {
+            at: (3, 3),
+            size: (2, 2),
+        };
+        assert_eq!(
+            r_origin.in_shot(&r_area1, (0, 0), 1.5),
+            Mark::Redact {
+                at: (2, 2),
+                size: (4, 4)
+            }
+        );
+        // Negative fractional desk origin matches crop_ppm_file's rounding.
+        let r_neg_area = Rect::new(100, 0, 200, 200);
+        let r_neg = Mark::Redact {
+            at: (102, 0),
+            size: (2, 2),
+        };
+        assert_eq!(
+            r_neg.in_shot(&r_neg_area, (-1707, 0), 1.5),
+            Mark::Redact {
+                at: (2, 0),
+                size: (4, 3)
             }
         );
     }
@@ -403,5 +642,151 @@ mod tests {
         );
         assert_eq!(img.pixel(0, 25), Some(INK));
         assert_eq!(img.pixel(49, 25), Some(INK));
+    }
+
+    #[test]
+    fn a_box_inks_its_border_and_leaves_the_inside() {
+        let m = Mark::rect_box((20, 30), (79, 69));
+        assert_eq!(
+            strokes(&m, 1.0),
+            vec![vec![
+                (20.5, 30.5),
+                (79.5, 30.5),
+                (79.5, 69.5),
+                (20.5, 69.5),
+                (20.5, 30.5),
+            ]]
+        );
+        assert!(
+            strokes(
+                &Mark::Box {
+                    at: (10, 10),
+                    size: (0, 5)
+                },
+                1.0
+            )
+            .is_empty()
+        );
+        let mut img = grey(100, 100);
+        paint(&mut img, &[m], INK, 1.0);
+        assert_eq!(img.pixel(50, 30), Some(INK));
+        assert_eq!(img.pixel(50, 69), Some(INK));
+        assert_eq!(img.pixel(20, 50), Some(INK));
+        assert_eq!(img.pixel(79, 50), Some(INK));
+        assert_eq!(img.pixel(50, 50), Some((0x80, 0x80, 0x80)));
+        assert_eq!(img.pixel(5, 5), Some((0x80, 0x80, 0x80)));
+    }
+
+    #[test]
+    fn redact_fills_solid_and_clamps_bounds() {
+        let (w, h) = (40u32, 40u32);
+        let mut img = Image {
+            width: w,
+            height: h,
+            rgb: vec![0; (w * h * 3) as usize],
+        };
+        // High-contrast pattern inside [8, 32) x [8, 32), sentinel outside.
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 3) as usize;
+                let px = if (x + y) % 2 == 0 {
+                    [255, 0, 0]
+                } else {
+                    [0, 255, 0]
+                };
+                if (8..32).contains(&x) && (8..32).contains(&y) {
+                    img.rgb[i..i + 3].copy_from_slice(&px);
+                } else {
+                    img.rgb[i..i + 3].copy_from_slice(&[10, 20, 30]);
+                }
+            }
+        }
+        let m = Mark::Redact {
+            at: (8, 8),
+            size: (24, 24),
+        };
+        assert!(strokes(&m, 1.0).is_empty());
+        paint(&mut img, &[m], INK, 1.0);
+        let want = (REDACT_FILL[0], REDACT_FILL[1], REDACT_FILL[2]);
+        for y in 8..32 {
+            for x in 8..32 {
+                assert_eq!(img.pixel(x, y), Some(want), "{x},{y} not redacted solid");
+            }
+        }
+        // Outside remains untouched.
+        assert_eq!(img.pixel(7, 8), Some((10, 20, 30)));
+        assert_eq!(img.pixel(32, 32), Some((10, 20, 30)));
+        // Negative, oversized, and MAX bounds clamp without panicking.
+        paint(
+            &mut img,
+            &[
+                Mark::Redact {
+                    at: (-10, -10),
+                    size: (14, 14),
+                },
+                Mark::Redact {
+                    at: (i32::MAX, i32::MAX),
+                    size: (50, 50),
+                },
+                Mark::Redact {
+                    at: (36, 36),
+                    size: (i32::MAX, i32::MAX),
+                },
+            ],
+            INK,
+            1.0,
+        );
+        assert_eq!(img.pixel(0, 0), Some(want));
+        assert_eq!(img.pixel(39, 39), Some(want));
+        assert_eq!(img.pixel(7, 8), Some((10, 20, 30)));
+    }
+
+    #[test]
+    fn crop_and_apply_edits_shift_marks() {
+        let mut img = Image {
+            width: 80,
+            height: 60,
+            rgb: vec![0x80; 80 * 60 * 3],
+        };
+        for y in 0..60u32 {
+            for x in 0..80u32 {
+                let i = ((y * 80 + x) * 3) as usize;
+                img.rgb[i] = x as u8;
+                img.rgb[i + 1] = y as u8;
+                img.rgb[i + 2] = 5;
+            }
+        }
+        let c = crop(&img, &Rect::new(10, 20, 30, 25));
+        assert_eq!((c.width, c.height), (30, 25));
+        assert_eq!(c.pixel(0, 0), Some((10, 20, 5)));
+        let clamped = crop(&img, &Rect::new(-5, 50, 20, 30));
+        assert_eq!((clamped.width, clamped.height), (15, 10));
+        assert_eq!(clamped.pixel(0, 0), Some((0, 50, 5)));
+        let empty = crop(&img, &Rect::new(200, 200, 10, 10));
+        assert_eq!((empty.width, empty.height), (0, 0));
+
+        let canvas = grey(100, 80);
+        let edited = apply_edits(
+            &canvas,
+            Some(&Rect::new(20, 10, 60, 50)),
+            &[
+                Mark::Arrow {
+                    from: (30, 35),
+                    to: (70, 35),
+                },
+                Mark::Box {
+                    at: (25, 15),
+                    size: (50, 40),
+                },
+            ],
+            INK,
+            1.0,
+        );
+        assert_eq!((edited.width, edited.height), (60, 50));
+        // Arrow shifted from x=30..70, y=35 -> x=10..50, y=25.
+        assert_eq!(edited.pixel(30, 25), Some(INK));
+        // Box shifted from (25, 15) size (50, 40) -> (5, 5) size (50, 40).
+        assert_eq!(edited.pixel(5, 25), Some(INK));
+        assert_eq!(edited.pixel(54, 25), Some(INK));
     }
 }

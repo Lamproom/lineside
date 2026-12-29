@@ -1,7 +1,9 @@
 //! The outside world a shot needs: the desk from Hyprland, the frame from
-//! grim, the clipboard from wl-copy, and the `current.png` links.
+//! `zwlr-screencopy-v1` (or `grim` fallback), the clipboard fallback
+//! (`wl-copy`), and the `current.png` links.
 
 use anyhow::{Context, Result, anyhow, bail};
+use lineside_core::config::CaptureBackend;
 use lineside_core::geom::{self, Desk};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -149,20 +151,100 @@ fn to_geom_monitor(m: bar_anchor::Monitor) -> geom::Monitor {
     }
 }
 
-/// Runs grim for the whole desk into `out` (a PPM, fast to write and read).
-pub fn grab(out: &Path) -> Result<()> {
+/// Captures the whole desk into `out` (a binary PPM) using the configured
+/// backend: native `zwlr-screencopy-v1` on `Auto` (falling back to `grim`)
+/// and `Builtin`, or always `grim` on `Grim`.
+pub fn grab(out: &Path, monitors: &[geom::Monitor], backend: CaptureBackend) -> Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = monitors;
     let _ = std::fs::remove_file(out);
-    let res = std::process::Command::new("grim")
-        .args(["-t", "ppm"])
+    match backend {
+        CaptureBackend::Grim => grab_grim(out),
+        #[cfg(target_os = "linux")]
+        CaptureBackend::Builtin => crate::screencopy::grab(out, monitors),
+        #[cfg(not(target_os = "linux"))]
+        CaptureBackend::Builtin => bail!("built-in screencopy is Linux only"),
+        #[cfg(target_os = "linux")]
+        CaptureBackend::Auto => match crate::screencopy::try_grab(out, monitors) {
+            Ok(true) => Ok(()),
+            Ok(false) => grab_grim(out),
+            Err(native_err) => {
+                eprintln!("lineside: native screencopy failed ({native_err:#}); trying grim");
+                grab_grim(out).map_err(|grim_err| {
+                    anyhow!(
+                        "native screencopy failed ({native_err:#}); grim fallback failed ({grim_err:#})"
+                    )
+                })
+            }
+        },
+        #[cfg(not(target_os = "linux"))]
+        CaptureBackend::Auto => grab_grim(out),
+    }
+}
+
+fn run_cmd_timeout(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+    capture_stderr: bool,
+    input: Option<Vec<u8>>,
+) -> Result<(std::process::ExitStatus, String)> {
+    use std::io::Read;
+    if input.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    }
+    cmd.stdout(std::process::Stdio::null());
+    if capture_stderr {
+        cmd.stderr(std::process::Stdio::piped());
+    } else {
+        cmd.stderr(std::process::Stdio::null());
+    }
+    let mut child = cmd.spawn()?;
+    if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&data);
+        });
+    }
+    let stderr_rx = capture_stderr.then(|| {
+        let pipe = child.stderr.take();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(1);
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(p) = pipe {
+                let _ = p.take(64 * 1024).read_to_end(&mut buf);
+            }
+            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+        });
+        rx
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("command timed out after {} s", timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stderr = stderr_rx
+        .and_then(|rx| rx.recv_timeout(Duration::from_millis(500)).ok())
+        .unwrap_or_default();
+    Ok((status, stderr))
+}
+
+/// Runs grim for the whole desk into `out` (a PPM, fast to write and read).
+pub fn grab_grim(out: &Path) -> Result<()> {
+    let _ = std::fs::remove_file(out);
+    let mut cmd = std::process::Command::new("grim");
+    cmd.args(["-t", "ppm"])
         .arg(out)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output()
+        .stdin(std::process::Stdio::null());
+    let (status, stderr) = run_cmd_timeout(cmd, Duration::from_secs(4), true, None)
         .map_err(|e| anyhow!("cannot run grim: {e}"))?;
-    if !res.status.success() {
-        let said = String::from_utf8_lossy(&res.stderr);
-        bail!("grim failed: {}", said.trim());
+    if !status.success() {
+        bail!("grim failed: {}", stderr.trim());
     }
     if !out.exists() {
         bail!("grim wrote nothing");
@@ -276,26 +358,36 @@ fn picking_line(on: bool) -> String {
     format!("{{\"cmd\":\"picking\",\"on\":{on}}}\n")
 }
 
-/// Puts a PNG on the clipboard. wl-copy stays behind to serve it; it is
-/// waited for on a thread so it never becomes a zombie.
-pub fn to_clipboard(path: &Path) {
-    let Ok(file) = std::fs::File::open(path) else {
-        return;
-    };
-    match std::process::Command::new("wl-copy")
-        .args(["--type", "image/png"])
-        .stdin(file)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        Err(e) => eprintln!("lineside: cannot run wl-copy: {e}"),
+/// Fallback PNG clipboard copy via `wl-copy` when native Wayland data
+/// control is unavailable. `wl-copy` forks to serve after reading stdin, so
+/// waiting for its exit status catches launch and display errors.
+pub fn wl_copy_image(path: &Path) -> Result<()> {
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut cmd = std::process::Command::new("wl-copy");
+    cmd.args(["--type", "image/png"]).stdin(file);
+    let (status, _) = run_cmd_timeout(cmd, Duration::from_secs(3), false, None)
+        .map_err(|e| anyhow!("cannot run wl-copy: {e}"))?;
+    if !status.success() {
+        bail!("wl-copy failed ({status})");
     }
+    Ok(())
+}
+
+/// Fallback text clipboard copy via `wl-copy` when native Wayland data
+/// control or the daemon is unavailable.
+pub fn wl_copy_text(text: &str) -> Result<()> {
+    let cmd = std::process::Command::new("wl-copy");
+    let (status, _) = run_cmd_timeout(
+        cmd,
+        Duration::from_secs(3),
+        false,
+        Some(text.as_bytes().to_vec()),
+    )
+    .map_err(|e| anyhow!("cannot run wl-copy: {e}"))?;
+    if !status.success() {
+        bail!("wl-copy failed ({status})");
+    }
+    Ok(())
 }
 
 /// Atomically points one shim link (`current.png` or `last.png`) at `to`.

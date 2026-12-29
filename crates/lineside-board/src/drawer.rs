@@ -9,6 +9,7 @@
 //! a to send it to the agent that asked and t to take a new one.
 
 use crate::act::{self, Errors, describe, set_class};
+use crate::annotate::Annotator;
 use crate::picker::Picker;
 use crate::pin::Pins;
 use bar_anchor::Anchor;
@@ -237,6 +238,7 @@ pub struct Board {
     pub drawer: Rc<Drawer>,
     pub picker: Rc<Picker>,
     pub pins: Rc<Pins>,
+    pub annotator: Rc<Annotator>,
     errors: Errors,
     toasts: act::Toasts,
     snap: RefCell<Option<Snapshot>>,
@@ -589,11 +591,13 @@ impl Board {
         }
         let picker = Picker::new(app, etx.clone());
         let pins = Pins::new(app);
+        let annotator = Annotator::new(app);
 
         let b = Rc::new(Board {
             drawer,
             picker,
             pins,
+            annotator,
             errors: etx,
             toasts: ttx_toast,
             snap: RefCell::new(None),
@@ -849,6 +853,7 @@ impl Board {
             Event::Quit => {
                 self.picker.end_any();
                 self.pins.close_all();
+                self.annotator.close_all();
                 self.drawer.exit(0);
             }
         }
@@ -1519,13 +1524,21 @@ impl Board {
     }
 
     fn edit(self: &Rc<Self>, s: &Shot) {
-        act::edit(
-            &self.errors,
-            &self.cfg.borrow(),
-            &self.editing,
-            s.id,
-            &s.path_buf(),
-        );
+        let cfg = self.cfg.borrow();
+        if act::use_builtin(&cfg) {
+            if let Err(e) = self.annotator.open(
+                s.id,
+                s.path_buf(),
+                &cfg,
+                &self.errors,
+                &self.toasts,
+                &self.editing,
+            ) {
+                let _ = self.errors.send_blocking(e);
+            }
+        } else {
+            act::edit(&self.errors, &cfg, &self.editing, s.id, &s.path_buf());
+        }
         self.hide();
     }
 

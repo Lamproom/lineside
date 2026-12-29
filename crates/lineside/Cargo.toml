@@ -28,3 +28,7 @@ zbus = { version = "6", default-features = false, features = ["default-rt", "ser
 futures-core = "0.3"
 # Hands a cast made on its own thread back to the D-Bus method waiting on it.
 async-channel = "2"
+# Native Wayland screencopy (zwlr-screencopy-v1) and clipboard (ext-data-control-v1 / zwlr-data-control-v1).
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }

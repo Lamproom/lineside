@@ -30,7 +30,8 @@ use lineside_core::tidy::Tidied;
 use lineside_core::transport::{Listener, Stream};
 use lineside_core::{meta, now_ms, paths, time};
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -94,15 +95,21 @@ pub struct Daemon {
     state: Mutex<State>,
     /// Per-shot serialization across OCR scan, render and DB write.
     scan_locks: Mutex<HashMap<u64, Arc<Mutex<()>>>>,
-    /// Serializes shim (`current.png`/`last.png`) and clipboard writes.
+    /// Serializes shim (`current.png`/`last.png`) writes.
     /// Lock order: `shot_lock(id) -> publish_lock -> state`.
     publish_lock: Mutex<()>,
+    /// Serializes clipboard copies so an older shot cannot overwrite a newer one.
+    /// Lock order: `clipboard_lock -> state` (never held with `publish_lock`).
+    clipboard_lock: Mutex<()>,
     /// Wakes the clock thread when the lamp's next change moves.
     cv: Condvar,
     /// Wakes the text reader: a new shot, or shots that joined the shelf.
     reader: Condvar,
     /// Starts `lineside-board`; off in tests (`LINESIDE_NO_BOARD=1`).
     board: bool,
+    /// Persistent native Wayland clipboard owner thread.
+    #[cfg(target_os = "linux")]
+    clipboard: crate::clipboard::Clipboard,
 }
 
 pub type Shared = Arc<Daemon>;
@@ -175,6 +182,93 @@ const BOARD_START: Duration = Duration::from_secs(6);
 const SYNC_DEBOUNCE: Duration = Duration::from_secs(30);
 /// How many given-up shares are remembered until their ask arrives.
 const ENDED_SHARES: usize = 16;
+/// Maximum file size accepted by `Request::CopyImage` (64 MiB).
+const MAX_COPY_IMAGE: u64 = 64 * 1024 * 1024;
+/// Maximum payload size accepted by `Request::CopyText` (16 MiB).
+const MAX_COPY_TEXT: usize = 16 * 1024 * 1024;
+
+/// Copies a PNG file to the clipboard through the daemon's native Wayland
+/// owner, falling back to `wl-copy` when native data control is unavailable.
+/// Validation failures are prefixed with `"invalid: "` and clipboard backend
+/// failures with `"clipboard: "`.
+fn copy_image(d: &Shared, path: &Path) -> Result<()> {
+    // Open with O_NONBLOCK so a FIFO fails fast on is_file() instead of
+    // blocking the request thread; do not pass O_NOFOLLOW because current.png
+    // is a symlink.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let f = opts
+        .open(path)
+        .map_err(|e| anyhow!("invalid: cannot open {}: {e}", path.display()))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| anyhow!("invalid: cannot stat {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(anyhow!("invalid: not a regular file: {}", path.display()));
+    }
+    if meta.len() > MAX_COPY_IMAGE {
+        return Err(anyhow!(
+            "invalid: image exceeds {} MiB limit: {}",
+            MAX_COPY_IMAGE / (1024 * 1024),
+            path.display()
+        ));
+    }
+    let mut data = Vec::with_capacity(meta.len().min(MAX_COPY_IMAGE) as usize);
+    f.take(MAX_COPY_IMAGE + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| anyhow!("invalid: cannot read {}: {e}", path.display()))?;
+    if data.len() as u64 > MAX_COPY_IMAGE {
+        return Err(anyhow!(
+            "invalid: image exceeds {} MiB limit: {}",
+            MAX_COPY_IMAGE / (1024 * 1024),
+            path.display()
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    if d.clipboard
+        .set(crate::clipboard::CopyItem {
+            mime: "image/png".into(),
+            data,
+        })
+        .is_ok()
+    {
+        return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (d, data);
+    capture::wl_copy_image(path).map_err(|e| anyhow!("clipboard: {e:#}"))
+}
+
+/// Copies UTF-8 text to the clipboard through the daemon's native Wayland
+/// owner, falling back to `wl-copy` when native data control is unavailable.
+/// Validation failures are prefixed with `"invalid: "` and clipboard backend
+/// failures with `"clipboard: "`.
+fn copy_text(d: &Shared, text: &str) -> Result<()> {
+    if text.len() > MAX_COPY_TEXT {
+        return Err(anyhow!(
+            "invalid: text exceeds {} MiB limit",
+            MAX_COPY_TEXT / (1024 * 1024)
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    if d.clipboard
+        .set(crate::clipboard::CopyItem {
+            mime: "text/plain".into(),
+            data: text.as_bytes().to_vec(),
+        })
+        .is_ok()
+    {
+        return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = d;
+    capture::wl_copy_text(text).map_err(|e| anyhow!("clipboard: {e:#}"))
+}
 
 struct TempFile(std::path::PathBuf);
 
@@ -466,7 +560,15 @@ fn render_redacted(
     }
     let mut copy = match img {
         Some(i) => i.clone(),
-        None => frame::load_png(shot_path)?,
+        None => {
+            let loaded = frame::load_png(shot_path)?;
+            if mtime_ms > 0 && paths::file_mtime_ms(shot_path) != mtime_ms {
+                return Err(anyhow!(
+                    "shot #{id} changed on disk while preparing redacted copy; retry"
+                ));
+            }
+            loaded
+        }
     };
     redact::paint(&mut copy, boxes);
     frame::save_png(&copy, &out)?;
@@ -515,24 +617,87 @@ fn relink_shim_if_linked(d: &Shared, shot_id: u64, out: &Outgoing) {
 /// token shapes or broker digests match, otherwise the original shot path.
 /// Serialized per shot and fail-closed when secrets cannot be painted or an
 /// installed tesseract fails.
-fn prepare_outgoing(d: &Shared, shot: &Shot, loaded: Option<&frame::Image>) -> Result<Outgoing> {
-    let orig = shot.path_buf();
-    if !d.lock().cfg.shots.redact {
-        return Ok(Outgoing::Clean(orig));
-    }
+#[allow(clippy::too_many_arguments)]
+fn prepare_outgoing(
+    d: &Shared,
+    shot: &Shot,
+    loaded: Option<&frame::Image>,
+    edited: bool,
+    crop: Option<lineside_core::geom::Rect>,
+    base_size: Option<(u32, u32)>,
+    base_mtime: Option<u64>,
+) -> Result<Outgoing> {
     let shot_mutex = d.shot_lock(shot.id);
     let _guard = shot_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh_shot = d.lock().store.get(shot.id).ok().flatten();
+    let shot = fresh_shot.as_ref().unwrap_or(shot);
+    let old_size = (shot.width, shot.height);
+    let orig = shot.path_buf();
+    let redact_on = d.lock().cfg.shots.redact;
     let cur_mtime = paths::file_mtime_ms(&orig);
     let scan = d.lock().store.scan_state(shot.id)?;
     let (cached_words, cached_mtime, existing) = match scan {
         Some(sc) => (sc.words, sc.mtime, sc.boxes),
         None => (None, 0, vec![]),
     };
+    let dims = match loaded {
+        Some(img) => Some((img.width, img.height)),
+        None => frame::png_dimensions(&orig).ok(),
+    };
+    let mtime_changed = cached_mtime > 0 && cur_mtime != cached_mtime;
+    let dims_changed = dims.is_some_and(|(w, h)| w != shot.width || h != shot.height);
+    let force_rescan = mtime_changed || (edited && cached_mtime == 0);
+    if !redact_on {
+        if force_rescan {
+            let (w, h) = dims.unwrap_or((shot.width, shot.height));
+            let mut st = d.lock();
+            if let Err(e) = st.store.mark_edited(shot.id, w, h, true) {
+                eprintln!("lineside: mark edited #{}: {e:#}", shot.id);
+            } else {
+                refresh(d, &mut st);
+            }
+            drop(st);
+            paths::remove_redacted(shot.id, None);
+            d.reader.notify_all();
+            let out = Outgoing::Clean(orig);
+            relink_shim_if_linked(d, shot.id, &out);
+            return Ok(out);
+        } else if dims_changed {
+            let (w, h) = dims.unwrap_or((shot.width, shot.height));
+            let mut st = d.lock();
+            if let Err(e) = st.store.set_size(shot.id, w, h) {
+                eprintln!("lineside: resize #{}: {e:#}", shot.id);
+            } else {
+                refresh(d, &mut st);
+            }
+        }
+        return Ok(Outgoing::Clean(orig));
+    }
 
-    if let Some(words) = cached_words
+    if cached_words.is_none() && cached_mtime == 0 && !existing.is_empty() {
+        paths::remove_redacted(shot.id, None);
+        let refused = Outgoing::Refused(anyhow!(
+            "shot #{} has unresolved persisted redactions without scan metadata; take a fresh shot",
+            shot.id
+        ));
+        relink_shim_if_linked(d, shot.id, &refused);
+        return Ok(refused);
+    }
+
+    if !force_rescan
+        && let Some(words) = cached_words
         && cached_mtime == cur_mtime
         && cur_mtime > 0
     {
+        if dims_changed {
+            let (w, h) = dims.unwrap_or((shot.width, shot.height));
+            let mut st = d.lock();
+            if let Err(e) = st.store.set_size(shot.id, w, h) {
+                eprintln!("lineside: resize #{}: {e:#}", shot.id);
+            } else {
+                refresh(d, &mut st);
+            }
+        }
         let fresh = redact::merge_boxes(
             &redact::shape_matches(&words),
             &crate::broker::match_words(&words),
@@ -576,16 +741,64 @@ fn prepare_outgoing(d: &Shared, shot: &Shot, loaded: Option<&frame::Image>) -> R
         return Ok(out);
     }
 
+    if force_rescan {
+        paths::remove_redacted(shot.id, None);
+    }
     let owned = match loaded {
         Some(_) => None,
-        None => Some(frame::load_png(&orig)?),
+        None => {
+            let img = frame::load_png(&orig)?;
+            if cur_mtime > 0 && paths::file_mtime_ms(&orig) != cur_mtime {
+                let refused = Outgoing::Refused(anyhow!(
+                    "shot #{} changed on disk while scanning; retry",
+                    shot.id
+                ));
+                relink_shim_if_linked(d, shot.id, &refused);
+                return Ok(refused);
+            }
+            Some(img)
+        }
     };
     let img = loaded.or(owned.as_ref()).expect("image available");
+    let unresolved_boxes = !existing.is_empty() && !(cached_mtime == cur_mtime && cur_mtime > 0);
+    let carried = if (force_rescan || unresolved_boxes) && !existing.is_empty() {
+        if let Some(c) = crop {
+            let crop_matches_img =
+                !c.is_empty() && (c.w as u32, c.h as u32) == (img.width, img.height);
+            let base_matches = base_size == Some(old_size)
+                && (cached_mtime == 0 || base_mtime == Some(cached_mtime));
+            if crop_matches_img && base_matches {
+                redact::shift_boxes(&existing, &c)
+            } else {
+                let refused = Outgoing::Refused(anyhow!(
+                    "edited shot #{} crop does not match the last scanned image while holding persisted secret redactions; undo the crop or take a fresh shot",
+                    shot.id
+                ));
+                relink_shim_if_linked(d, shot.id, &refused);
+                return Ok(refused);
+            }
+        } else if (img.width, img.height) == old_size {
+            existing.clone()
+        } else {
+            let refused = Outgoing::Refused(anyhow!(
+                "edited shot #{} changed size from {}x{} to {}x{} while holding persisted secret redactions; undo the resize or take a fresh shot",
+                shot.id,
+                old_size.0,
+                old_size.1,
+                img.width,
+                img.height
+            ));
+            relink_shim_if_linked(d, shot.id, &refused);
+            return Ok(refused);
+        }
+    } else {
+        vec![]
+    };
     let (text, words) = match crate::ocr::read_words(img, false) {
         Ok(res) => res,
         Err(e) => {
             if !existing.is_empty() {
-                let res = if cached_mtime == cur_mtime && cur_mtime > 0 {
+                let res = if !force_rescan && cached_mtime == cur_mtime && cur_mtime > 0 {
                     match render_redacted(shot.id, &orig, Some(img), cur_mtime, &existing) {
                         Ok((p, _)) => Outgoing::Redacted {
                             path: p,
@@ -605,6 +818,26 @@ fn prepare_outgoing(d: &Shared, shot: &Shot, loaded: Option<&frame::Image>) -> R
                 return Ok(res);
             }
             if crate::ocr::missing(&e) {
+                if force_rescan {
+                    let mut st = d.lock();
+                    if let Err(me) = st.store.mark_edited(shot.id, img.width, img.height, true) {
+                        eprintln!("lineside: mark edited #{}: {me:#}", shot.id);
+                    } else {
+                        refresh(d, &mut st);
+                    }
+                    drop(st);
+                    let out = Outgoing::Clean(orig);
+                    relink_shim_if_linked(d, shot.id, &out);
+                    return Ok(out);
+                }
+                if img.width != shot.width || img.height != shot.height {
+                    let mut st = d.lock();
+                    if let Err(se) = st.store.set_size(shot.id, img.width, img.height) {
+                        eprintln!("lineside: resize #{}: {se:#}", shot.id);
+                    } else {
+                        refresh(d, &mut st);
+                    }
+                }
                 return Ok(Outgoing::Clean(orig));
             }
             eprintln!("lineside: redact {}: {e:#}", paths::tilde(&orig));
@@ -616,21 +849,42 @@ fn prepare_outgoing(d: &Shared, shot: &Shot, loaded: Option<&frame::Image>) -> R
             return Ok(refused);
         }
     };
+    if loaded.is_none() && cur_mtime > 0 && paths::file_mtime_ms(&orig) != cur_mtime {
+        let refused = Outgoing::Refused(anyhow!(
+            "shot #{} changed on disk while scanning; retry",
+            shot.id
+        ));
+        relink_shim_if_linked(d, shot.id, &refused);
+        return Ok(refused);
+    }
     let fresh = redact::merge_boxes(
         &redact::shape_matches(&words),
         &crate::broker::match_words(&words),
     );
-    let boxes = if cached_mtime == cur_mtime && cur_mtime > 0 {
+    let boxes = if !force_rescan && cached_mtime == cur_mtime && cur_mtime > 0 {
         redact::merge_boxes(&existing, &fresh)
     } else {
-        fresh
+        redact::merge_boxes(&carried, &fresh)
     };
+    let meta_changed = force_rescan
+        || img.width != shot.width
+        || img.height != shot.height
+        || boxes.len() as u32 != shot.redacted;
     if boxes.is_empty() {
         let mut st = d.lock();
-        if let Err(e) = st.store.set_scan(shot.id, &text, &words, cur_mtime, &boxes) {
+        if let Err(e) = st.store.set_scan_full(
+            shot.id,
+            img.width,
+            img.height,
+            force_rescan,
+            &text,
+            &words,
+            cur_mtime,
+            &boxes,
+        ) {
             eprintln!("lineside: redact: {e:#}");
         }
-        if shot.redacted > 0 {
+        if meta_changed {
             refresh(d, &mut st);
         }
         drop(st);
@@ -648,7 +902,16 @@ fn prepare_outgoing(d: &Shared, shot: &Shot, loaded: Option<&frame::Image>) -> R
         },
         Err(e) => {
             let mut st = d.lock();
-            let _ = st.store.set_scan(shot.id, &text, &words, cur_mtime, &boxes);
+            let _ = st.store.set_scan_full(
+                shot.id,
+                img.width,
+                img.height,
+                force_rescan,
+                &text,
+                &words,
+                cur_mtime,
+                &boxes,
+            );
             refresh(d, &mut st);
             drop(st);
             let refused = Outgoing::Refused(e);
@@ -658,10 +921,19 @@ fn prepare_outgoing(d: &Shared, shot: &Shot, loaded: Option<&frame::Image>) -> R
     };
     {
         let mut st = d.lock();
-        if let Err(e) = st.store.set_scan(shot.id, &text, &words, cur_mtime, &boxes) {
+        if let Err(e) = st.store.set_scan_full(
+            shot.id,
+            img.width,
+            img.height,
+            force_rescan,
+            &text,
+            &words,
+            cur_mtime,
+            &boxes,
+        ) {
             eprintln!("lineside: redact: {e:#}");
         }
-        if boxes.len() as u32 != shot.redacted {
+        if meta_changed {
             refresh(d, &mut st);
         }
     }
@@ -710,7 +982,7 @@ fn capture(
         ));
     }
     // The drawer is not in the picture: close it and let it go.
-    let (wait, prompt, pen, hide) = {
+    let (wait, prompt, pen, hide, capture_backend) = {
         let mut st = d.lock();
         if session.is_some() {
             st.session = session;
@@ -733,6 +1005,7 @@ fn capture(
             prompt,
             st.cfg.marks.color.clone(),
             st.cfg.shots.hide.clone(),
+            st.cfg.shots.capture,
         )
     };
     capture::pause(wait + delay);
@@ -755,7 +1028,7 @@ fn capture(
     let frame_file = paths::frame_path();
     paths::private_dir(&paths::runtime_dir())?;
     let frame_guard = TempFile(frame_file.clone());
-    capture::grab(&frame_file)?;
+    capture::grab(&frame_file, &desk.monitors, capture_backend)?;
     let sel = if how == How::Retake {
         let last = last.as_ref().expect("checked above");
         let rect = desk.visible(&last.rect);
@@ -805,7 +1078,8 @@ fn capture(
             ..Reply::ok()
         });
     }
-    let (mut img, scale) = frame::crop_ppm_file(&frame_file, desk.bounds(), &sel.rect)?;
+    let bounds = desk.bounds();
+    let (mut img, scale) = frame::crop_ppm_file(&frame_file, bounds, &sel.rect)?;
     drop(frame_guard);
     drop(_busy);
     if read {
@@ -817,7 +1091,7 @@ fn capture(
     let marks: Vec<Mark> = sel
         .marks
         .iter()
-        .map(|m| m.in_shot(&sel.rect, scale))
+        .map(|m| m.in_shot(&sel.rect, (bounds.x, bounds.y), scale))
         .collect();
     let ink = lineside_core::colour::parse(&pen).unwrap_or(lineside_core::mark::INK);
     lineside_core::mark::paint(&mut img, &marks, ink, scale);
@@ -928,7 +1202,7 @@ fn keep(
     let mut scanned = false;
     let outgoing = if redact_on && (clipboard || target_ask.is_some() || shim.is_some()) {
         scanned = true;
-        match prepare_outgoing(d, &shot, Some(img)) {
+        match prepare_outgoing(d, &shot, Some(img), false, None, None, None) {
             Ok(out) => {
                 if let Outgoing::Redacted { count, .. } = out {
                     shot.redacted = count;
@@ -942,17 +1216,19 @@ fn keep(
     };
     let had_prev = prev_shot.is_some();
     let prev_outgoing = if shim.is_some() {
-        prev_shot.and_then(|p| match prepare_outgoing(d, &p, None) {
-            Ok(Outgoing::Clean(path)) | Ok(Outgoing::Redacted { path, .. }) => Some(path),
-            Ok(Outgoing::Refused(e)) => {
-                eprintln!("lineside: redact previous #{}: {e:#}", p.id);
-                None
-            }
-            Err(e) => {
-                eprintln!("lineside: redact previous #{}: {e:#}", p.id);
-                None
-            }
-        })
+        prev_shot.and_then(
+            |p| match prepare_outgoing(d, &p, None, false, None, None, None) {
+                Ok(Outgoing::Clean(path)) | Ok(Outgoing::Redacted { path, .. }) => Some(path),
+                Ok(Outgoing::Refused(e)) => {
+                    eprintln!("lineside: redact previous #{}: {e:#}", p.id);
+                    None
+                }
+                Err(e) => {
+                    eprintln!("lineside: redact previous #{}: {e:#}", p.id);
+                    None
+                }
+            },
+        )
     } else {
         None
     };
@@ -978,60 +1254,78 @@ fn keep(
         eprintln!("lineside: thumbnail: {e:#}");
     }
     if shim.is_some() || clipboard {
-        let _pub_guard = d.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let (is_latest, is_second) = {
-            let st = d.lock();
-            let latest = st.store.previous_capture(0).ok().flatten();
-            let second = latest
-                .as_ref()
-                .and_then(|l| st.store.previous_capture(l.id).ok().flatten());
-            (
-                latest.as_ref().is_some_and(|l| l.id == shot.id),
-                second.as_ref().is_some_and(|s| s.id == shot.id),
-            )
-        };
-        if let Some(dir) = shim {
-            if is_latest {
-                match &outgoing {
-                    Outgoing::Clean(out_path) | Outgoing::Redacted { path: out_path, .. } => {
-                        if let Some(prev) = prev_outgoing.as_deref() {
-                            if let Err(e) = capture::link_one(&dir, "last.png", prev) {
+        let copy_path = {
+            let _pub_guard = d.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (is_latest, is_second) = {
+                let st = d.lock();
+                let latest = st.store.previous_capture(0).ok().flatten();
+                let second = latest
+                    .as_ref()
+                    .and_then(|l| st.store.previous_capture(l.id).ok().flatten());
+                (
+                    latest.as_ref().is_some_and(|l| l.id == shot.id),
+                    second.as_ref().is_some_and(|s| s.id == shot.id),
+                )
+            };
+            if let Some(dir) = shim {
+                if is_latest {
+                    match &outgoing {
+                        Outgoing::Clean(out_path) | Outgoing::Redacted { path: out_path, .. } => {
+                            if let Some(prev) = prev_outgoing.as_deref() {
+                                if let Err(e) = capture::link_one(&dir, "last.png", prev) {
+                                    eprintln!("lineside: shim last.png: {e:#}");
+                                }
+                            } else if had_prev {
+                                let _ = std::fs::remove_file(dir.join("last.png"));
+                            }
+                            if let Err(e) = capture::link_one(&dir, "current.png", out_path) {
+                                eprintln!("lineside: shim current.png: {e:#}");
+                            }
+                        }
+                        Outgoing::Refused(_) => {
+                            if let Some(prev) = prev_outgoing.as_deref() {
+                                let _ = capture::link_one(&dir, "last.png", prev);
+                            } else if had_prev {
+                                let _ = std::fs::remove_file(dir.join("last.png"));
+                            }
+                            let _ = std::fs::remove_file(dir.join("current.png"));
+                        }
+                    }
+                } else if is_second {
+                    match &outgoing {
+                        Outgoing::Clean(out_path) | Outgoing::Redacted { path: out_path, .. } => {
+                            if let Err(e) = capture::link_one(&dir, "last.png", out_path) {
                                 eprintln!("lineside: shim last.png: {e:#}");
                             }
-                        } else if had_prev {
+                        }
+                        Outgoing::Refused(_) => {
                             let _ = std::fs::remove_file(dir.join("last.png"));
                         }
-                        if let Err(e) = capture::link_one(&dir, "current.png", out_path) {
-                            eprintln!("lineside: shim current.png: {e:#}");
-                        }
-                    }
-                    Outgoing::Refused(_) => {
-                        if let Some(prev) = prev_outgoing.as_deref() {
-                            let _ = capture::link_one(&dir, "last.png", prev);
-                        } else if had_prev {
-                            let _ = std::fs::remove_file(dir.join("last.png"));
-                        }
-                        let _ = std::fs::remove_file(dir.join("current.png"));
-                    }
-                }
-            } else if is_second {
-                match &outgoing {
-                    Outgoing::Clean(out_path) | Outgoing::Redacted { path: out_path, .. } => {
-                        if let Err(e) = capture::link_one(&dir, "last.png", out_path) {
-                            eprintln!("lineside: shim last.png: {e:#}");
-                        }
-                    }
-                    Outgoing::Refused(_) => {
-                        let _ = std::fs::remove_file(dir.join("last.png"));
                     }
                 }
             }
-        }
-        if clipboard
-            && is_latest
-            && let Outgoing::Clean(out_path) | Outgoing::Redacted { path: out_path, .. } = &outgoing
-        {
-            capture::to_clipboard(out_path);
+            if clipboard
+                && is_latest
+                && let Outgoing::Clean(out_path) | Outgoing::Redacted { path: out_path, .. } =
+                    &outgoing
+            {
+                Some(out_path.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(out_path) = copy_path {
+            let _clip_guard = d.clipboard_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let still_latest = d
+                .lock()
+                .store
+                .previous_capture(0)
+                .ok()
+                .flatten()
+                .is_some_and(|l| l.id == shot.id);
+            if still_latest && let Err(e) = copy_image(d, &out_path) {
+                eprintln!("lineside: clipboard: {e:#}");
+            }
         }
     }
     // The board redraws with the thumbnail in place.
@@ -1450,36 +1744,38 @@ fn handle(d: Shared, stream: Stream) {
             Request::Answer { ask, shot } => {
                 let found = d.lock().store.get(shot);
                 match found {
-                    Ok(Some(mut s)) => match prepare_outgoing(&d, &s, None) {
-                        Ok(Outgoing::Clean(outgoing_path)) => {
-                            let mut st = d.lock();
-                            match answer_ask(&mut st, Some(ask), &s, &outgoing_path) {
-                                Some(_) => {
-                                    refresh(&d, &mut st);
-                                    Reply::ok()
+                    Ok(Some(mut s)) => {
+                        match prepare_outgoing(&d, &s, None, false, None, None, None) {
+                            Ok(Outgoing::Clean(outgoing_path)) => {
+                                let mut st = d.lock();
+                                match answer_ask(&mut st, Some(ask), &s, &outgoing_path) {
+                                    Some(_) => {
+                                        refresh(&d, &mut st);
+                                        Reply::ok()
+                                    }
+                                    None => Reply::err("that ask is over"),
                                 }
-                                None => Reply::err("that ask is over"),
                             }
-                        }
-                        Ok(Outgoing::Redacted {
-                            path: outgoing_path,
-                            count,
-                        }) => {
-                            s.redacted = count;
-                            let mut st = d.lock();
-                            match answer_ask(&mut st, Some(ask), &s, &outgoing_path) {
-                                Some(_) => {
-                                    refresh(&d, &mut st);
-                                    Reply::ok()
+                            Ok(Outgoing::Redacted {
+                                path: outgoing_path,
+                                count,
+                            }) => {
+                                s.redacted = count;
+                                let mut st = d.lock();
+                                match answer_ask(&mut st, Some(ask), &s, &outgoing_path) {
+                                    Some(_) => {
+                                        refresh(&d, &mut st);
+                                        Reply::ok()
+                                    }
+                                    None => Reply::err("that ask is over"),
                                 }
-                                None => Reply::err("that ask is over"),
                             }
+                            Ok(Outgoing::Refused(e)) => {
+                                Reply::err(format!("cannot redact #{}: {e:#}", s.id))
+                            }
+                            Err(e) => Reply::err(format!("cannot redact #{}: {e:#}", s.id)),
                         }
-                        Ok(Outgoing::Refused(e)) => {
-                            Reply::err(format!("cannot redact #{}: {e:#}", s.id))
-                        }
-                        Err(e) => Reply::err(format!("cannot redact #{}: {e:#}", s.id)),
-                    },
+                    }
                     Ok(None) => Reply::err(format!("no shot {shot}")),
                     Err(e) => Reply::err(format!("{e:#}")),
                 }
@@ -1507,7 +1803,13 @@ fn handle(d: Shared, stream: Stream) {
                 what,
                 from,
             } => reply_of(add(&d, path, app, what, from)),
-            Request::Outgoing { id } => reply_of((|| -> Result<Reply> {
+            Request::Outgoing {
+                id,
+                edited,
+                crop,
+                base_size,
+                base_mtime,
+            } => reply_of((|| -> Result<Reply> {
                 let shot = d
                     .lock()
                     .store
@@ -1516,7 +1818,7 @@ fn handle(d: Shared, stream: Stream) {
                 if !shot.path_buf().exists() {
                     return Err(anyhow!("#{} is gone from {}", shot.id, shot.path));
                 }
-                match prepare_outgoing(&d, &shot, None)? {
+                match prepare_outgoing(&d, &shot, None, edited, crop, base_size, base_mtime)? {
                     Outgoing::Clean(out) => Ok(Reply {
                         path: Some(out.display().to_string()),
                         redacted: 0,
@@ -1530,6 +1832,10 @@ fn handle(d: Shared, stream: Stream) {
                     Outgoing::Refused(e) => Err(anyhow!("cannot redact #{}: {e:#}", shot.id)),
                 }
             })()),
+            Request::CopyImage { path } => {
+                reply_of(copy_image(&d, Path::new(&path)).map(|()| Reply::ok()))
+            }
+            Request::CopyText { text } => reply_of(copy_text(&d, &text).map(|()| Reply::ok())),
         };
         if !send_line(
             &mut writer,
@@ -1756,31 +2062,65 @@ fn read_texts(d: Shared) {
         let shot_mutex = d.shot_lock(id);
         let _guard = shot_mutex.lock().unwrap_or_else(|e| e.into_inner());
         let cur_mtime = paths::file_mtime_ms(src);
-        let existing = match d.lock().store.scan_state(id).ok().flatten() {
-            Some(sc) if sc.words.is_some() && sc.mtime == cur_mtime && cur_mtime > 0 => continue,
-            Some(sc) if sc.mtime == cur_mtime && cur_mtime > 0 => sc.boxes,
-            _ => vec![],
+        let (old_shot, scan) = {
+            let st = d.lock();
+            (
+                st.store.get(id).ok().flatten(),
+                st.store.scan_state(id).ok().flatten(),
+            )
         };
+        if scan
+            .as_ref()
+            .is_some_and(|sc| sc.words.is_some() && sc.mtime == cur_mtime && cur_mtime > 0)
+        {
+            continue;
+        }
+        if redact_on
+            && scan
+                .as_ref()
+                .is_some_and(|sc| sc.words.is_none() && sc.mtime == 0 && !sc.boxes.is_empty())
+        {
+            eprintln!("lineside: keeping unresolved persisted redactions for shot #{id}");
+            let r = d.lock().store.set_text(id, "");
+            if let Err(e) = r {
+                eprintln!("lineside: text: {e:#}");
+                drop(_guard);
+                std::thread::sleep(IDLE);
+            }
+            continue;
+        }
+        let same_mtime = scan
+            .as_ref()
+            .is_some_and(|sc| sc.mtime == cur_mtime && cur_mtime > 0);
+        let existing = scan.as_ref().map(|sc| sc.boxes.clone()).unwrap_or_default();
         let scanned = match frame::load_png(src) {
-            Ok(img) => match crate::ocr::read_words(&img, true) {
-                Ok((t, words)) => Some((img, t, words)),
-                Err(e) if crate::ocr::missing(&e) => {
-                    eprintln!("lineside: not reading text in shots: {e:#}");
-                    drop(_guard);
-                    let st = d.lock();
-                    let _ = d.reader.wait_timeout(st, MISSING);
+            Ok(img) => {
+                if cur_mtime > 0 && paths::file_mtime_ms(src) != cur_mtime {
                     continue;
                 }
-                Err(e) => {
-                    eprintln!("lineside: text of {}: {e:#}", paths::tilde(src));
-                    None
+                match crate::ocr::read_words(&img, true) {
+                    Ok((t, words)) => Some((img, t, words)),
+                    Err(e) if crate::ocr::missing(&e) => {
+                        eprintln!("lineside: not reading text in shots: {e:#}");
+                        drop(_guard);
+                        let st = d.lock();
+                        let _ = d.reader.wait_timeout(st, MISSING);
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("lineside: text of {}: {e:#}", paths::tilde(src));
+                        None
+                    }
                 }
-            },
+            }
             // Gone or not a PNG we read: nothing to find in it.
             Err(_) => None,
         };
         match scanned {
             Some((img, text, words)) => {
+                if cur_mtime > 0 && paths::file_mtime_ms(src) != cur_mtime {
+                    continue;
+                }
                 let fresh = if redact_on {
                     redact::merge_boxes(
                         &redact::shape_matches(&words),
@@ -1789,7 +2129,27 @@ fn read_texts(d: Shared) {
                 } else {
                     vec![]
                 };
-                let boxes = redact::merge_boxes(&existing, &fresh);
+                let boxes = if same_mtime {
+                    redact::merge_boxes(&existing, &fresh)
+                } else if redact_on && !existing.is_empty() {
+                    if old_shot
+                        .as_ref()
+                        .is_some_and(|s| s.width == img.width && s.height == img.height)
+                    {
+                        redact::merge_boxes(&existing, &fresh)
+                    } else {
+                        eprintln!("lineside: keeping persisted redactions for resized shot #{id}");
+                        let r = d.lock().store.set_text(id, "");
+                        if let Err(e) = r {
+                            eprintln!("lineside: text: {e:#}");
+                            drop(_guard);
+                            std::thread::sleep(IDLE);
+                        }
+                        continue;
+                    }
+                } else {
+                    fresh
+                };
                 if !boxes.is_empty()
                     && let Err(e) = render_redacted(id, src, Some(&img), cur_mtime, &boxes)
                 {
@@ -1797,7 +2157,9 @@ fn read_texts(d: Shared) {
                 }
                 let saved = {
                     let mut st = d.lock();
-                    let r = st.store.set_scan(id, &text, &words, cur_mtime, &boxes);
+                    let r = st.store.set_scan_full(
+                        id, img.width, img.height, false, &text, &words, cur_mtime, &boxes,
+                    );
                     if r.is_ok() && !boxes.is_empty() {
                         refresh(&d, &mut st);
                     }
@@ -1810,7 +2172,8 @@ fn read_texts(d: Shared) {
                 }
             }
             None => {
-                if let Err(e) = d.lock().store.set_text(id, "") {
+                let r = d.lock().store.set_text(id, "");
+                if let Err(e) = r {
                     eprintln!("lineside: text: {e:#}");
                     drop(_guard);
                     std::thread::sleep(IDLE);
@@ -1884,9 +2247,12 @@ pub fn run() -> Result<i32> {
         }),
         scan_locks: Mutex::new(HashMap::new()),
         publish_lock: Mutex::new(()),
+        clipboard_lock: Mutex::new(()),
         cv: Condvar::new(),
         reader: Condvar::new(),
         board,
+        #[cfg(target_os = "linux")]
+        clipboard: crate::clipboard::Clipboard::start(),
     });
     let listener = Listener::bind_locked(lock)?;
     eprintln!(

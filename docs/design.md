@@ -42,10 +42,15 @@ runs no processes and has no GTK, so every rule below has a test there.
 2. **Read the desk.** Monitors and windows from Hyprland's socket
    (`j/monitors`, `j/clients`), topmost first. `LINESIDE_DESK` (a file
    with both lists) stands in for tests.
-3. **Freeze.** `grim -t ppm` of the whole desk into
-   `$XDG_RUNTIME_DIR/lineside/frame.ppm`. The board shows each monitor's
-   slice of it as a texture under the picker, so whatever was on screen
-   (menus, tooltips, the cursor's hover) stays while you pick.
+3. **Freeze.** With `[shots] capture = "auto"` (default), Lineside
+   captures every `wl_output` directly via `zwlr-screencopy-v1` (handling
+   `Y_INVERT`, all eight `wl_output` transforms, and mixed scales) into
+   `$XDG_RUNTIME_DIR/lineside/frame.ppm` atomically, falling back to
+   `grim -t ppm` if Wayland screencopy is not advertised. `"builtin"`
+   requires `zwlr-screencopy-v1`; `"grim"` always spawns `grim`. The board
+   shows each monitor's slice of it as a texture under the picker, so
+   whatever was on screen (menus, tooltips, the cursor's hover) stays while
+   you pick.
 4. **Pick.** The daemon sends the board a `Pick` with the desk, the frame
    and a prompt, and waits for `Picked`: the selection or nothing. A board
    that does not connect within 6 s fails the shot with "the picker did not
@@ -74,7 +79,7 @@ runs no processes and has no GTK, so every rule below has a test there.
 | Press within 6 px of the first corner | ignored (a bouncing switch) | | |
 | Drag of more than 6 px, release | the dragged rectangle | | |
 | Space | the window under the pointer | | |
-| A, C, D | arm the pen (arrow, circle, draw); the same letter again puts it away | the same | the same |
+| A, B, C, D, R | arm the pen (arrow, box, circle, draw, solid redact); the same letter again puts it away | the same | the same |
 | Right-click, Backspace | forget the first corner, else cancel | cancel | cancel |
 | Shift held | corners snap to the nearest edge of a window shown on that monitor, or of the monitor, within 12 px, across and down on their own; letting go puts the corner back under the pointer | | |
 | Tab | next mode of those offered | | |
@@ -93,10 +98,10 @@ and these rules take over. `mark.rs` has the marks and `pick.rs` the rules.
 
 | Input | While marking |
 | --- | --- |
-| Press | the mark's first point, then its second: an arrow's tail and tip, two corners of the thing a circle goes around, where a drawn line starts and ends |
+| Press | the mark's first point, then its second: an arrow's tail and tip, two corners of a box, circle or redaction region, where a drawn line starts and ends |
 | Motion | shows the mark; a drawn line gets a point every 3 px |
 | Drag of more than 6 px, release | the mark, from press to release |
-| A, C, D | that mark from here on; one half placed is dropped |
+| A, B, C, D, R | that mark from here on; one half placed is dropped |
 | Right-click, Backspace | the half-placed mark, else the last one, else back to picking with the first corner kept |
 | Space | takes the shot, once something is drawn |
 | Enter | takes the shot, drawn on or not |
@@ -116,8 +121,10 @@ and these rules take over. `mark.rs` has the marks and `pick.rs` the rules.
   and the letters do nothing.
 - The shelf keeps the marks in the shot's own pixels, and `--json` prints
   them as `marks`: `{"arrow": {"from": [x, y], "to": [x, y]}}`,
-  `{"circle": {"at": [x, y], "size": [w, h]}}` (the box, not the ellipse) and
-  `{"draw": [[x, y], ...]}`.
+  `{"box": {"at": [x, y], "size": [w, h]}}`,
+  `{"circle": {"at": [x, y], "size": [w, h]}}` (the box, not the ellipse),
+  `{"draw": [[x, y], ...]}` and
+  `{"redact": {"at": [x, y], "size": [w, h]}}` (irreversible solid fill).
 
 ### Naming
 
@@ -368,6 +375,29 @@ hidden, embedded or as metadata. niri does the casting, through its
 - The picker offers the windows that have a position. niri gives one only to
   floating windows.
 
+## Clipboard, notifications and Quick Annotate
+
+- **Clipboard.** `lineside daemon` runs a persistent Wayland clipboard owner
+  thread preferring `ext-data-control-v1` (with `zwlr-data-control-v1` v2
+  fallback). Transfers are served on short-lived non-blocking threads with a
+  5 s timeout so a dead reader cannot hang the event loop. `text/plain`
+  items also offer `text/plain;charset=utf-8` and `UTF8_STRING`.
+  `CopyImage` caps files at 64 MiB and `CopyText` caps text at 16 MiB.
+  `wl-copy` is used only as a fallback when native data control or the
+  daemon is unavailable.
+- **Notifications.** `lineside colour --notify` and `lineside text --notify`
+  call `org.freedesktop.Notifications.Notify` directly over session D-Bus
+  (`app_name = "Lineside"`, `expire_timeout = 4000`), failing silently when
+  no notification server answers.
+- **Quick Annotate.** When `[edit] backend = "builtin"`, or `"auto"` with
+  `[edit] command` unset, `e` (or Edit) opens a built-in GTK4 editor with
+  Arrow (`a`), Box (`b`), Circle (`c`), Draw (`d`), solid Redact (`r`),
+  Crop (`x`), Undo (`Ctrl+Z`), Save & Copy (`Enter` / `Ctrl+S`), Cancel
+  (`Esc`), and optional External handoff (`Shift+E`). Saving applies crop
+  first (shifting marks), paints marks, writes the PNG atomically over the
+  shot, calls `Outgoing` to refresh redaction and shelf dimensions, and
+  copies the outgoing image through the daemon.
+
 ## Protocol
 
 Newline-delimited JSON over the socket, one request per connection, one
@@ -378,7 +408,7 @@ Requests: `Ping`, `Snapshot`, `Subscribe {kind: bar|board}`, `Toggle`,
 `Text {mode, now, session}`,
 `Pick {mode, modes, prompt, session}`, `Picked {id, selection}`, `Pin {id, session}`,
 `Ask {what, cwd, timeout_ms}`, `Answer {ask, shot}`, `Decline {ask}`,
-`Share {windows, allow_token, session, modes, app, restore, token}`, `EndShare {token}`, `Add {path, app, what, from}`, `Outgoing {id}`, `Presence {open}`, `Quit`.
+`Share {windows, allow_token, session, modes, app, restore, token}`, `EndShare {token}`, `Add {path, app, what, from}`, `Outgoing {id, edited, crop, base_size, base_mtime}`, `CopyImage {path}`, `CopyText {text}`, `Presence {open}`, `Quit`.
 
 A selection has its mode, rectangle, monitor, window and `marks` (in layout
 coordinates). A reply has `ok` and, as needed, `error`, `snapshot`, `version`, `shot`,
@@ -391,9 +421,9 @@ Events to the board: `Snapshot`, `Show {anchor}`, `Toggle {anchor}`,
 
 `~/.config/lineside/config.toml`, unknown keys refused with the line that
 has them. `packaging/examples/config.toml` is every key with its default:
-`[shots] dir, clipboard, hide, read_text, redact`, `[shim] enabled, dir`, `[marks] color`,
+`[shots] dir, clipboard, hide, read_text, redact, capture`, `[shim] enabled, dir`, `[marks] color`,
 `[lamp] fresh_minutes`,
-`[share] ask, monitor, remember_secs, restore`, `[edit] command`, `[bar] namespace, show_count`,
+`[share] ask, monitor, remember_secs, restore`, `[edit] command, backend`, `[bar] namespace, show_count`,
 `[drawer] width, max_height, gap`, `[theme] font`, `[[tidy]] app, older_than_days, action, to`.
 
 ## After 0.1

@@ -16,9 +16,39 @@ pub type Toasts = async_channel::Sender<String>;
 /// Resolves the outgoing path (redacted copy when secrets were detected) for
 /// `id` through the daemon.
 pub fn outgoing(id: u64) -> Result<(PathBuf, u32), String> {
-    let r =
-        lineside_core::protocol::request_within(&Request::Outgoing { id }, Duration::from_secs(15))
-            .map_err(|e| format!("{e:#}"))?;
+    outgoing_req(id, false, None, None, None)
+}
+
+/// Resolves the outgoing path after an in-place edit, forwarding the applied
+/// crop rect and pre-edit image metadata so persisted broker redactions can
+/// shift accurately.
+pub fn outgoing_edited(
+    id: u64,
+    crop: Option<lineside_core::geom::Rect>,
+    base_size: Option<(u32, u32)>,
+    base_mtime: Option<u64>,
+) -> Result<(PathBuf, u32), String> {
+    outgoing_req(id, true, crop, base_size, base_mtime)
+}
+
+fn outgoing_req(
+    id: u64,
+    edited: bool,
+    crop: Option<lineside_core::geom::Rect>,
+    base_size: Option<(u32, u32)>,
+    base_mtime: Option<u64>,
+) -> Result<(PathBuf, u32), String> {
+    let r = lineside_core::protocol::request_within(
+        &Request::Outgoing {
+            id,
+            edited,
+            crop,
+            base_size,
+            base_mtime,
+        },
+        Duration::from_secs(15),
+    )
+    .map_err(|e| format!("{e:#}"))?;
     if let Some(e) = r.error {
         return Err(e);
     }
@@ -126,28 +156,83 @@ fn run(errors: &Errors, what: &str, mut cmd: std::process::Command, input: Optio
     });
 }
 
-fn copy_image_sync(errors: &Errors, path: &Path) -> bool {
+fn run_cmd_timeout(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+    input: Option<Vec<u8>>,
+) -> Result<std::process::ExitStatus, String> {
+    if input.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    }
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| format!("cannot run: {e}"))?;
+    if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&data);
+        });
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return Ok(s),
+            Ok(None) => {}
+            Err(e) => return Err(format!("wait failed: {e}")),
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("timed out after {} s", timeout.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub(crate) fn copy_image_res(path: &Path) -> Result<(), String> {
+    let req = Request::CopyImage {
+        path: path.display().to_string(),
+    };
+    let mut daemon_err: Option<String> = None;
+    match lineside_core::protocol::request_within(&req, Duration::from_secs(5)) {
+        Ok(r) if r.ok => return Ok(()),
+        Ok(r) => {
+            if let Some(e) = r.error {
+                if e.starts_with("invalid:") {
+                    return Err(e);
+                }
+                daemon_err = Some(e);
+            }
+        }
+        Err(e) => {
+            daemon_err = Some(format!("{e:#}"));
+        }
+    }
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) => {
-            let _ = errors.send_blocking(format!("{}: {e}", path.display()));
-            return false;
+            return Err(format!("{}: {e}", path.display()));
         }
     };
-    let res = std::process::Command::new("wl-copy")
-        .args(["--type", "image/png"])
-        .stdin(file)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    match res {
-        Ok(s) if s.success() => true,
-        Ok(s) => {
-            let _ = errors.send_blocking(format!("wl-copy failed ({s})"));
-            false
-        }
+    let mut cmd = std::process::Command::new("wl-copy");
+    cmd.args(["--type", "image/png"]).stdin(file);
+    match run_cmd_timeout(cmd, Duration::from_secs(3), None) {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(match daemon_err {
+            Some(de) => format!("{de}; wl-copy failed ({s})"),
+            None => format!("wl-copy failed ({s})"),
+        }),
+        Err(e) => Err(match daemon_err {
+            Some(de) => format!("{de}; wl-copy {e}"),
+            None => format!("wl-copy {e}"),
+        }),
+    }
+}
+
+pub(crate) fn copy_image_sync(errors: &Errors, path: &Path) -> bool {
+    match copy_image_res(path) {
+        Ok(()) => true,
         Err(e) => {
-            let _ = errors.send_blocking(format!("cannot run wl-copy: {e}"));
+            let _ = errors.send_blocking(e);
             false
         }
     }
@@ -162,12 +247,36 @@ pub fn copy_image(errors: &Errors, path: &Path) {
 }
 
 pub fn copy_text(errors: &Errors, text: &str) {
-    run(
-        errors,
-        "wl-copy",
-        std::process::Command::new("wl-copy"),
-        Some(text.as_bytes().to_vec()),
-    );
+    let errors = errors.clone();
+    let text = text.to_string();
+    std::thread::spawn(move || {
+        let req = Request::CopyText { text: text.clone() };
+        match lineside_core::protocol::request_within(&req, Duration::from_secs(5)) {
+            Ok(r) if r.ok => return,
+            Ok(r) => {
+                if let Some(e) = r.error
+                    && e.starts_with("invalid:")
+                {
+                    let _ = errors.send_blocking(e);
+                    return;
+                }
+            }
+            Err(_) => {}
+        }
+        match run_cmd_timeout(
+            std::process::Command::new("wl-copy"),
+            Duration::from_secs(3),
+            Some(text.into_bytes()),
+        ) {
+            Ok(s) if s.success() => {}
+            Ok(s) => {
+                let _ = errors.send_blocking(format!("wl-copy failed ({s})"));
+            }
+            Err(e) => {
+                let _ = errors.send_blocking(format!("wl-copy {e}"));
+            }
+        }
+    });
 }
 
 fn installed(name: &str) -> bool {
@@ -203,7 +312,16 @@ pub fn editor(cfg: &Config, file: &Path) -> Option<Vec<String>> {
     None
 }
 
-struct EditGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+/// Returns `true` when `e` should open the built-in Quick Annotate window.
+pub fn use_builtin(cfg: &Config) -> bool {
+    match cfg.edit.backend {
+        lineside_core::config::EditBackend::Builtin => true,
+        lineside_core::config::EditBackend::External => false,
+        lineside_core::config::EditBackend::Auto => cfg.edit.command.is_none(),
+    }
+}
+
+pub(crate) struct EditGuard(pub(crate) std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
 impl Drop for EditGuard {
     fn drop(&mut self) {
@@ -227,6 +345,8 @@ pub fn edit(
     let mut cmd = std::process::Command::new(&words[0]);
     cmd.args(&words[1..]);
     let what = words[0].clone();
+    let before_mtime = file_mtime(file);
+    let file_owned = file.to_path_buf();
     editing.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let guard = EditGuard(editing.clone());
     std::thread::spawn(move || {
@@ -236,8 +356,16 @@ pub fn edit(
             .stderr(std::process::Stdio::null());
         match cmd.status() {
             Ok(s) if s.success() => {
-                // Re-scan edited shot and relink current.png/last.png if linked.
-                let _ = outgoing(id);
+                // Re-scan only when the file actually changed; an editor that
+                // exits cleanly without saving must keep persisted redactions.
+                let res = if file_mtime(&file_owned) != before_mtime {
+                    outgoing_edited(id, None, None, None)
+                } else {
+                    outgoing(id)
+                };
+                if let Err(e) = res {
+                    let _ = errors.send_blocking(e);
+                }
             }
             Ok(s) => {
                 let _ = errors.send_blocking(format!("{what} failed ({s})"));
@@ -406,5 +534,14 @@ mod tests {
             editor(&cfg, Path::new("/s/a.png")).unwrap(),
             ["pinta", "/s/a.png"]
         );
+        assert!(!use_builtin(&cfg));
+        assert!(use_builtin(&Config::default()));
+        assert!(use_builtin(
+            &Config::parse("[edit]\nbackend = \"builtin\"\ncommand = [\"pinta\", \"{file}\"]")
+                .unwrap()
+        ));
+        assert!(!use_builtin(
+            &Config::parse("[edit]\nbackend = \"external\"").unwrap()
+        ));
     }
 }

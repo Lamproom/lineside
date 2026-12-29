@@ -18,8 +18,8 @@ Usage:
   lineside region [--delay SECS] [--json]  pick a region with two clicks (Space: the
                                     window under the pointer, Tab: window or monitor
                                     mode, Esc: cancel) and keep it; prints its path.
-                                    A, C or D before the second click: draw an arrow,
-                                    a circle or a line on it, then Space
+                                    A, B, C, D or R before the second click: draw an
+                                    arrow, a box, a circle, a line or redact, then Space
   lineside retake [--json]          the last region again, no picker; the shot pairs
                                     with the one it repeats (before and after)
   lineside window [--active] [--delay SECS] [--json]
@@ -342,9 +342,7 @@ fn colour(notify: bool) -> Result<i32> {
     println!("{said}");
     copy_text(&hex);
     if notify {
-        let _ = std::process::Command::new("notify-send")
-            .args(["--app-name=Lineside", "--expire-time=4000", &hex, &said])
-            .status();
+        send_notification(&hex, &said);
     }
     Ok(0)
 }
@@ -366,9 +364,7 @@ fn text(args: &[String]) -> Result<i32> {
     let notify = flag(args, "--notify");
     let say = |title: &str, body: &str| {
         if notify {
-            let _ = std::process::Command::new("notify-send")
-                .args(["--app-name=Lineside", "--expire-time=4000", title, body])
-                .status();
+            send_notification(title, body);
         }
     };
     let r = match send_waiting(&req) {
@@ -406,18 +402,40 @@ fn text(args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
+/// Sends a desktop notification over session D-Bus (`org.freedesktop.Notifications.Notify`).
+/// Silently ignored when the bus or notification server is unavailable.
+#[cfg(target_os = "linux")]
+fn send_notification(summary: &str, body: &str) {
+    use std::collections::HashMap;
+    let _ = zbus::block_on(async {
+        let conn = zbus::connection::Builder::session()
+            .method_timeout(Duration::from_secs(2))
+            .build()
+            .await?;
+        let actions: &[&str] = &[];
+        let hints: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
+        conn.call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "Notify",
+            &("Lineside", 0u32, "", summary, body, actions, hints, 4000i32),
+        )
+        .await
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn send_notification(_summary: &str, _body: &str) {}
+
 fn copy_text(text: &str) {
-    if let Ok(mut child) = std::process::Command::new("wl-copy")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+    if let Ok(r) = lineside_core::protocol::request(&Request::CopyText {
+        text: text.to_string(),
+    }) && r.ok
     {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        let _ = child.wait();
+        return;
     }
+    let _ = crate::capture::wl_copy_text(text);
 }
 
 fn open_store() -> Result<Option<Store>> {
@@ -447,7 +465,13 @@ fn last(args: &[String]) -> Result<i32> {
     };
     if !original {
         match lineside_core::protocol::request_within(
-            &Request::Outgoing { id: shot.id },
+            &Request::Outgoing {
+                id: shot.id,
+                edited: false,
+                crop: None,
+                base_size: None,
+                base_mtime: None,
+            },
             Duration::from_secs(15),
         ) {
             Ok(r) => {
@@ -490,7 +514,13 @@ fn last(args: &[String]) -> Result<i32> {
                     } else {
                         ensure_daemon()?;
                         let r = lineside_core::protocol::request_within(
-                            &Request::Outgoing { id: shot.id },
+                            &Request::Outgoing {
+                                id: shot.id,
+                                edited: false,
+                                crop: None,
+                                base_size: None,
+                                base_mtime: None,
+                            },
                             Duration::from_secs(15),
                         )?;
                         if let Some(e) = r.error {
@@ -809,29 +839,142 @@ fn status(json: bool) -> Result<i32> {
     Ok(0)
 }
 
+fn installed(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
+}
+
 fn doctor(json: bool) -> Result<i32> {
+    use lineside_core::config::{CaptureBackend, EditBackend};
     let mut checks = Vec::new();
     let cfg_path = paths::config_file();
+    let (cfg, cfg_err) = Config::load();
     if cfg_path.exists() {
-        let (_, err) = Config::load();
-        match err {
+        match cfg_err {
             None => checks.push(("config", "ok", cfg_path.display().to_string())),
             Some(e) => checks.push(("config", "fail", e)),
         }
     } else {
         checks.push(("config", "info", "no config file, using defaults".into()));
     }
-    {
-        let (cfg, _) = Config::load();
-        if !cfg.tidy.is_empty() {
-            let problems = lineside_core::tidy::problems(&cfg.tidy, &cfg.shots.path());
-            checks.push(if problems.is_empty() {
-                ("tidy", "ok", format!("{} rules, run daily", cfg.tidy.len()))
-            } else {
-                ("tidy", "fail", problems.join("; "))
-            });
-        }
+    if !cfg.tidy.is_empty() {
+        let problems = lineside_core::tidy::problems(&cfg.tidy, &cfg.shots.path());
+        checks.push(if problems.is_empty() {
+            ("tidy", "ok", format!("{} rules, run daily", cfg.tidy.len()))
+        } else {
+            ("tidy", "fail", problems.join("; "))
+        });
     }
+    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let has_grim = installed("grim");
+    #[cfg(target_os = "linux")]
+    let has_screencopy = has_wayland && crate::screencopy::available();
+    #[cfg(not(target_os = "linux"))]
+    let has_screencopy = false;
+    checks.push(match cfg.shots.capture {
+        CaptureBackend::Builtin => {
+            if has_screencopy {
+                ("capture", "ok", "native zwlr-screencopy-v1".into())
+            } else if !has_wayland {
+                (
+                    "capture",
+                    "info",
+                    "no WAYLAND_DISPLAY to probe zwlr-screencopy-v1".into(),
+                )
+            } else {
+                (
+                    "capture",
+                    "fail",
+                    "zwlr-screencopy-v1 is not advertised by this compositor".into(),
+                )
+            }
+        }
+        CaptureBackend::Grim => {
+            if has_grim {
+                ("capture", "ok", "grim".into())
+            } else {
+                (
+                    "capture",
+                    "fail",
+                    "capture = \"grim\", but grim is not installed".into(),
+                )
+            }
+        }
+        CaptureBackend::Auto => {
+            if has_screencopy {
+                ("capture", "ok", "native zwlr-screencopy-v1".into())
+            } else if has_grim {
+                ("capture", "ok", "grim fallback".into())
+            } else if !has_wayland {
+                (
+                    "capture",
+                    "info",
+                    "no WAYLAND_DISPLAY to probe zwlr-screencopy-v1".into(),
+                )
+            } else {
+                (
+                    "capture",
+                    "fail",
+                    "neither zwlr-screencopy-v1 nor grim is available".into(),
+                )
+            }
+        }
+    });
+
+    #[cfg(target_os = "linux")]
+    let clip_proto = if has_wayland {
+        crate::clipboard::protocol()
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let clip_proto: Option<&'static str> = None;
+    let has_wl_copy = installed("wl-copy");
+    checks.push(if let Some(proto) = clip_proto {
+        ("clipboard", "ok", format!("native {proto}"))
+    } else if has_wl_copy {
+        ("clipboard", "ok", "wl-copy fallback".into())
+    } else if !has_wayland {
+        (
+            "clipboard",
+            "info",
+            "no WAYLAND_DISPLAY to probe data-control clipboard".into(),
+        )
+    } else {
+        (
+            "clipboard",
+            "info",
+            "no data-control protocol or wl-copy found".into(),
+        )
+    });
+
+    let external_editor = cfg
+        .edit
+        .command
+        .as_ref()
+        .and_then(|c| c.first().map(String::as_str))
+        .or_else(|| installed("satty").then_some("satty"))
+        .or_else(|| installed("swappy").then_some("swappy"));
+    let builtin_editor = cfg.edit.backend == EditBackend::Builtin
+        || (cfg.edit.backend == EditBackend::Auto && cfg.edit.command.is_none());
+    checks.push(if builtin_editor {
+        match external_editor {
+            Some(ext) => (
+                "editor",
+                "ok",
+                format!("built-in quick annotate (external: {ext})"),
+            ),
+            None => ("editor", "ok", "built-in quick annotate".into()),
+        }
+    } else if let Some(ext) = external_editor {
+        ("editor", "ok", format!("external: {ext}"))
+    } else {
+        (
+            "editor",
+            "fail",
+            "external editor requested, but none is configured or installed".into(),
+        )
+    });
     match send(&Request::Snapshot) {
         Ok(r) => {
             let s = r.snapshot.unwrap_or_default();

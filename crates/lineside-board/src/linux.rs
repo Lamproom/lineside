@@ -73,19 +73,27 @@ pub fn main() -> glib::ExitCode {
         {
             let picker = board.picker.clone();
             let pins = board.pins.clone();
+            let annotator = board.annotator.clone();
             let editing = board.editing.clone();
             board
                 .drawer
                 .enable_idle_exit(app, std::time::Duration::from_secs(600), move || {
                     !picker.is_open()
                         && !pins.has_any()
+                        && !annotator.has_any()
                         && editing.load(std::sync::atomic::Ordering::Acquire) == 0
                 });
         }
         boot::on_terminate({
-            let (drawer, picker, app) = (board.drawer.clone(), board.picker.clone(), app.clone());
+            let (drawer, picker, annotator, app) = (
+                board.drawer.clone(),
+                board.picker.clone(),
+                board.annotator.clone(),
+                app.clone(),
+            );
             move || {
                 picker.end_any();
+                annotator.close_all();
                 drawer.quit(&app)
             }
         });
