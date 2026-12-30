@@ -3,6 +3,7 @@
 use anyhow::{Result, anyhow, bail};
 use lineside_core::frame::Image;
 use lineside_core::ocr::{self, Gray, Strip, Word};
+use lineside_core::protocol::READ_LIMIT;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -17,8 +18,6 @@ pub fn missing(e: &anyhow::Error) -> bool {
 }
 
 const CANNOT_RUN: &str = "cannot run tesseract";
-/// The longest a shot waits to be read before it is withheld.
-const LIMIT: Duration = Duration::from_secs(20);
 /// The same in the background, where tesseract only gets spare CPU.
 const IDLE_LIMIT: Duration = Duration::from_secs(300);
 /// Strips read side by side, at most.
@@ -90,7 +89,7 @@ pub fn read(img: Image) -> Result<String> {
     drop(img);
     // One strip and one way up: tesseract lays out its own text.
     let input = ocr::pgm(&ocr::prep(&g, strip));
-    let text = run_tesseract(input, false, &[], Instant::now() + LIMIT)?;
+    let text = run_tesseract(input, false, &[], Instant::now() + READ_LIMIT)?;
     Ok(ocr::tidy(&text))
 }
 
@@ -111,7 +110,7 @@ pub fn read_words(img: &Image, idle: bool) -> Result<(String, Vec<Word>)> {
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
     let most = (cores / 2).clamp(1, MOST);
     let strips = ocr::strips(&g, most as u32);
-    let until = Instant::now() + if idle { IDLE_LIMIT } else { LIMIT };
+    let until = Instant::now() + if idle { IDLE_LIMIT } else { READ_LIMIT };
     let workers = if idle { 1 } else { most.min(strips.len()) };
     let next = Mutex::new(0..strips.len());
     let read = Mutex::new(vec![]);

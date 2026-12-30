@@ -46,7 +46,7 @@ fn outgoing_req(
             base_size,
             base_mtime,
         },
-        Duration::from_secs(15),
+        lineside_core::protocol::OUTGOING_WAIT,
     )
     .map_err(|e| format!("{e:#}"))?;
     if let Some(e) = r.error {

@@ -277,7 +277,7 @@ content-addressed cached copy in `~/.cache/lineside/redacted/<id>-<tag>.png`
 modified. Redaction covers what tesseract can read: text too small, too
 faint or too stylized for it goes out as it is, and so does everything when
 `tesseract` is not installed. Redact by hand (`R`) what must not leave.
-A scan that fails, or takes longer than 20 s, withholds the shot: it stays
+A scan that fails, or takes longer than 45 s, withholds the shot: it stays
 on the shelf, and the clipboard, `current.png` and agent answers do not get
 it. The reply says so in `withheld`, which the CLI prints on stderr and sends
 as a notification. Redaction is serialized per shot. Detected

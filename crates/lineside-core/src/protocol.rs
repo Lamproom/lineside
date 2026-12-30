@@ -21,6 +21,12 @@ pub enum SubKind {
     Bar,
 }
 
+/// The longest tesseract gets to read a shot before it is withheld: a 5120 by
+/// 1440 screen full of small text takes 10 s on a busy machine.
+pub const READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
+/// How long to wait for [`Request::Outgoing`], which may read the shot first.
+pub const OUTGOING_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {

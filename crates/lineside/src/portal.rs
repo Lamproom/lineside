@@ -1260,7 +1260,7 @@ impl ScreenshotPortal {
                             base_size: None,
                             base_mtime: None,
                         },
-                        Duration::from_secs(30),
+                        protocol::OUTGOING_WAIT,
                     )?;
                     if let Some(e) = out_r.error {
                         bail!(e);

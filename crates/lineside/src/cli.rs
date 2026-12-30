@@ -469,9 +469,6 @@ fn open_store() -> Result<Option<Store>> {
     Store::open_read(&paths::db_file())
 }
 
-/// The daemon reads a shot (20 s at most) before it gives out a copy.
-const OUTGOING_WAIT: Duration = Duration::from_secs(30);
-
 /// `lineside last [N]`: returns the outgoing (redacted when needed) path
 /// unless `--original` is passed.
 fn last(args: &[String]) -> Result<i32> {
@@ -502,7 +499,7 @@ fn last(args: &[String]) -> Result<i32> {
                 base_size: None,
                 base_mtime: None,
             },
-            OUTGOING_WAIT,
+            lineside_core::protocol::OUTGOING_WAIT,
         ) {
             Ok(r) => {
                 if let Some(e) = r.error {
@@ -551,7 +548,7 @@ fn last(args: &[String]) -> Result<i32> {
                                 base_size: None,
                                 base_mtime: None,
                             },
-                            OUTGOING_WAIT,
+                            lineside_core::protocol::OUTGOING_WAIT,
                         )?;
                         if let Some(e) = r.error {
                             return Err(anyhow!(e));
