@@ -14,6 +14,7 @@ use lineside_core::geom::{Monitor, Rect};
 use lineside_core::mark::{self, Mark, Tool};
 use lineside_core::pick::{Input, Mode, Outcome, Picker as Rules};
 use lineside_core::protocol::{PickSpec, Request};
+use lineside_core::ruler::Measure;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -22,7 +23,9 @@ type SnapshotFn = Box<dyn Fn(&gtk::Snapshot, i32, i32, &mut OverlayCache)>;
 #[derive(Default)]
 struct OverlayCache {
     layout: Option<pango::Layout>,
-    layout_key: (String, bool, (u8, u8, u8)),
+    layout_key: (String, Option<Accent>),
+    /// The keys under a measurement, which never change.
+    keys: Option<pango::Layout>,
     loupe: Option<((i32, i32), gdk::MemoryTexture)>,
 }
 
@@ -173,7 +176,24 @@ struct MonitorState {
     mode: Option<Mode>,
     tool: Option<Tool>,
     snapping: bool,
+    /// The ruler's ends, and whether they are both down.
+    ruled: (Option<Ends>, bool),
 }
+
+type Ends = ((i32, i32), (i32, i32));
+
+/// The part of the label drawn in a colour, by its bytes; `big` for a
+/// measurement's size.
+#[derive(Clone, Copy, PartialEq)]
+struct Accent {
+    from: usize,
+    to: usize,
+    colour: Rgb,
+    big: bool,
+}
+
+/// What a click on the ruler's Copy does, as its label says it.
+const COPY: &str = "Enter copy";
 
 struct MonitorView {
     rect: Rect,
@@ -181,6 +201,8 @@ struct MonitorView {
     overlay: PickerOverlay,
     banner: gtk::Label,
     last: Cell<MonitorState>,
+    /// Where Copy is drawn under a finished measurement.
+    copy: Cell<Option<graphene::Rect>>,
 }
 
 struct Active {
@@ -402,7 +424,7 @@ impl Picker {
         motion.connect_motion(move |c, x, y| {
             if let Some(p) = w.upgrade() {
                 p.shift(c.current_event_state());
-                p.input(Input::Motion(origin.0 + x as i32, origin.1 + y as i32));
+                p.input(Input::Motion(at(origin.0, x), at(origin.1, y)));
             }
         });
         win.add_controller(motion);
@@ -412,9 +434,11 @@ impl Picker {
         let w = Rc::downgrade(self);
         click.connect_pressed(move |g, _, x, y| {
             let Some(p) = w.upgrade() else { return };
-            let (x, y) = (origin.0 + x as i32, origin.1 + y as i32);
+            let copy = p.over_copy(origin, x, y);
+            let (x, y) = (at(origin.0, x), at(origin.1, y));
             p.shift(g.current_event_state());
             match g.current_button() {
+                1 if copy => p.input(Input::Enter),
                 1 => p.input(Input::Press(x, y)),
                 3 => p.input(Input::Back),
                 _ => {}
@@ -424,7 +448,7 @@ impl Picker {
         click.connect_released(move |g, _, x, y| {
             let Some(p) = w.upgrade() else { return };
             if g.current_button() == 1 {
-                p.input(Input::Release(origin.0 + x as i32, origin.1 + y as i32));
+                p.input(Input::Release(at(origin.0, x), at(origin.1, y)));
             }
         });
         win.add_controller(click);
@@ -477,7 +501,20 @@ impl Picker {
             overlay: layer,
             banner,
             last: Cell::new(MonitorState::default()),
+            copy: Cell::new(None),
         }
+    }
+
+    /// A point on the window at `origin` is on the ruler's Copy.
+    fn over_copy(&self, origin: (i32, i32), x: f64, y: f64) -> bool {
+        self.active.borrow().as_ref().is_some_and(|a| {
+            a.rules.ruled()
+                && a.monitors
+                    .iter()
+                    .filter(|m| (m.rect.x, m.rect.y) == origin)
+                    .filter_map(|m| m.copy.get())
+                    .any(|r| r.contains_point(&graphene::Point::new(x as f32, y as f32)))
+        })
     }
 
     /// Follows Shift from a pointer event's modifiers, for a Shift pressed
@@ -494,7 +531,15 @@ impl Picker {
         let (outcome, changed) = {
             let mut guard = self.active.borrow_mut();
             let Some(a) = guard.as_mut() else { return };
-            let shown = |r: &Rules| (r.mode(), r.tool(), r.marking().is_some(), r.snapping());
+            let shown = |r: &Rules| {
+                (
+                    r.mode(),
+                    r.tool(),
+                    r.marking().is_some(),
+                    r.snapping(),
+                    r.ruled(),
+                )
+            };
             let before = shown(&a.rules);
             let o = a.rules.input(i);
             if a.rules.marking().is_some() {
@@ -536,12 +581,20 @@ impl Picker {
         let mode = a.rules.mode();
         let tool = a.rules.tool();
         let snapping = a.rules.snapping();
+        let ruled = a.rules.ruled();
+        let ends = a.rules.ends();
+        let label = label_at(&a.rules);
         for m in &a.monitors {
             let padded = Rect::new(m.rect.x - 2, m.rect.y - 2, m.rect.w + 4, m.rect.h + 4);
             let hover_here = hover
                 .map(|h| h.intersect(&padded))
                 .filter(|r| !r.is_empty());
-            let pointer_here = pointer.filter(|(x, y)| m.rect.contains(*x, *y));
+            // A finished measurement does not follow the pointer.
+            let pointer_here = pointer.filter(|(x, y)| !ruled && m.rect.contains(*x, *y));
+            let ends_here = ends.filter(|(from, to)| {
+                let part = ruler_part(*from, *to).intersect(&m.rect);
+                !part.is_empty() || label.is_some_and(|(x, y)| m.rect.contains(x, y))
+            });
             let first_here = first.filter(|(x, y)| m.rect.contains(*x, *y));
             let next = MonitorState {
                 shown: true,
@@ -557,6 +610,7 @@ impl Picker {
                 mode: Some(mode),
                 tool,
                 snapping,
+                ruled: (ends_here, ruled),
             };
             if m.last.replace(next) != next {
                 m.overlay.queue_draw();
@@ -596,7 +650,10 @@ impl Picker {
         let here = Rect::new(origin.0, origin.1, width, height);
         let hover = a.rules.hover().filter(|_| a.rules.mode() != Mode::Colour);
         let marking = a.rules.marking().is_some();
+        let ruler = a.rules.mode() == Mode::Ruler;
         let dim = match (&a.frozen, marking) {
+            // What is around a measurement matters as much as what is in it.
+            _ if ruler => 0.15,
             (_, true) => 0.52,
             (Some(_), false) => 0.30,
             (None, false) => 0.12,
@@ -654,6 +711,7 @@ impl Picker {
             return;
         }
         if let Some((fx, fy)) = a.rules.first_corner()
+            && !ruler
             && here.contains(fx, fy)
         {
             let cx = (fx - origin.0) as f32 + 0.5;
@@ -664,14 +722,24 @@ impl Picker {
             snapshot.append_color(&amber, &dot);
             snapshot.pop();
         }
-        let Some((px, py)) = a.rules.pointer() else {
+        let ends = a.rules.ends();
+        if let Some(ends) = ends {
+            draw_ruler(snapshot, ends, origin, &here, a.inks);
+        }
+        let ruled = a.rules.ruled();
+        let Some((px, py)) = label_at(&a.rules) else {
             return;
         };
+        let view = a.monitors.iter().find(|m| (m.rect.x, m.rect.y) == origin);
+        if let Some(m) = view {
+            m.copy.set(None);
+        }
         if !here.contains(px, py) {
             return;
         }
         let (lx, ly) = ((px - origin.0) as f32, (py - origin.1) as f32);
-        if matches!(a.rules.mode(), Mode::Region | Mode::Colour) {
+        let aims = matches!(a.rules.mode(), Mode::Region | Mode::Colour | Mode::Ruler) && !ruled;
+        if aims {
             let line_col = rgba(a.inks.frost, 0.45);
             snapshot.append_color(&line_col, &graphene::Rect::new(0.0, ly, width as f32, 1.0));
             snapshot.append_color(&line_col, &graphene::Rect::new(lx, 0.0, 1.0, height as f32));
@@ -681,26 +749,58 @@ impl Picker {
         let loupe = a
             .frozen
             .as_ref()
-            .filter(|_| matches!(a.rules.mode(), Mode::Region | Mode::Colour))
+            .filter(|_| aims)
             .map(|f| (f, (LOUPE_REACH * 2 + 1) as f32 * LOUPE_ZOOM as f32));
         let size = loupe.as_ref().map(|(_, s)| *s).unwrap_or(0.0);
         let label = self.label(a);
-        let has_tool = a.rules.tool().is_some();
         let text = label.join("\n");
-        let layout = self
-            .cached_layout(cache, a, &text, has_tool, label.last())
-            .clone();
+        let accent = if ends.is_some() {
+            Some(Accent {
+                from: 0,
+                to: label.first().map_or(0, String::len),
+                colour: a.inks.frost,
+                big: true,
+            })
+        } else {
+            a.rules.tool().and(label.last()).map(|l| Accent {
+                from: text.len() - l.len(),
+                to: text.len(),
+                colour: a.ink,
+                big: false,
+            })
+        };
+        let layout = self.cached_layout(cache, a, &text, accent).clone();
         let (tw, th) = layout.pixel_size();
-        let box_w = size.max(tw as f32 + 16.0);
-        let box_h = size + th as f32 + 12.0;
-        let mut bx = lx + 24.0;
-        let mut by = ly + 24.0;
-        if bx + box_w > width as f32 - 8.0 {
-            bx = lx - 24.0 - box_w;
-        }
-        if by + box_h > height as f32 - 8.0 {
-            by = ly - 24.0 - box_h;
-        }
+        let keys = ends.map(|_| self.keys_layout(cache, a).clone());
+        let (kw, kh) = keys.as_ref().map_or((0, 0), |k| k.pixel_size());
+        let keys_h = if keys.is_some() {
+            kh as f32 + 14.0
+        } else {
+            0.0
+        };
+        let box_w = size.max(tw.max(kw + 16) as f32 + 16.0);
+        let box_h = size + th as f32 + 12.0 + keys_h;
+        // The label goes on from the way a measurement was made, so it does
+        // not cover it.
+        let (right, down) = ends.map_or((true, true), |((fx, fy), _)| (px >= fx, py >= fy));
+        let beside = |at: f32, len: f32, room: f32, onward: bool| {
+            let (after, before) = (at + 24.0, at - 24.0 - len);
+            let fits = |v: f32| v >= 8.0 && v + len <= room - 8.0;
+            let (first, second) = if onward {
+                (after, before)
+            } else {
+                (before, after)
+            };
+            if fits(first) {
+                first
+            } else if fits(second) {
+                second
+            } else {
+                first.min(room - 8.0 - len).max(8.0)
+            }
+        };
+        let bx = beside(lx, box_w, width as f32, right);
+        let by = beside(ly, box_h, height as f32, down);
         let pill_rect = graphene::Rect::new(bx, by, box_w, box_h);
         let pill_bg = rgba(a.inks.panel, 0.94);
         snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(pill_rect, 8.0));
@@ -715,6 +815,50 @@ impl Picker {
         snapshot.translate(&graphene::Point::new(bx + 8.0, by + size + 6.0));
         snapshot.append_layout(&layout, &fg);
         snapshot.restore();
+        if let Some(keys) = keys {
+            let (x, y) = (bx + 16.0, by + size + th as f32 + 15.0);
+            let copy_w = keys.index_to_pos(COPY.len() as i32).x() as f32 / pango::SCALE as f32;
+            let copy = graphene::Rect::new(x - 8.0, y - 3.0, copy_w + 16.0, kh as f32 + 6.0);
+            let shape = gsk::RoundedRect::from_rect(copy, 6.0);
+            snapshot.push_rounded_clip(&shape);
+            snapshot.append_color(&rgba(a.inks.frost, 0.16), &copy);
+            snapshot.pop();
+            snapshot.append_border(&shape, &[1.0; 4], &[rgba(a.inks.frost, 0.6); 4]);
+            snapshot.save();
+            snapshot.translate(&graphene::Point::new(x, y));
+            snapshot.append_layout(&keys, &rgba(a.inks.dim, 1.0));
+            snapshot.restore();
+            if let Some(m) = view {
+                m.copy.set(ruled.then_some(copy));
+            }
+        }
+    }
+
+    fn new_layout(&self, a: &Active) -> pango::Layout {
+        let layout = a
+            .monitors
+            .first()
+            .map(|m| m.overlay.create_pango_layout(None))
+            .expect("at least one monitor");
+        let mut desc = pango::FontDescription::from_string("monospace");
+        desc.set_absolute_size(text_px() * f64::from(pango::SCALE));
+        layout.set_font_description(Some(&desc));
+        layout.set_spacing(3 * pango::SCALE);
+        layout
+    }
+
+    /// Copy and its key, and the key that closes.
+    fn keys_layout<'c>(&self, cache: &'c mut OverlayCache, a: &Active) -> &'c pango::Layout {
+        cache.keys.get_or_insert_with(|| {
+            let layout = self.new_layout(a);
+            layout.set_text(&format!("{COPY}   Esc close"));
+            let attrs = pango::AttrList::new();
+            let mut col = foreground(a.inks.frost);
+            col.set_end_index(COPY.len() as u32);
+            attrs.insert(col);
+            layout.set_attributes(Some(&attrs));
+            layout
+        })
     }
 
     fn cached_layout<'c>(
@@ -722,36 +866,24 @@ impl Picker {
         cache: &'c mut OverlayCache,
         a: &Active,
         text: &str,
-        has_tool: bool,
-        last_line: Option<&String>,
+        accent: Option<Accent>,
     ) -> &'c pango::Layout {
-        let layout = cache.layout.get_or_insert_with(|| {
-            let layout = a
-                .monitors
-                .first()
-                .map(|m| m.overlay.create_pango_layout(None))
-                .expect("at least one monitor");
-            let mut desc = pango::FontDescription::from_string("monospace");
-            desc.set_absolute_size(text_px() * f64::from(pango::SCALE));
-            layout.set_font_description(Some(&desc));
-            layout.set_spacing(3 * pango::SCALE);
-            layout
-        });
-        let key = (text.to_string(), has_tool, a.ink);
+        let layout = cache.layout.get_or_insert_with(|| self.new_layout(a));
+        let key = (text.to_string(), accent);
         if cache.layout_key != key {
             layout.set_text(text);
-            if has_tool && let Some(last) = last_line {
-                let start = text.len().saturating_sub(last.len()) as u32;
-                let end = text.len() as u32;
+            if let Some(acc) = accent {
                 let attrs = pango::AttrList::new();
-                let mut col = pango::AttrColor::new_foreground(
-                    u16::from(a.ink.0) * 257,
-                    u16::from(a.ink.1) * 257,
-                    u16::from(a.ink.2) * 257,
-                );
-                col.set_start_index(start);
-                col.set_end_index(end);
-                attrs.insert(col);
+                let add = |mut at: pango::Attribute| {
+                    at.set_start_index(acc.from as u32);
+                    at.set_end_index(acc.to as u32);
+                    attrs.insert(at);
+                };
+                add(foreground(acc.colour).upcast());
+                if acc.big {
+                    add(pango::AttrFloat::new_scale(1.35).upcast());
+                    add(pango::AttrInt::new_weight(pango::Weight::Bold).upcast());
+                }
                 layout.set_attributes(Some(&attrs));
             } else {
                 layout.set_attributes(None);
@@ -837,6 +969,9 @@ impl Picker {
         let Some((x, y)) = a.rules.pointer() else {
             return vec![];
         };
+        if let Some(r) = a.rules.hover().filter(|_| a.rules.mode() == Mode::Ruler) {
+            return measured(&Measure::of(&a.rules.desk, r));
+        }
         let mut out = vec![format!("x {x} \u{b7} y {y}")];
         let then = a
             .rules
@@ -874,9 +1009,102 @@ impl Picker {
                     out.push(lineside_core::colour::hex(c));
                 }
             }
+            Mode::Ruler => out.push("drag to measure".into()),
         }
         out.extend(then);
         out
+    }
+}
+
+/// A window's coordinate as a layout one: the pixel it is in, also left of
+/// or above the window, where a drag can go.
+fn at(origin: i32, v: f64) -> i32 {
+    origin + v.floor() as i32
+}
+
+fn foreground(c: Rgb) -> pango::AttrColor {
+    let part = |v: u8| u16::from(v) * 257;
+    pango::AttrColor::new_foreground(part(c.0), part(c.1), part(c.2))
+}
+
+/// The ruler's label: the size, a scaled monitor's own size, then the rest.
+fn measured(m: &Measure) -> Vec<String> {
+    let mut out = vec![format!("{} \u{d7} {} px", m.rect.w, m.rect.h)];
+    out.extend(m.physical());
+    out.push(format!("diagonal {:.1} px", m.diagonal()));
+    out.push(format!("ratio {}", m.ratio()));
+    out.push(format!("({}, {})", m.rect.x, m.rect.y));
+    out
+}
+
+/// Where the label goes: by the pointer, or by a measurement's far end, which
+/// Shift can put where no monitor is. The label then stays on the monitor that
+/// shows most of the measurement.
+fn label_at(rules: &Rules) -> Option<(i32, i32)> {
+    let Some((from, to)) = rules.ends() else {
+        return rules.pointer();
+    };
+    if rules.desk.monitor_at(to.0, to.1).is_some() {
+        return Some(to);
+    }
+    let on = rules
+        .desk
+        .main_monitor(&Rect::from_corners(from, to))
+        .map(|m| m.rect)
+        .filter(|r| !r.is_empty())?;
+    Some((
+        to.0.clamp(on.x, on.right() - 1),
+        to.1.clamp(on.y, on.bottom() - 1),
+    ))
+}
+
+/// What a measurement is drawn over, with room for the dots, which reach past
+/// its ends.
+fn ruler_part(from: (i32, i32), to: (i32, i32)) -> Rect {
+    let r = Rect::from_corners(from, to);
+    Rect::new(r.x - 6, r.y - 6, r.w + 12, r.h + 12)
+}
+
+/// The line between the ruler's ends, and its ends: amber where it
+/// started.
+fn draw_ruler(
+    snapshot: &gtk::Snapshot,
+    (from, to): Ends,
+    origin: (i32, i32),
+    here: &Rect,
+    inks: Inks,
+) {
+    let all = Rect::from_corners(from, to);
+    let part = ruler_part(from, to).intersect(here);
+    if part.is_empty() {
+        return;
+    }
+    let cr = snapshot.append_cairo(&graphene::Rect::new(
+        (part.x - origin.0) as f32,
+        (part.y - origin.1) as f32,
+        part.w as f32,
+        part.h as f32,
+    ));
+    let on = |p: (i32, i32)| {
+        (
+            f64::from(p.0 - origin.0) + 0.5,
+            f64::from(p.1 - origin.1) + 0.5,
+        )
+    };
+    let (a, b) = (on(from), on(to));
+    // A straight line is the selection itself; a second one would hide it.
+    if all.w > 1 && all.h > 1 {
+        ink_with(&cr, inks.frost, 0.8);
+        cr.set_line_width(1.0);
+        cr.set_dash(&[5.0, 4.0], 0.0);
+        cr.move_to(a.0, a.1);
+        cr.line_to(b.0, b.1);
+        let _ = cr.stroke();
+    }
+    for (p, c) in [(a, inks.amber), (b, inks.frost)] {
+        ink_with(&cr, c, 1.0);
+        cr.arc(p.0, p.1, 3.0, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
     }
 }
 
@@ -943,13 +1171,27 @@ fn banner(rules: &Rules, ink: Rgb, inks: Inks) -> (String, String) {
         (Mode::Monitor, None) => "click a monitor, or press its number",
         (Mode::Monitor, Some(_)) => "click a monitor, or press its number, then draw on it",
         (Mode::Colour, _) => "click a pixel",
+        (Mode::Ruler, _) if rules.ruled() => {
+            "Enter or Copy takes the size \u{b7} drag to measure again"
+        }
+        (Mode::Ruler, _) if rules.snapping() => {
+            "straight or square \u{b7} let go of Shift to measure freely"
+        }
+        (Mode::Ruler, _) => {
+            "drag, or click two points \u{b7} Shift straight or square \u{b7} Enter copy"
+        }
+    };
+    let leave = if mode == Mode::Ruler {
+        "close"
+    } else {
+        "cancel"
     };
     let tab = if rules.modes().len() > 1 {
         " \u{b7} Tab mode"
     } else {
         ""
     };
-    (names, format!("{hint}{tab} \u{b7} Esc cancel"))
+    (names, format!("{hint}{tab} \u{b7} Esc {leave}"))
 }
 
 /// One mark over the screen: solid redaction for `Mark::Redact`, otherwise its

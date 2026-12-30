@@ -424,6 +424,28 @@ fn shots_go_on_the_shelf_and_answer_asks() {
     assert!(out.starts_with("#808080"), "{out}");
     assert!(clipboard(&r, |c| c == b"#808080"));
 
+    // The ruler: the size is copied, everything is printed, nothing is kept.
+    let kept = r.snapshot().kept;
+    let ruler = r.spawn(&["measure"]);
+    let pick = next_pick(&board);
+    assert_eq!(
+        (pick.mode, &pick.modes[..]),
+        (Mode::Ruler, &[Mode::Ruler][..])
+    );
+    assert!(pick.frame.is_some() && pick.pen.is_none());
+    r.request(&Request::Picked {
+        id: pick.id,
+        selection: select(Mode::Ruler, Rect::new(210, 10, 160, 90), "RIGHT"),
+    });
+    let (code, out, err) = done(ruler);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(
+        out,
+        "160x90 px \u{b7} diagonal 183.6 px \u{b7} 16:9 \u{b7} at (210, 10)"
+    );
+    assert!(clipboard(&r, |c| c == b"160x90"));
+    assert_eq!(r.snapshot().kept, kept);
+
     // The bar line follows.
     let status = r.run(&["status", "--json"]);
     let v: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();

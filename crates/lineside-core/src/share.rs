@@ -49,7 +49,7 @@ impl Source {
                 class: w.class.clone(),
             }),
             Mode::Monitor => Some(Source::Screen(sel.monitor.clone())),
-            Mode::Region | Mode::Colour => None,
+            Mode::Region | Mode::Colour | Mode::Ruler => None,
         }
     }
 
@@ -227,7 +227,7 @@ pub fn line(sel: &Selection, desk: &Desk, list: &[Shareable]) -> Option<String> 
                 r.h
             )
         }
-        Mode::Monitor | Mode::Colour => format!("screen:{}", sel.monitor),
+        Mode::Monitor | Mode::Colour | Mode::Ruler => format!("screen:{}", sel.monitor),
     };
     Some(format!("[SELECTION]/{what}"))
 }

@@ -6,6 +6,7 @@ use crate::Anchor;
 use crate::geom::Desk;
 use crate::model::{Shot, Snapshot};
 use crate::pick::{Mode, Selection};
+use crate::ruler::Measure;
 use crate::share::Source;
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -86,8 +87,9 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<Session>,
     },
-    /// Takes a shot (or, in colour mode, a colour) and answers when it is
-    /// on the shelf. The reply waits for the pick.
+    /// Takes a shot (or, in colour mode, a colour, and in ruler mode, a
+    /// measurement, which keep nothing) and answers when it is on the shelf.
+    /// The reply waits for the pick.
     Capture {
         mode: Mode,
         /// No picker: the active window, or the focused monitor.
@@ -270,6 +272,9 @@ pub struct Reply {
     /// `#rrggbb`, from a colour pick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colour: Option<String>,
+    /// What the ruler measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measure: Option<Measure>,
     /// The text read out of a selection; empty when it had none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,

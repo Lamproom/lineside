@@ -15,6 +15,8 @@ _lineside() {
         'window:one click on a window'
         'monitor:one click on a monitor'
         'colour:pick a pixel and copy its hex'
+        'ruler:measure the screen and copy the size'
+        'measure:the same as ruler'
         'text:drag over words and copy their text'
         'pin:pin a shot on screen above everything'
         'keep:mark a shot to keep from tidy rules'
@@ -48,7 +50,7 @@ _lineside() {
         retake) _arguments $json ;;
         window) _arguments '--active[the window with focus, no asking]' $delay $json ;;
         monitor) _arguments '--focused[the monitor with focus, no asking]' $delay $json ;;
-        colour|color) _arguments '--notify[also send it as a notification]' ;;
+        colour|color|ruler|measure) _arguments '--notify[also send it as a notification]' ;;
         text) _arguments '--active[the window with focus, no asking]' '--focused[the monitor with focus, no asking]' '--notify[say what was copied in a notification]' ;;
         add)
             _arguments \

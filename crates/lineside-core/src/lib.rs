@@ -18,6 +18,7 @@ pub mod paths;
 pub mod pick;
 pub mod protocol;
 pub mod redact;
+pub mod ruler;
 pub mod share;
 pub mod store;
 pub mod tidy;

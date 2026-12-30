@@ -30,6 +30,10 @@ Usage:
                                     with focus without asking
   lineside colour [--notify]        pick a pixel: its hex (copied) and the nearest
                                     suite token
+  lineside ruler [--notify]         measure the screen: drag, or click two points,
+                                    then Enter copies the size as WxH and prints it
+                                    with the diagonal, ratio and place (Shift:
+                                    straight or square; also `lineside measure`)
   lineside text [--active | --focused] [--notify]
                                     drag over words: their text is copied and
                                     printed (read by tesseract); --notify says
@@ -141,6 +145,7 @@ pub fn run(args: &[String]) -> Result<i32> {
         }
         Some("retake") => retake(flag(rest, "--json")),
         Some("colour" | "color") => colour(flag(rest, "--notify")),
+        Some("ruler" | "measure") => ruler(flag(rest, "--notify")),
         Some("text") => text(rest),
         Some("pin") => pin(rest),
         Some("keep") => keep(rest),
@@ -358,6 +363,32 @@ fn colour(notify: bool) -> Result<i32> {
     copy_text(&hex);
     if notify {
         send_notification(&hex, &said);
+    }
+    Ok(0)
+}
+
+/// `lineside ruler`: the size between two points, on the clipboard.
+fn ruler(notify: bool) -> Result<i32> {
+    let req = Request::Capture {
+        mode: Mode::Ruler,
+        now: false,
+        delay_ms: 0,
+        answer: None,
+        session: Session::current(),
+        token: None,
+        portal: None,
+    };
+    let Some(r) = send_waiting(&req)? else {
+        return Ok(1);
+    };
+    let m = r
+        .measure
+        .ok_or_else(|| anyhow!("the daemon sent no measurement"))?;
+    let said = m.describe();
+    println!("{said}");
+    copy_text(&m.size());
+    if notify {
+        send_notification(&m.size(), &said);
     }
     Ok(0)
 }
@@ -753,7 +784,7 @@ fn request(args: &[String]) -> Result<i32> {
 fn pick(args: &[String]) -> Result<i32> {
     let mode = match option(args, "--mode")? {
         Some(m) => Mode::parse(m)
-            .filter(|m| *m != Mode::Colour)
+            .filter(|m| !matches!(m, Mode::Colour | Mode::Ruler))
             .ok_or_else(|| anyhow!("--mode is region, window or monitor, not `{m}`"))?,
         None => Mode::Region,
     };
@@ -1368,6 +1399,8 @@ mod tests {
             "window",
             "monitor",
             "colour",
+            "ruler",
+            "measure",
             "last",
             "--original",
             "add",

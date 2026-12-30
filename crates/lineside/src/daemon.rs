@@ -24,6 +24,7 @@ use lineside_core::model::{Ask, LastRegion, Level, RECENT, Shot, Snapshot};
 use lineside_core::pick::{Mode, Selection};
 use lineside_core::protocol::{Event, PickSpec, Reply, Request, Session, ShareAsk, SubKind};
 use lineside_core::redact::{self, RedactBox};
+use lineside_core::ruler::Measure;
 use lineside_core::share::{self, Answer, Memory, Source};
 use lineside_core::store::{Query, Store};
 use lineside_core::tidy::Tidied;
@@ -1017,7 +1018,7 @@ fn capture(
                     lineside_core::model::short_app(app)
                 ),
             })
-        } else if mode == Mode::Colour {
+        } else if matches!(mode, Mode::Colour | Mode::Ruler) {
             None
         } else {
             ask_prompt(&st)
@@ -1079,8 +1080,8 @@ fn capture(
     } else if how == How::Now {
         Some(at_once(&desk, mode)?)
     } else {
-        let modes = if mode == Mode::Colour {
-            vec![Mode::Colour]
+        let modes = if matches!(mode, Mode::Colour | Mode::Ruler) {
+            vec![mode]
         } else if placed {
             vec![Mode::Region, Mode::Window, Mode::Monitor]
         } else {
@@ -1095,7 +1096,7 @@ fn capture(
                 desk: desk.clone(),
                 frame: Some(frame_file.display().to_string()),
                 prompt,
-                pen: (mode != Mode::Colour && !read).then(|| pen.clone()),
+                pen: (!matches!(mode, Mode::Colour | Mode::Ruler) && !read).then(|| pen.clone()),
             },
             token.as_deref(),
         )?
@@ -1108,6 +1109,12 @@ fn capture(
             .ok_or_else(|| anyhow!("that point is outside the screen"))?;
         return Ok(Reply {
             colour: Some(lineside_core::colour::hex(c)),
+            ..Reply::ok()
+        });
+    }
+    if sel.mode == Mode::Ruler {
+        return Ok(Reply {
+            measure: Some(Measure::of(&desk, sel.rect)),
             ..Reply::ok()
         });
     }

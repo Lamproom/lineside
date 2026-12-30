@@ -75,6 +75,23 @@ palette;
 .B \-\-notify
 also sends that as a notification.
 .TP
+.BR ruler " [" \-\-notify ]
+.TQ
+.BR measure " [" \-\-notify ]
+Measure the screen: drag, or click two points.
+Shift keeps it level, upright or square, and a drag from the end you let go of
+moves it.
+Enter, or Copy on the label, copies the size as
+.I W\c
+x\c
+.I H
+and prints it with the diagonal, the ratio, where it sits and, on a scaled
+monitor, its size in the monitor's own pixels.
+.B \-\-notify
+also sends that as a notification.
+Nothing goes on the shelf.
+Esc or a right-click closes it and exits 1.
+.TP
 .BR text " [" \-\-active " | " \-\-focused "] [" \-\-notify ]
 Drag over some words: tesseract reads them, and the text is printed and
 copied instead of a picture.

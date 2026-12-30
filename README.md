@@ -102,6 +102,17 @@ between them, right-click or <kbd>Backspace</kbd> takes back the last one and
 Quick Annotate (<kbd>e</kbd> in the drawer) adds cropping and undo over saved
 shots.
 
+### The ruler
+
+`lineside ruler` (or `lineside measure`) freezes
+the screen the same way and measures it. Drag, or click two points: a label
+shows the size, the diagonal, the ratio and where it sits. <kbd>Shift</kbd>
+keeps it level, upright or square. Drag again to measure something else, or
+drag the end you let go of to move it. <kbd>Enter</kbd>, or Copy on the label,
+copies the size as `1280x720`. <kbd>Esc</kbd> or a right-click closes it. Sizes are in the
+same logical pixels as everything else the picker shows, and on a scaled
+monitor the label has its real pixels too.
+
 ## Commands
 
 ```
@@ -110,6 +121,7 @@ lineside retake [--json]                          the last region again, paired 
 lineside window [--active] [--delay SECS] [--json]
 lineside monitor [--focused] [--delay SECS] [--json]
 lineside colour [--notify]                        a pixel's hex and the nearest suite token
+lineside ruler [--notify]                         measure the screen, copy the size as WxH
 lineside text [--active | --focused] [--notify]   drag over words, copy their text
 lineside pin [ID]                                 a shot on screen above everything
 lineside keep ID [--off]                          protect a shot from tidy rules

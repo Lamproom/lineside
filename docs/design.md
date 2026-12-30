@@ -94,6 +94,31 @@ A region includes both corners and is cut to what the monitors show; one
 that falls entirely off them is not a selection and the picker waits.
 Colour mode is one press on a pixel. A held key counts once.
 
+### The ruler
+
+`lineside ruler` is a pick in ruler mode, on the frozen frame and with no
+other mode to step to. `rule` in `pick.rs` has its rules and `ruler.rs` what it
+says about a measurement.
+
+| Input | Ruler |
+| --- | --- |
+| Press | the first end, then the second |
+| Press within 6 px of the first end | ignored (a bouncing switch) |
+| Drag of more than 6 px, release | the measurement, from press to release |
+| Press within 6 px of the second end, or of where the button let go until the pointer has left | picks that end up again: a drag that dropped carries on. Before the pointer has left, the end stays put for the first 6 px (a bouncing switch) |
+| Press anywhere else, once measured | the first end of another |
+| Shift held | the second end goes level with the first, straight above or below it, or to a square's corner, whichever is nearest; a square stops at the edge of the desk |
+| Enter, or Copy on the label once measured | takes what is shown, measured to the pointer if there is no second end yet |
+| Esc, right-click, Backspace | close |
+
+- Both end pixels count, as in a region. Sizes are logical pixels. On a scaled
+  monitor the size in its own pixels is given too, with each edge rounded, at
+  the scale of the monitor most of the measurement is on.
+- A line one pixel thick is as long as its long side. A ratio is written in
+  whole numbers up to 32 (`16:9`), else as `2.39:1`.
+- The daemon answers `Capture` with `measure {rect, scale, pixels}` and keeps
+  nothing. The CLI copies `WxH`.
+
 ### Marks
 
 With the pen armed, whatever would finish the pick (a second corner, a
@@ -430,7 +455,7 @@ names Lineside for it. `lineside doctor` says which one is missing.
   selection when its owner exits, so a daemon that quits leaves its own in
   `$XDG_RUNTIME_DIR/lineside/clipboard/left` (mode 0600), and one that starts
   within a minute puts it back, unless something else is on the clipboard.
-- **Notifications.** `lineside colour --notify` and `lineside text --notify`
+- **Notifications.** `lineside colour --notify`, `lineside ruler --notify` and `lineside text --notify`
   call `org.freedesktop.Notifications.Notify` directly over session D-Bus
   with Lineside's name and icon and the server's own timeout, failing silently
   when no notification server answers. A withheld shot sends one without
@@ -461,7 +486,7 @@ Requests: `Ping`, `Snapshot`, `Subscribe {kind: bar|board}`, `Toggle`,
 
 A selection has its mode, rectangle, monitor, window and `marks` (in layout
 coordinates). A reply has `ok` and, as needed, `error`, `snapshot`, `version`, `shot`,
-`selection`, `colour`, `text`, `line`, `source`, `path`, `redacted`, `withheld`, `tidied`, `cancelled`, `stale`.
+`selection`, `colour`, `measure`, `text`, `line`, `source`, `path`, `redacted`, `withheld`, `tidied`, `cancelled`, `stale`.
 
 Events to the board: `Snapshot`, `Show {anchor}`, `Toggle {anchor}`,
 `Hide`, `Pick {spec}`, `EndPick {id}`, `Pin {path, monitor}`, `Quit`. The bar gets its line only.
