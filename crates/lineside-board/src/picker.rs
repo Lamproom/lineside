@@ -191,6 +191,7 @@ struct Active {
     prompt: Option<String>,
     /// The colour marks are drawn in.
     ink: (u8, u8, u8),
+    inks: Inks,
     /// Bumped whenever an input could alter marks or preview while marking.
     rev: u64,
 }
@@ -204,16 +205,54 @@ pub struct Picker {
     down: Cell<Option<u32>>,
 }
 
-const FROST: (f64, f64, f64) = (
-    0x88 as f64 / 255.0,
-    0xc0 as f64 / 255.0,
-    0xd0 as f64 / 255.0,
-);
-const AMBER: (f64, f64, f64) = (
-    0xeb as f64 / 255.0,
-    0xcb as f64 / 255.0,
-    0x8b as f64 / 255.0,
-);
+/// The suite theme's colours, as the picker draws with them. Read when a
+/// pick opens, so a theme changed since the last one shows.
+#[derive(Clone, Copy)]
+struct Inks {
+    frost: Rgb,
+    amber: Rgb,
+    dim: Rgb,
+    panel: Rgb,
+    fg: Rgb,
+}
+
+type Rgb = (u8, u8, u8);
+
+impl Inks {
+    fn active() -> Inks {
+        let p = bar_anchor::palette::active();
+        Inks {
+            frost: p.frost,
+            amber: p.caution,
+            dim: p.dim,
+            panel: p.panel,
+            fg: p.fg,
+        }
+    }
+}
+
+fn rgba(c: Rgb, alpha: f32) -> gdk::RGBA {
+    let part = |v: u8| f32::from(v) / 255.0;
+    gdk::RGBA::new(part(c.0), part(c.1), part(c.2), alpha)
+}
+
+fn ink_with(cr: &cairo::Context, c: Rgb, alpha: f64) {
+    let part = |v: u8| f64::from(v) / 255.0;
+    cr.set_source_rgba(part(c.0), part(c.1), part(c.2), alpha);
+}
+
+/// The size of the picker's text: 13 px at the desktop's usual text size,
+/// larger when that is.
+fn text_px() -> f64 {
+    let dpi = gtk::Settings::default().map_or(-1, |s| s.gtk_xft_dpi());
+    let scale = if dpi > 0 {
+        f64::from(dpi) / 1024.0 / 96.0
+    } else {
+        1.0
+    };
+    13.0 * scale.clamp(1.0, 3.0)
+}
+
 /// Pixels each way around the pointer the loupe shows, and how big each is.
 const LOUPE_REACH: i32 = 7;
 const LOUPE_ZOOM: f64 = 9.0;
@@ -266,9 +305,9 @@ impl Picker {
                     selection: None,
                 },
             );
-            let _ = self
-                .errors
-                .send_blocking("no monitor to pick on: GTK and Hyprland disagree".into());
+            let _ = self.errors.send_blocking(
+                "no monitor to pick on: GTK and the compositor name none in common".into(),
+            );
             return;
         }
         let windows: Vec<gtk::ApplicationWindow> = monitors.iter().map(|m| m.win.clone()).collect();
@@ -279,6 +318,7 @@ impl Picker {
             frozen,
             prompt: spec.prompt,
             ink,
+            inks: Inks::active(),
             rev: 0,
         });
         self.down.set(None);
@@ -534,7 +574,7 @@ impl Picker {
                 glib::markup_escape_text(p)
             ));
         }
-        let (names, hint) = banner(&a.rules, a.ink);
+        let (names, hint) = banner(&a.rules, a.ink, a.inks);
         text.push_str(&format!(
             "{names}\n<span size=\"small\" foreground=\"#9ea6b2\">{hint}</span>"
         ));
@@ -595,7 +635,7 @@ impl Picker {
                     ),
                     0.0,
                 );
-                let frost = gdk::RGBA::new(FROST.0 as f32, FROST.1 as f32, FROST.2 as f32, 0.95);
+                let frost = rgba(a.inks.frost, 0.95);
                 snapshot.append_border(&outline, &[2.0; 4], &[frost; 4]);
             }
         }
@@ -619,7 +659,7 @@ impl Picker {
             let cx = (fx - origin.0) as f32 + 0.5;
             let cy = (fy - origin.1) as f32 + 0.5;
             let dot = graphene::Rect::new(cx - 4.0, cy - 4.0, 8.0, 8.0);
-            let amber = gdk::RGBA::new(AMBER.0 as f32, AMBER.1 as f32, AMBER.2 as f32, 1.0);
+            let amber = rgba(a.inks.amber, 1.0);
             snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(dot, 4.0));
             snapshot.append_color(&amber, &dot);
             snapshot.pop();
@@ -632,7 +672,7 @@ impl Picker {
         }
         let (lx, ly) = ((px - origin.0) as f32, (py - origin.1) as f32);
         if matches!(a.rules.mode(), Mode::Region | Mode::Colour) {
-            let line_col = gdk::RGBA::new(FROST.0 as f32, FROST.1 as f32, FROST.2 as f32, 0.45);
+            let line_col = rgba(a.inks.frost, 0.45);
             snapshot.append_color(&line_col, &graphene::Rect::new(0.0, ly, width as f32, 1.0));
             snapshot.append_color(&line_col, &graphene::Rect::new(lx, 0.0, 1.0, height as f32));
         }
@@ -662,14 +702,15 @@ impl Picker {
             by = ly - 24.0 - box_h;
         }
         let pill_rect = graphene::Rect::new(bx, by, box_w, box_h);
-        let pill_bg = gdk::RGBA::new(0.118, 0.125, 0.141, 0.94);
+        let pill_bg = rgba(a.inks.panel, 0.94);
         snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(pill_rect, 8.0));
         snapshot.append_color(&pill_bg, &pill_rect);
         snapshot.pop();
         if let Some((f, s)) = loupe {
-            self.draw_loupe(snapshot, cache, f, (px, py), bx + (box_w - s) / 2.0, by, s);
+            let at = (bx + (box_w - s) / 2.0, by);
+            self.draw_loupe(snapshot, cache, f, (px, py), at, s, a.inks.frost);
         }
-        let fg = gdk::RGBA::new(0.925, 0.933, 0.929, 1.0);
+        let fg = rgba(a.inks.fg, 1.0);
         snapshot.save();
         snapshot.translate(&graphene::Point::new(bx + 8.0, by + size + 6.0));
         snapshot.append_layout(&layout, &fg);
@@ -691,7 +732,7 @@ impl Picker {
                 .map(|m| m.overlay.create_pango_layout(None))
                 .expect("at least one monitor");
             let mut desc = pango::FontDescription::from_string("monospace");
-            desc.set_absolute_size(13.0 * f64::from(pango::SCALE));
+            desc.set_absolute_size(text_px() * f64::from(pango::SCALE));
             layout.set_font_description(Some(&desc));
             layout.set_spacing(3 * pango::SCALE);
             layout
@@ -728,13 +769,13 @@ impl Picker {
         cr.rectangle(sel.x as f64, sel.y as f64, sel.w as f64, sel.h as f64);
         cr.clip();
         for m in a.rules.marks() {
-            draw_mark(cr, m, a.frozen.as_ref(), a.ink, false);
+            draw_mark(cr, m, a.ink, None);
         }
         if let Some(m) = a.rules.preview() {
-            draw_mark(cr, &m, a.frozen.as_ref(), a.ink, true);
+            draw_mark(cr, &m, a.ink, Some(a.inks.frost));
         }
         if let Some((x, y)) = a.rules.placing().and_then(|p| p.points.first()) {
-            first_click(cr, (*x as f64, *y as f64));
+            first_click(cr, (*x as f64, *y as f64), a.inks.amber);
         }
         let _ = cr.restore();
     }
@@ -746,9 +787,9 @@ impl Picker {
         cache: &mut OverlayCache,
         f: &Frozen,
         (px, py): (i32, i32),
-        x: f32,
-        y: f32,
+        (x, y): (f32, f32),
         size: f32,
+        edge: Rgb,
     ) {
         let n = LOUPE_REACH * 2 + 1;
         let tex = match &cache.loupe {
@@ -786,7 +827,7 @@ impl Picker {
         let c = LOUPE_REACH as f32 * LOUPE_ZOOM as f32;
         let z = LOUPE_ZOOM as f32;
         let outline = gsk::RoundedRect::from_rect(graphene::Rect::new(x + c, y + c, z, z), 0.0);
-        let frost = gdk::RGBA::new(FROST.0 as f32, FROST.1 as f32, FROST.2 as f32, 1.0);
+        let frost = rgba(edge, 1.0);
         snapshot.append_border(&outline, &[1.5; 4], &[frost; 4]);
     }
 
@@ -840,15 +881,15 @@ impl Picker {
 }
 
 /// The amber dot on a first click.
-fn first_click(cr: &cairo::Context, (x, y): (f64, f64)) {
-    cr.set_source_rgba(AMBER.0, AMBER.1, AMBER.2, 1.0);
+fn first_click(cr: &cairo::Context, (x, y): (f64, f64), amber: Rgb) {
+    ink_with(cr, amber, 1.0);
     cr.arc(x + 0.5, y + 0.5, 4.0, 0.0, std::f64::consts::TAU);
     let _ = cr.fill();
 }
 
 /// The banner's two lines, as markup: the modes and the marks' letters with
 /// the ones in use lit, and what a click does now.
-fn banner(rules: &Rules, ink: (u8, u8, u8)) -> (String, String) {
+fn banner(rules: &Rules, ink: Rgb, inks: Inks) -> (String, String) {
     let lit = |on: bool, color: &str, label: &str| {
         if on {
             format!("<b><span foreground=\"{color}\">{label}</span></b>")
@@ -878,16 +919,16 @@ fn banner(rules: &Rules, ink: (u8, u8, u8)) -> (String, String) {
         return (tools, hint);
     }
     let mode = rules.mode();
+    let frost = bar_anchor::palette::hex(inks.frost);
+    let dim = bar_anchor::palette::hex(inks.dim);
     let modes: Vec<String> = rules
         .modes()
         .iter()
-        .map(|m| lit(*m == mode, "#88c0d0", m.label()))
+        .map(|m| lit(*m == mode, &frost, m.label()))
         .collect();
     let mut names = modes.join("   ");
     if rules.has_pen() {
-        names.push_str(&format!(
-            "   <span foreground=\"#4c566a\">|</span>   {tools}"
-        ));
+        names.push_str(&format!("   <span foreground=\"{dim}\">|</span>   {tools}"));
     }
     let hint = match (mode, rules.tool()) {
         (Mode::Region, None) if rules.snapping() => {
@@ -913,13 +954,7 @@ fn banner(rules: &Rules, ink: (u8, u8, u8)) -> (String, String) {
 
 /// One mark over the screen: solid redaction for `Mark::Redact`, otherwise its
 /// dark edge and line, matching [`mark::paint`].
-fn draw_mark(
-    cr: &cairo::Context,
-    m: &Mark,
-    frozen: Option<&Frozen>,
-    ink: (u8, u8, u8),
-    dashed: bool,
-) {
+fn draw_mark(cr: &cairo::Context, m: &Mark, ink: (u8, u8, u8), preview: Option<Rgb>) {
     if let Mark::Redact { at, size } = m {
         if size.0 <= 0 || size.1 <= 0 {
             return;
@@ -938,8 +973,8 @@ fn draw_mark(
             f64::from(size.1),
         );
         let _ = cr.fill();
-        if dashed || frozen.is_none() {
-            cr.set_source_rgba(FROST.0, FROST.1, FROST.2, 0.9);
+        if let Some(edge) = preview {
+            ink_with(cr, edge, 0.9);
             cr.set_line_width(1.5);
             cr.set_dash(&[4.0, 4.0], 0.0);
             cr.rectangle(

@@ -105,7 +105,12 @@ pub fn send(errors: &Errors, req: Request) {
     let errors = errors.clone();
     std::thread::spawn(move || {
         let error = match lineside_core::protocol::request(&req) {
-            Ok(r) => r.error.filter(|_| !r.cancelled),
+            Ok(r) => {
+                let kept = r
+                    .withheld
+                    .map(|why| format!("The shot is kept, but not copied or shared: {why}"));
+                r.error.filter(|_| !r.cancelled).or(kept)
+            }
             Err(e) => Some(format!("{e:#}")),
         };
         if let Some(e) = error {
@@ -321,11 +326,19 @@ pub fn use_builtin(cfg: &Config) -> bool {
     }
 }
 
+/// Set once the daemon has quit: the end of the last edit ends the board.
+pub(crate) static LEAVING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Counts a shot being edited, or its edit being saved, until it drops.
 pub(crate) struct EditGuard(pub(crate) std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
 impl Drop for EditGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.0.fetch_sub(1, SeqCst) == 1 && LEAVING.load(SeqCst) {
+            gtk::glib::idle_add_once(|| std::process::exit(0));
+        }
     }
 }
 

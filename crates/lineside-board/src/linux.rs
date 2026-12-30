@@ -109,7 +109,11 @@ pub fn main() -> glib::ExitCode {
             "lineside-board",
             move || link::connect_unix(&sock, &hello),
             |line| serde_json::from_str::<Event>(line).ok(),
-            move |l| tx.send_blocking(Msg::Link(l)).is_ok(),
+            // Told to quit, it does not come back: only an edit keeps it.
+            move |l| {
+                let quit = matches!(l, link::Link::Event(Event::Quit));
+                tx.send_blocking(Msg::Link(l)).is_ok() && !quit
+            },
         );
         boot::run_loop(rx, (drawers, watches), move |msg| board.handle(msg));
     });
@@ -120,11 +124,10 @@ pub fn main() -> glib::ExitCode {
 const PICKER_CSS: &str = "
 window.lineside-picker { background: transparent; }
 window.lineside-picker .banner {
-  background: rgba(30, 32, 36, 0.94);
-  color: #c5c8c6;
-  border: 1px solid #41464e;
+  background: alpha(@ba_panel, 0.94);
+  color: @ba_fg;
+  border: 1px solid @ba_border;
   border-radius: 12px;
   padding: 8px 16px;
-  font-size: 13px;
 }
 ";

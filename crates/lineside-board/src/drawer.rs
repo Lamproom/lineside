@@ -15,8 +15,9 @@ use crate::pin::Pins;
 use bar_anchor::Anchor;
 use bar_anchor::drawer::{Close, Drawer, Opening, Options, Presence, ToggleAction};
 use bar_anchor::keys::{self, Nav, NavKeys, Press};
+use bar_anchor::kit;
 use bar_anchor::link::Link;
-use bar_anchor::widgets::{self, Footer, Header, Notice, Status, Tabs, Tone, label, wrapped};
+use bar_anchor::widgets::{self, Header, Notice, Status, Tabs, Tone, label, wrapped};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use lineside_core::bar::CAMERA;
@@ -29,6 +30,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 /// Decoded thumbnail pixels passed from the worker thread to the GTK thread.
@@ -228,6 +230,7 @@ type ShotAction = dyn Fn(&Rc<Board>, &Shot);
 
 struct Tile {
     id: u64,
+    shot: Shot,
     root: gtk::Box,
     pic: gtk::Picture,
     /// For a retake: the shot it repeats and its thumbnail, on the left.
@@ -260,7 +263,10 @@ pub struct Board {
     scroll: gtk::ScrolledWindow,
     grid: gtk::FlowBox,
     load_more: gtk::Button,
-    footer: Footer,
+    hints: kit::WrapBox,
+    /// A confirmation, over the hints for a moment.
+    said: gtk::Label,
+    said_until: RefCell<Option<glib::SourceId>>,
 
     tiles: RefCell<Vec<Tile>>,
     selected: Cell<Option<u64>>,
@@ -522,7 +528,7 @@ impl Board {
         buttons.add_css_class("actions");
         let take = gtk::Button::with_label("Take a shot");
         take.set_focus_on_click(false);
-        describe(&take, "Close the drawer and pick a region (t, or Super+P)");
+        describe(&take, "Close the drawer and pick a region (t)");
         buttons.append(&take);
         line.append(&buttons);
 
@@ -548,15 +554,20 @@ impl Board {
         scroll.set_propagate_natural_height(true);
         scroll.set_child(Some(&list));
 
-        let footer = Footer::new();
-        footer.set_hints(&[
+        let footer = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        footer.add_css_class("footer");
+        let hints = kit::footer_hints(&[
             ("\u{23ce}", "copy"),
             ("p", "path"),
             ("e", "edit"),
             ("o", "open"),
             ("/", "search"),
-            ("Esc", ""),
+            ("Esc", "close"),
         ]);
+        let said = wrapped("", &["toast"], None);
+        said.set_visible(false);
+        footer.append(&hints);
+        footer.append(&said);
 
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
         panel.add_css_class("panel");
@@ -567,7 +578,7 @@ impl Board {
         panel.append(&search);
         panel.append(&line);
         panel.append(&scroll);
-        panel.append(footer.widget());
+        panel.append(&footer);
 
         let mut options = Options::new("lineside", "Lineside");
         options.layer &= layer;
@@ -616,7 +627,9 @@ impl Board {
             scroll,
             grid,
             load_more,
-            footer,
+            hints,
+            said,
+            said_until: RefCell::new(None),
             tiles: RefCell::new(vec![]),
             selected: Cell::new(None),
             shown_limit: Cell::new(PAGE_SIZE),
@@ -677,7 +690,16 @@ impl Board {
             }
         });
         let w = Rc::downgrade(self);
+        self.scroll.vadjustment().connect_changed(move |_| {
+            if let Some(b) = w.upgrade() {
+                b.settle_thumbs();
+            }
+        });
+        let w = Rc::downgrade(self);
         self.scroll.vadjustment().connect_value_changed(move |adj| {
+            if let Some(b) = w.upgrade() {
+                b.settle_thumbs();
+            }
             if let Some(b) = w.upgrade()
                 && b.drawer.is_open()
                 && adj.upper() > adj.page_size()
@@ -731,9 +753,13 @@ impl Board {
             }
             Msg::Link(Link::Down) => {
                 self.online.set(false);
-                self.notice.set_offline(Some(
-                    "Lineside's daemon is not running. Super+P starts it again.",
-                ));
+                let says = match self.region_keys() {
+                    Some(k) => format!("Lineside's daemon is not running. {k} starts it again."),
+                    None => {
+                        "Lineside's daemon is not running. `lineside restart` starts it.".into()
+                    }
+                };
+                self.notice.set_offline(Some(&says));
                 // A pick needs the daemon to answer it.
                 if self.picker.is_open() {
                     self.picker.end_any();
@@ -760,7 +786,7 @@ impl Board {
                 *self.cfg.borrow_mut() = cfg;
             }
             Msg::Error(e) => self.notice.flash(&e, Tone::Error, Tone::Error.lasts()),
-            Msg::Toast(msg) => self.footer.toast(&msg, Tone::Info, widgets::TOAST),
+            Msg::Toast(msg) => self.say(&msg),
             Msg::Thumb {
                 epoch,
                 id,
@@ -784,7 +810,11 @@ impl Board {
                     px.width as usize * 4,
                 );
                 self.thumb_cache.borrow_mut().put(id, mtime, tex.clone());
-                for t in self.tiles.borrow().iter() {
+                let near = self.near();
+                for (i, t) in self.tiles.borrow().iter().enumerate() {
+                    if !near.contains(&i) {
+                        continue;
+                    }
                     if t.id == id {
                         t.pic.set_paintable(Some(&tex));
                     }
@@ -807,11 +837,7 @@ impl Board {
             Msg::Paired { after, result } => match result {
                 Ok(path) => {
                     act::copy_image(&self.errors, &path);
-                    self.footer.toast(
-                        &format!("Copied #{after} with its before"),
-                        Tone::Info,
-                        widgets::TOAST,
-                    );
+                    self.say(&format!("Copied #{after} with its before"));
                 }
                 Err(e) => self.notice.flash(&e, Tone::Error, Tone::Error.lasts()),
             },
@@ -841,7 +867,6 @@ impl Board {
                 self.picker.open(*pick);
             }
             Event::EndPick { id } => self.picker.end(id),
-            // The daemon is going away: so does everything it drew.
             Event::Pin { path, monitor } => {
                 if let Err(e) = self
                     .pins
@@ -850,11 +875,18 @@ impl Board {
                     self.notice.flash(&e, Tone::Error, Tone::Error.lasts());
                 }
             }
+            // The daemon is going away: so does everything it drew, except a
+            // shot being edited. Those windows keep this process, which has
+            // stopped following the daemon, until the last one is saved or
+            // closed; the next daemon starts a board of its own.
             Event::Quit => {
                 self.picker.end_any();
                 self.pins.close_all();
-                self.annotator.close_all();
-                self.drawer.exit(0);
+                act::LEAVING.store(true, Ordering::SeqCst);
+                if self.editing.load(Ordering::SeqCst) == 0 {
+                    self.drawer.exit(0);
+                }
+                self.hide();
             }
         }
     }
@@ -1081,7 +1113,10 @@ impl Board {
         root.append(&wrapped(&a.what, &["sub", "what"], Some(3)));
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         row.add_css_class("actions");
-        let take = gtk::Button::with_label("Take it  Super+P");
+        let take = gtk::Button::with_label(&match self.region_keys() {
+            Some(k) => format!("Take it  {k}"),
+            None => "Take it".into(),
+        });
         take.add_css_class("primary");
         take.set_focus_on_click(false);
         describe(&take, "Close the drawer and pick a region for this ask (t)");
@@ -1118,14 +1153,15 @@ impl Board {
         }
         self.tiles.borrow_mut().clear();
         if shown.is_empty() {
-            let text = match self.view.get() {
-                View::Today => "No shots yet today. Super+P takes one.",
-                View::Week => "No shots this week.",
-                View::Shelf => "The shelf is empty.",
+            let text = match (self.view.get(), self.region_keys()) {
+                (View::Today, Some(k)) => format!("No shots yet today. {k} takes one."),
+                (View::Today, None) => "No shots yet today.".into(),
+                (View::Week, _) => "No shots this week.".into(),
+                (View::Shelf, _) => "The shelf is empty.".into(),
             };
             let child = gtk::FlowBoxChild::new();
             child.set_focusable(false);
-            child.set_child(Some(&widgets::empty(text)));
+            child.set_child(Some(&widgets::empty(&text)));
             self.grid.set_min_children_per_line(1);
             self.grid.insert(&child, -1);
             return;
@@ -1144,6 +1180,7 @@ impl Board {
             self.grid.insert(&child, -1);
             self.tiles.borrow_mut().push(Tile {
                 id: s.id,
+                shot: s.clone(),
                 root,
                 pic,
                 before,
@@ -1353,6 +1390,70 @@ impl Board {
         (root, pic, before)
     }
 
+    /// The keys that take a region shot here, when they are known.
+    fn region_keys(&self) -> Option<String> {
+        self.snap.borrow().as_ref()?.region_keys.clone()
+    }
+
+    /// Says something in place of the key hints for a moment.
+    fn say(self: &Rc<Self>, text: &str) {
+        self.said.set_text(text);
+        self.said.set_visible(true);
+        self.hints.set_visible(false);
+        let w = Rc::downgrade(self);
+        let done = glib::timeout_add_local_once(widgets::TOAST, move || {
+            if let Some(b) = w.upgrade() {
+                b.said_until.borrow_mut().take();
+                b.said.set_visible(false);
+                b.hints.set_visible(true);
+            }
+        });
+        if let Some(before) = self.said_until.replace(Some(done)) {
+            before.remove();
+        }
+    }
+
+    /// The tiles within a page of what the scroll shows, by their place in
+    /// the grid: two to a row, every row the same height.
+    fn near(&self) -> std::ops::Range<usize> {
+        let adj = self.scroll.vadjustment();
+        let rows = self.tiles.borrow().len().div_ceil(2);
+        let tall = f64::from(self.grid.height()) / rows.max(1) as f64;
+        // Nothing is laid out yet.
+        if tall < f64::from(THUMB_H) {
+            return 0..PAGE_SIZE;
+        }
+        let row = |y: f64| (y / tall).max(0.0) as usize;
+        let (top, page) = (adj.value(), adj.page_size());
+        row(top - page) * 2..(row(top + 2.0 * page) + 1) * 2
+    }
+
+    /// Lets go of the thumbnails far from what is shown and loads the ones
+    /// that came near, so scrolling a long shelf holds a few pages of them.
+    fn settle_thumbs(&self) {
+        if !self.drawer.is_open() {
+            return;
+        }
+        let near = self.near();
+        for (i, t) in self.tiles.borrow().iter().enumerate() {
+            if !near.contains(&i) {
+                t.pic.set_paintable(None::<&gdk::Paintable>);
+                if let Some((_, pic)) = &t.before {
+                    pic.set_paintable(None::<&gdk::Paintable>);
+                }
+                continue;
+            }
+            if t.pic.paintable().is_none() {
+                self.set_thumb(&t.shot, &t.pic);
+            }
+            if let Some((id, pic)) = &t.before
+                && pic.paintable().is_none()
+            {
+                self.set_before_thumb(*id, pic);
+            }
+        }
+    }
+
     /// The thumbnail of a retake's before: from the shots at hand, else
     /// the cached one, else read from the index.
     fn set_before_thumb(&self, id: u64, pic: &gtk::Picture) {
@@ -1512,7 +1613,7 @@ impl Board {
         } else {
             format!("Kept #{}: tidy rules pass it by", s.id)
         };
-        self.footer.toast(&msg, Tone::Info, widgets::TOAST);
+        self.say(&msg);
     }
 
     fn copy(&self, s: &Shot) {
@@ -1584,11 +1685,7 @@ impl Board {
             return;
         };
         act::send(&self.errors, Request::Answer { ask, shot: shot.id });
-        self.footer.toast(
-            &format!("Sent #{} to the agent", shot.id),
-            Tone::Info,
-            widgets::TOAST,
-        );
+        self.say(&format!("Sent #{} to the agent", shot.id));
     }
 
     fn nav_keys(&self) -> NavKeys {

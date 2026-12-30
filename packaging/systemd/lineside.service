@@ -9,7 +9,7 @@
 # `lineside` command (or the bar) starts the daemon.
 
 [Unit]
-Description=Lineside: screenshots for waybar
+Description=Lineside: screenshots, their shelf and the lamp
 Documentation=https://github.com/Lamproom/lineside
 PartOf=graphical-session.target
 After=graphical-session.target
@@ -25,6 +25,9 @@ RestartSec=2
 # lock. One daemon is running, so stop trying, and do not call it a failure.
 RestartPreventExitStatus=75
 SuccessExitStatus=75
+# Only the daemon is stopped: it tells the board to go, and the board stays for
+# a shot you are still drawing on.
+KillMode=process
 
 [Install]
 WantedBy=graphical-session.target
