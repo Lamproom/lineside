@@ -97,6 +97,10 @@ pub enum Request {
         /// Names this capture for [`Request::EndShare`] cancellation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
+        /// Taken for an app, through the Screenshot portal (its app id, or
+        /// `app`): the shot joins the shelf and goes nowhere else.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        portal: Option<String>,
     },
     /// A selection on the live screen, no shot: for Logbook's screen
     /// recording and the share picker.
@@ -282,6 +286,9 @@ pub struct Reply {
     /// Outgoing file path (redacted copy when `redacted > 0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Why a shot that was kept was not copied, linked or sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<String>,
     /// Number of secret boxes blacked out on the outgoing copy.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub redacted: u32,
@@ -453,6 +460,7 @@ mod tests {
                 answer: None,
                 session: None,
                 token: None,
+                portal: None,
             }
         );
         // What a share-pick of 0.6 sends, and what the portal does.

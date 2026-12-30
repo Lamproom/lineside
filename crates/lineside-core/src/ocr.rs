@@ -4,8 +4,14 @@
 //!
 //! Tesseract reads dark text on a light page best, at a decent size. A
 //! terminal is the opposite (small light text on dark), so a picture is
-//! made gray, turned over when it is mostly dark, scaled up when small and
+//! made gray, turned over where it is dark, scaled up at least twice and
 //! given a white margin.
+//!
+//! A big picture is read in overlapping strips ([`strips`]), side by side.
+//! A strip that shows both a dark and a light window is read both ways up,
+//! each time without the part it does not suit: tesseract decides what is
+//! ink for the whole page, and given both it reads only one of them.
+//! [`merge`] keeps each word from the reading that suits it.
 
 use crate::frame::Image;
 use serde::{Deserialize, Serialize};
@@ -36,67 +42,246 @@ pub struct Gray {
 }
 
 /// How much a picture is scaled up: small crops (a line or two of text)
-/// three times, middling ones twice, whole windows not at all.
+/// three times, everything else twice. Never less: 11 px terminal text read
+/// at its own size is misread, and a misread token goes out unredacted.
 pub fn factor(width: u32, height: u32) -> u32 {
-    (1600 / width.max(height).max(1)).clamp(1, 3)
+    (1600 / width.max(height).max(1)).clamp(2, 3)
 }
 
-/// The picture as tesseract reads it best: gray, dark text on light, larger
-/// when small, with a white margin.
-pub fn prep(img: &Image) -> Gray {
-    let (w, h) = (img.width.max(1), img.height.max(1));
-    let mut gray: Vec<u8> = img
+/// The white margin around a prepared picture, in original pixels.
+const MARGIN: u32 = 10;
+/// Rows a strip reads past its own on each side, so a line of text on a
+/// seam is whole in one of the two.
+const OVERLAP: u32 = 48;
+/// A strip has at least this many rows of its own.
+const MIN_ROWS: u32 = 240;
+/// The side of the squares a strip's dark and light parts are counted in.
+const CELL: u32 = 32;
+/// A second reading is worth it for this many squares, about a tooltip.
+const PATCH: usize = 4;
+
+/// One reading tesseract is asked for: rows of the picture, one way up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Strip {
+    /// The first row read, and how many.
+    pub top: u32,
+    pub rows: u32,
+    /// The rows whose words this strip answers for.
+    pub own: (u32, u32),
+    /// Turned over, for light text on dark.
+    pub invert: bool,
+    /// The strip has both, and another reading is for the rest of it.
+    pub part: bool,
+}
+
+/// The picture in gray, one byte a pixel.
+pub fn gray(img: &Image) -> Gray {
+    let (width, height) = (img.width.max(1), img.height.max(1));
+    let mut px: Vec<u8> = img
         .rgb
         .as_chunks::<3>()
         .0
         .iter()
         .map(|[r, g, b]| ((*r as u32 * 299 + *g as u32 * 587 + *b as u32 * 114) / 1000) as u8)
         .collect();
-    gray.resize((w * h) as usize, 255);
-    let mean = gray.iter().map(|g| *g as u64).sum::<u64>() / gray.len().max(1) as u64;
-    if mean < 128 {
-        for g in &mut gray {
-            *g = 255 - *g;
+    px.resize(width as usize * height as usize, 255);
+    Gray { width, height, px }
+}
+
+fn mean(g: &Gray, x: u32, y: u32, w: u32, h: u32) -> u32 {
+    let (x1, y1) = ((x + w).min(g.width), (y + h).min(g.height));
+    let (x, y) = (x.min(x1), y.min(y1));
+    let n = (x1 - x) as u64 * (y1 - y) as u64;
+    let sum: u64 = (y..y1)
+        .map(|r| {
+            let at = r as usize * g.width as usize;
+            g.px[at + x as usize..at + x1 as usize]
+                .iter()
+                .map(|p| *p as u64)
+                .sum::<u64>()
+        })
+        .sum();
+    (sum / n.max(1)) as u32
+}
+
+/// Which squares of some rows are dark, row by row, and how many are in one.
+fn dark_cells(g: &Gray, top: u32, rows: u32) -> (usize, Vec<bool>) {
+    let mut out = vec![];
+    for y in (top..top + rows).step_by(CELL as usize) {
+        for x in (0..g.width).step_by(CELL as usize) {
+            out.push(mean(g, x, y, CELL, CELL.min(top + rows - y)) < 128);
         }
     }
-    let f = factor(w, h);
-    let (sw, sh) = (w * f, h * f);
-    let margin = 10 * f;
-    let (ow, oh) = (sw + 2 * margin, sh + 2 * margin);
-    let mut px = vec![255u8; (ow * oh) as usize];
-    if f == 1 {
-        let (wu, owu, mu) = (w as usize, ow as usize, margin as usize);
-        for y in 0..h as usize {
-            let dst = (y + mu) * owu + mu;
-            let src = y * wu;
-            px[dst..dst + wu].copy_from_slice(&gray[src..src + wu]);
+    (g.width.div_ceil(CELL) as usize, out)
+}
+
+/// How to read a picture in at most `most` strips, top to bottom. The
+/// reading that suits most of a strip comes first; one that suits the rest
+/// follows when the strip has a fair part of both.
+pub fn strips(g: &Gray, most: u32) -> Vec<Strip> {
+    let n = (g.height / MIN_ROWS).clamp(1, most.max(1));
+    let mut out = vec![];
+    for i in 0..n {
+        let own = (
+            (g.height as u64 * i as u64 / n as u64) as u32,
+            (g.height as u64 * (i as u64 + 1) / n as u64) as u32,
+        );
+        let top = own.0.saturating_sub(OVERLAP);
+        let rows = (own.1 + OVERLAP).min(g.height) - top;
+        let (_, cells) = dark_cells(g, top, rows);
+        let dark = cells.iter().filter(|d| **d).count();
+        let light = cells.len() - dark;
+        let invert = dark > light;
+        let part = dark.min(light) >= PATCH;
+        let strip = |invert| Strip {
+            top,
+            rows,
+            own,
+            invert,
+            part,
+        };
+        out.push(strip(invert));
+        if part {
+            out.push(strip(!invert));
         }
-    } else {
-        for y in 0..sh {
-            // Bilinear: smooth edges read better than blocky ones.
-            let fy = ((y as f64 + 0.5) / f as f64 - 0.5).max(0.0);
-            let y0 = (fy as u32).min(h - 1);
-            let y1 = (y0 + 1).min(h - 1);
-            let ty = fy - y0 as f64;
-            for x in 0..sw {
-                let fx = ((x as f64 + 0.5) / f as f64 - 0.5).max(0.0);
-                let x0 = (fx as u32).min(w - 1);
-                let x1 = (x0 + 1).min(w - 1);
-                let tx = fx - x0 as f64;
-                let at = |x: u32, y: u32| gray[(y * w + x) as usize] as f64;
-                let v = at(x0, y0) * (1.0 - tx) * (1.0 - ty)
-                    + at(x1, y0) * tx * (1.0 - ty)
-                    + at(x0, y1) * (1.0 - tx) * ty
-                    + at(x1, y1) * tx * ty;
-                px[((y + margin) * ow + x + margin) as usize] = v.round().clamp(0.0, 255.0) as u8;
-            }
+    }
+    out
+}
+
+/// The rows of a strip, blank where another reading suits them. A square is
+/// kept when any next to it suits this one, so text on an edge between a
+/// dark and a light window stays whole.
+fn suited(g: &Gray, s: &Strip) -> Vec<u8> {
+    let w = g.width as usize;
+    let first = s.top as usize * w;
+    let mut px = g.px[first..first + w * s.rows as usize].to_vec();
+    if !s.part {
+        return px;
+    }
+    let (cols, dark) = dark_cells(g, s.top, s.rows);
+    let blank = if s.invert { 0 } else { 255 };
+    let size = CELL as usize;
+    let lines = dark.len() / cols;
+    for (i, _) in dark.iter().enumerate() {
+        let (cx, cy) = (i % cols, i / cols);
+        let suits = (cy.saturating_sub(1)..(cy + 2).min(lines)).any(|y| {
+            (cx.saturating_sub(1)..(cx + 2).min(cols)).any(|x| dark[y * cols + x] == s.invert)
+        });
+        if suits {
+            continue;
+        }
+        for y in cy * size..((cy + 1) * size).min(s.rows as usize) {
+            px[y * w + cx * size..y * w + ((cx + 1) * size).min(w)].fill(blank);
+        }
+    }
+    px
+}
+
+/// A strip as tesseract reads it best: dark text on light, larger, with a
+/// white margin.
+pub fn prep(g: &Gray, s: &Strip) -> Gray {
+    let f = factor(g.width, g.height) as usize;
+    let (w, h) = (g.width as usize, s.rows as usize);
+    let margin = MARGIN as usize * f;
+    let (ow, oh) = (w * f + 2 * margin, h * f + 2 * margin);
+    let mut px = vec![255u8; ow * oh];
+    let flip = if s.invert { 255u8 } else { 0 };
+    let src = suited(g, s);
+    // Bilinear: smooth edges read better than blocky ones. Each output
+    // pixel sits between two source ones, at a weight in 1/(2f)ths.
+    let steps = 2 * f as u32;
+    let axis = |n: usize| -> Vec<(usize, usize, u32)> {
+        (0..n * f)
+            .map(|o| {
+                let at = (2 * o + 1).saturating_sub(f);
+                let i = (at / (2 * f)).min(n - 1);
+                let part = if i + 1 < n { (at % (2 * f)) as u32 } else { 0 };
+                (i, (i + 1).min(n - 1), part)
+            })
+            .collect()
+    };
+    let (xs, ys) = (axis(w), axis(h));
+    for (y, (y0, y1, ty)) in ys.into_iter().enumerate() {
+        let (above, below) = (&src[y0 * w..(y0 + 1) * w], &src[y1 * w..(y1 + 1) * w]);
+        let at = (y + margin) * ow + margin;
+        for (out, (x0, x1, tx)) in px[at..at + w * f].iter_mut().zip(&xs) {
+            let row = |r: &[u8]| r[*x0] as u32 * (steps - tx) + r[*x1] as u32 * tx;
+            let v = row(above) * (steps - ty) + row(below) * ty;
+            *out = ((v + steps * steps / 2) / (steps * steps)) as u8 ^ flip;
         }
     }
     Gray {
-        width: ow,
-        height: oh,
+        width: ow as u32,
+        height: oh as u32,
         px,
     }
+}
+
+/// The words of every strip as one picture's, in reading order, and their
+/// text. A strip answers for the words whose middle is on its own rows. Of
+/// two readings of one strip, a word comes from the one that suits what is
+/// under it; the other only adds what that one has not seen.
+pub fn merge(g: &Gray, read: Vec<(Strip, Vec<Word>)>) -> (String, Vec<Word>) {
+    let mut out: Vec<Word> = vec![];
+    let mut blocks = 0;
+    let mut i = 0;
+    while i < read.len() {
+        let own = read[i].0.own;
+        let same = read[i..].iter().take_while(|(s, _)| s.own == own).count();
+        let mut left: Vec<(bool, u32, &Word)> = vec![];
+        for (s, words) in &read[i..i + same] {
+            let base = blocks;
+            for w in words {
+                blocks = blocks.max(base + w.block + 1);
+                let middle = w.y + w.h / 2;
+                if middle >= own.0 && middle < own.1 {
+                    let suits =
+                        same == 1 || (mean(g, w.x, w.y, w.w.max(1), w.h.max(1)) < 128) == s.invert;
+                    left.push((suits, base, w));
+                }
+            }
+        }
+        let first = out.len();
+        for wanted in [true, false] {
+            for (_, base, w) in left.iter().filter(|(suits, ..)| *suits == wanted) {
+                let seen = !wanted && out[first..].iter().any(|o| covers(o, w) || covers(w, o));
+                if !seen {
+                    out.push(Word {
+                        block: base + w.block,
+                        ..(*w).clone()
+                    });
+                }
+            }
+        }
+        i += same;
+    }
+    (text_of(&out), out)
+}
+
+/// Whether the middle of `b` is inside `a`.
+fn covers(a: &Word, b: &Word) -> bool {
+    let (x, y) = (b.x + b.w / 2, b.y + b.h / 2);
+    x >= a.x && x < a.x + a.w.max(1) && y >= a.y && y < a.y + a.h.max(1)
+}
+
+/// The words as text: a line for each line, a blank one between paragraphs.
+fn text_of(words: &[Word]) -> String {
+    let mut text = String::new();
+    let mut last: Option<&Word> = None;
+    for w in words {
+        if let Some(l) = last {
+            text.push_str(if (l.block, l.par) != (w.block, w.par) {
+                "\n\n"
+            } else if l.line != w.line {
+                "\n"
+            } else {
+                " "
+            });
+        }
+        text.push_str(&w.text);
+        last = Some(w);
+    }
+    tidy(&text)
 }
 
 /// A binary 8-bit PGM, which tesseract reads from stdin.
@@ -128,101 +313,60 @@ pub fn tidy(text: &str) -> String {
     out
 }
 
-/// Parses `tesseract stdin stdout tsv` output, mapping bounding boxes from
-/// [`prep`]'s upscaled, padded coordinates back to original image pixels, and
-/// reconstructs the tidied text. Returns `None` when the TSV header is absent.
-pub fn parse_tsv_strict(tsv: &str, orig_w: u32, orig_h: u32) -> Option<(String, Vec<Word>)> {
+/// Parses `tesseract stdin stdout tsv` output for one strip of a picture
+/// `width` by `height`, mapping bounding boxes from [`prep`]'s upscaled,
+/// padded coordinates back to the picture's pixels. Returns `None` when the
+/// TSV header is absent.
+pub fn parse_tsv(tsv: &str, width: u32, height: u32, strip: &Strip) -> Option<Vec<Word>> {
     let mut lines = tsv.lines();
-    let header = lines.next()?;
-    if !header.starts_with("level\t") {
+    if !lines.next()?.starts_with("level\t") {
         return None;
     }
-    let ow = orig_w.max(1);
-    let oh = orig_h.max(1);
-    let f = factor(ow, oh);
-    let margin = (10 * f) as i32;
-
+    let f = factor(width, height);
+    let margin = i64::from(MARGIN * f);
     let mut words = Vec::new();
-    let mut text = String::new();
-    let mut last_par: Option<(&str, &str, &str)> = None;
-    let mut last_line: Option<(&str, &str, &str, &str)> = None;
-
     for row in lines {
-        let mut fields = row.splitn(12, '\t');
-        let (
-            Some(level),
-            Some(page),
-            Some(block),
-            Some(par),
-            Some(line),
-            Some(_word_num),
-            Some(left),
-            Some(top),
-            Some(width),
-            Some(height),
-            Some(_conf),
-            Some(raw_text),
-        ) = (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        )
+        let fields: Vec<&str> = row.splitn(12, '\t').collect();
+        let [
+            "5",
+            _page,
+            block,
+            par,
+            line,
+            _word,
+            left,
+            top,
+            w,
+            h,
+            _conf,
+            text,
+        ] = fields[..]
         else {
             continue;
         };
-        if level != "5" {
-            continue;
-        }
-        let word = raw_text.trim();
-        if word.is_empty() {
-            continue;
-        }
-        let (Ok(left), Ok(top), Ok(width), Ok(height)) = (
-            left.parse::<i32>(),
-            top.parse::<i32>(),
-            width.parse::<i32>(),
-            height.parse::<i32>(),
+        let text = text.trim();
+        let (Ok(left), Ok(top), Ok(w), Ok(h)) = (
+            left.parse::<i64>(),
+            top.parse::<i64>(),
+            w.parse::<i64>(),
+            h.parse::<i64>(),
         ) else {
             continue;
         };
-        let par_key = (page, block, par);
-        let line_key = (page, block, par, line);
-        if !text.is_empty() {
-            if last_par != Some(par_key) {
-                text.push_str("\n\n");
-            } else if last_line != Some(line_key) {
-                text.push('\n');
-            } else {
-                text.push(' ');
-            }
-        }
-        text.push_str(word);
-        last_par = Some(par_key);
-        last_line = Some(line_key);
-
-        if width <= 0 || height <= 0 {
+        if text.is_empty() || w <= 0 || h <= 0 {
             continue;
         }
-        let x0 = ((left.saturating_sub(margin)).max(0) as u32 / f).min(orig_w);
-        let y0 = ((top.saturating_sub(margin)).max(0) as u32 / f).min(orig_h);
-        let x1 = ((left.saturating_add(width).saturating_sub(margin)).max(0) as u32)
-            .div_ceil(f)
-            .min(orig_w);
-        let y1 = ((top.saturating_add(height).saturating_sub(margin)).max(0) as u32)
-            .div_ceil(f)
-            .min(orig_h);
+        // Rounded outward: a box may cover too much, never too little.
+        let low = |v: i64| (v - margin).max(0) as u32 / f;
+        let high = |v: i64| ((v - margin).max(0) as u32).div_ceil(f);
+        let (x0, x1) = (low(left).min(width), high(left + w).min(width));
+        let (y0, y1) = (
+            (strip.top + low(top)).min(height),
+            (strip.top + high(top + h)).min(height),
+        );
         if x1 > x0 && y1 > y0 {
             words.push(Word {
-                text: word.to_string(),
+                text: text.to_string(),
                 x: x0,
                 y: y0,
                 w: x1 - x0,
@@ -233,13 +377,7 @@ pub fn parse_tsv_strict(tsv: &str, orig_w: u32, orig_h: u32) -> Option<(String, 
             });
         }
     }
-    Some((tidy(&text), words))
-}
-
-/// Parses `tesseract stdin stdout tsv` output, falling back to plain tidied
-/// text when the input lacks a TSV header.
-pub fn parse_tsv(tsv: &str, orig_w: u32, orig_h: u32) -> (String, Vec<Word>) {
-    parse_tsv_strict(tsv, orig_w, orig_h).unwrap_or_else(|| (tidy(tsv), vec![]))
+    Some(words)
 }
 
 #[cfg(test)]
@@ -254,11 +392,30 @@ mod tests {
         }
     }
 
+    fn whole(g: &Gray) -> Strip {
+        strips(g, 1).remove(0)
+    }
+
+    fn word(text: &str, x: u32, y: u32) -> Word {
+        Word {
+            text: text.into(),
+            x,
+            y,
+            w: 40,
+            h: 12,
+            block: 1,
+            par: 1,
+            line: 1,
+        }
+    }
+
+    /// 11 px text at its own size was misread and its tokens went out
+    /// (2026-12-30), so nothing is read below twice its size.
     #[test]
-    fn small_crops_grow_and_windows_do_not() {
+    fn every_picture_grows() {
         assert_eq!(factor(300, 30), 3);
         assert_eq!(factor(700, 400), 2);
-        assert_eq!(factor(1139, 972), 1);
+        assert_eq!(factor(5120, 1440), 2);
         assert_eq!(factor(0, 0), 3);
     }
 
@@ -267,48 +424,77 @@ mod tests {
         // A dark terminal with one light pixel.
         let mut t = img(4, 2, 30);
         t.rgb[0..3].copy_from_slice(&[220, 220, 220]);
-        let g = prep(&t);
+        let g = gray(&t);
+        let p = prep(&g, &whole(&g));
         let f = factor(4, 2);
-        assert_eq!((g.width, g.height), (4 * f + 20 * f, 2 * f + 20 * f));
+        assert_eq!((p.width, p.height), (4 * f + 20 * f, 2 * f + 20 * f));
         let m = 10 * f;
         // The margin is white, the background now light, the text dark.
-        assert_eq!(g.px[0], 255);
+        assert_eq!(p.px[0], 255);
         assert_eq!(
-            g.px[((m + 2 * f - 1) * g.width + m + 4 * f - 1) as usize],
+            p.px[((m + 2 * f - 1) * p.width + m + 4 * f - 1) as usize],
             225
         );
-        assert!(g.px[(m * g.width + m) as usize] < 60);
+        assert!(p.px[(m * p.width + m) as usize] < 60);
         // A light page stays as it is.
-        let p = prep(&img(4, 2, 240));
+        let g = gray(&img(4, 2, 240));
+        let p = prep(&g, &whole(&g));
         assert_eq!(p.px[(m * p.width + m) as usize], 240);
     }
 
     #[test]
-    fn scale_one_fast_path_copies_rows_with_margin() {
-        let (w, h) = (1600u32, 4u32);
-        let mut t = img(w, h, 200);
-        for y in 0..h {
-            for x in 0..w {
-                let i = ((y * w + x) * 3) as usize;
-                let v = ((x + y * 7) % 256) as u8;
-                // Keep mean >= 128 so inversion stays off.
-                let v = 128 + (v / 2);
-                t.rgb[i..i + 3].copy_from_slice(&[v, v, v]);
+    fn strips_cover_every_row_once_and_overlap() {
+        let g = gray(&img(64, 1440, 20));
+        let s = strips(&g, 4);
+        assert_eq!(s.len(), 4);
+        assert_eq!((s[0].own.0, s[3].own.1), (0, 1440));
+        for p in s.windows(2) {
+            assert_eq!(p[0].own.1, p[1].own.0);
+            assert!(p[0].top + p[0].rows >= p[1].own.0 + OVERLAP);
+            assert_eq!(p[1].top, p[1].own.0 - OVERLAP);
+        }
+        assert_eq!(strips(&gray(&img(64, 100, 20)), 8).len(), 1);
+    }
+
+    /// A dark terminal beside a light window lost tokens when the whole
+    /// picture was turned one way (2026-12-30).
+    #[test]
+    fn two_windows_are_read_both_ways_and_each_word_once() {
+        let mut t = img(200, 100, 250);
+        for y in 0..100 {
+            for x in 0..100 {
+                let i = ((y * 200 + x) * 3) as usize;
+                t.rgb[i..i + 3].copy_from_slice(&[20, 20, 20]);
             }
         }
-        assert_eq!(factor(w, h), 1);
-        let g = prep(&t);
-        assert_eq!((g.width, g.height), (w + 20, h + 20));
-        assert_eq!(g.px[0], 255);
-        for y in 0..h {
-            for x in 0..w {
-                let i = ((y * w + x) * 3) as usize;
-                let expected = t.rgb[i];
-                let got = g.px[((y + 10) * g.width + x + 10) as usize];
-                assert_eq!(got, expected);
-            }
-        }
-        assert_eq!(g.px[((h + 10) * g.width + 10) as usize], 255);
+        let g = gray(&t);
+        let s = strips(&g, 1);
+        assert_eq!(s.len(), 2);
+        let (dark, light) = if s[0].invert { (0, 1) } else { (1, 0) };
+        let mut read = vec![(s[0].clone(), vec![]), (s[1].clone(), vec![])];
+        read[dark].1 = vec![word("terminal", 10, 10), word("garbled", 120, 10)];
+        read[light].1 = vec![
+            word("misread", 11, 11),
+            word("window", 121, 10),
+            word("only-here", 10, 60),
+        ];
+        let (_, words) = merge(&g, read);
+        let mut got: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        got.sort();
+        assert_eq!(got, ["only-here", "terminal", "window"]);
+    }
+
+    #[test]
+    fn a_word_on_a_seam_is_taken_once() {
+        let g = gray(&img(64, 480, 250));
+        let s = strips(&g, 2);
+        let seam = s[0].own.1;
+        let read = s
+            .into_iter()
+            .map(|s| (s, vec![word("seam", 5, seam - 4)]))
+            .collect();
+        let (text, words) = merge(&g, read);
+        assert_eq!((text.as_str(), words.len()), ("seam", 1));
     }
 
     #[test]
@@ -331,72 +517,72 @@ mod tests {
     }
 
     #[test]
-    fn parses_tsv_boxes_at_every_scale_and_falls_back() {
+    fn parses_tsv_boxes_at_every_scale() {
         let header = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n";
-        // Scale 1 (1600x900, margin=10)
-        let tsv1 = format!(
-            "{header}\
-             1\t1\t0\t0\t0\t0\t0\t0\t1620\t920\t-1\t\n\
-             5\t1\t1\t1\t1\t1\t30\t40\t100\t20\t95.0\texport\n\
-             5\t1\t1\t1\t1\t2\t140\t40\t200\t20\t90.0\tTOKEN=abc\n\
-             5\t1\t1\t1\t2\t1\t30\t70\t60\t20\t95.0\tnext\n\
-             5\t1\t2\t1\t1\t1\t30\t120\t50\t20\t95.0\tpara\n"
+        let parse = |rows: &str, w: u32, h: u32| {
+            let g = gray(&img(w, h, 250));
+            let s = whole(&g);
+            let words = parse_tsv(&format!("{header}{rows}"), w, h, &s).unwrap();
+            merge(&g, vec![(s, words)])
+        };
+        // Twice the size, margin 20.
+        let (text, words) = parse(
+            "1\t1\t0\t0\t0\t0\t0\t0\t1440\t840\t-1\t\n\
+             5\t1\t1\t1\t1\t1\t60\t80\t200\t40\t95.0\texport\n\
+             5\t1\t1\t1\t1\t2\t280\t80\t400\t40\t90.0\tTOKEN=abc\n\
+             5\t1\t1\t1\t2\t1\t60\t140\t120\t40\t95.0\tnext\n\
+             5\t1\t2\t1\t1\t1\t60\t240\t100\t40\t95.0\tpara\n",
+            700,
+            400,
         );
-        let (text, words) = parse_tsv(&tsv1, 1600, 900);
         assert_eq!(text, "export TOKEN=abc\nnext\n\npara");
-        assert_eq!(words.len(), 4);
-        assert_eq!(
-            words[0],
-            Word {
-                text: "export".into(),
-                x: 20,
-                y: 30,
-                w: 100,
-                h: 20,
-                block: 1,
-                par: 1,
-                line: 1,
-            }
-        );
+        let at = |w: &Word| (w.x, w.y, w.w, w.h);
+        assert_eq!(at(&words[0]), (20, 30, 100, 20));
+        // Rounded outward.
+        let (_, w) = parse("5\t1\t1\t1\t1\t1\t41\t30\t11\t9\t90.0\tsecret\n", 700, 400);
+        assert_eq!(at(&w[0]), (10, 5, 6, 5));
+        // Three times (margin 30), cut to the picture.
+        let (_, w) = parse("5\t1\t1\t1\t1\t1\t25\t33\t950\t20\t90.0\twide\n", 300, 30);
+        assert_eq!(at(&w[0]), (0, 1, 300, 7));
+        // A lower strip's words are at their place in the picture.
+        let g = gray(&img(700, 480, 250));
+        let s = strips(&g, 2).remove(1);
+        let rows = format!("{header}5\t1\t1\t1\t1\t1\t20\t120\t40\t20\t90.0\tlow\n");
+        let w = parse_tsv(&rows, 700, 480, &s).unwrap();
+        assert_eq!(at(&w[0]), (0, s.top + 50, 20, 10));
 
-        // Scale 2 (700x400, margin=20) with rounding outward via div_ceil.
-        let tsv2 = format!("{header}5\t1\t1\t1\t1\t1\t41\t30\t11\t9\t90.0\tsecret\n");
-        let (_, w2) = parse_tsv(&tsv2, 700, 400);
-        assert_eq!(
-            w2[0],
-            Word {
-                text: "secret".into(),
-                x: 10,
-                y: 5,
-                w: 6,
-                h: 5,
-                block: 1,
-                par: 1,
-                line: 1,
-            }
-        );
+        assert!(parse_tsv("hello\nworld\n", 400, 200, &whole(&g)).is_none());
+    }
 
-        // Scale 3 (300x30, margin=30) clamped to original bounds.
-        let tsv3 = format!("{header}5\t1\t1\t1\t1\t1\t25\t33\t950\t20\t90.0\twide\n");
-        let (_, w3) = parse_tsv(&tsv3, 300, 30);
-        assert_eq!(
-            w3[0],
-            Word {
-                text: "wide".into(),
-                x: 0,
-                y: 1,
-                w: 300,
-                h: 7,
-                block: 1,
-                par: 1,
-                line: 1,
-            }
-        );
-
-        // Plain non-TSV fallback and strict rejection.
-        assert!(parse_tsv_strict("hello  \n\n\nworld\n", 400, 200).is_none());
-        let (plain, pw) = parse_tsv("hello  \n\n\nworld\n", 400, 200);
-        assert_eq!(plain, "hello\n\nworld");
-        assert!(pw.is_empty());
+    /// Tesseract reads nothing on the smaller side of a page that is dark
+    /// and light: eight tokens of a real one went out (2026-12-30).
+    #[test]
+    fn a_reading_has_only_the_part_it_suits() {
+        let mut g = Gray {
+            width: 640,
+            height: 240,
+            px: vec![20; 640 * 240],
+        };
+        for row in g.px.chunks_mut(640) {
+            row[400..].fill(240);
+        }
+        let read = strips(&g, 1);
+        assert_eq!(read.len(), 2);
+        assert!(read[0].invert && !read[1].invert);
+        for s in &read {
+            let p = prep(&g, s);
+            let f = factor(g.width, g.height);
+            let at = |x: u32| p.px[((100 + MARGIN) * f * p.width + (x + MARGIN) * f) as usize];
+            // Its own side, the edge whole, and the far side blank.
+            let (own, far) = if s.invert { (100, 600) } else { (600, 100) };
+            assert_eq!(at(own), if s.invert { 235 } else { 240 });
+            assert_eq!(at(far), 255);
+            assert_eq!(at(390) < 128, !s.invert);
+            assert_eq!(at(410) < 128, s.invert);
+        }
+        // An icon is not worth a second reading.
+        g.px.fill(20);
+        g.px[..32].fill(240);
+        assert_eq!(strips(&g, 1).len(), 1);
     }
 }

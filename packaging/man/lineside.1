@@ -1,4 +1,4 @@
-.TH LINESIDE 1 "2026-12-18" "lineside" "User Commands"
+.TH LINESIDE 1 "2026-12-30" "lineside" "User Commands"
 .SH NAME
 lineside \- screenshots for waybar, with a lamp, a picker and a shelf
 .SH SYNOPSIS
@@ -7,7 +7,7 @@ lineside \- screenshots for waybar, with a lamp, a picker and a shelf
 .RI [ arguments ]
 .SH DESCRIPTION
 .B lineside
-takes screenshots on Hyprland.
+takes screenshots on niri, Hyprland and sway.
 It freezes the screen first, so a menu or a tooltip stays where it was while
 you pick, then names each shot after the app it shows and keeps it on a
 shelf: a folder of PNGs indexed in SQLite.
@@ -220,14 +220,15 @@ the picker for xdg-desktop-portal-wlr
 it asks for a monitor only and prints the bare output name.
 .TP
 .B portal
-The screen cast portal for niri
-.RB ( org.freedesktop.impl.portal.ScreenCast ).
-D-Bus starts it when an app shares the screen. What is shared follows
+The screen cast and screenshot portal for niri
+.RB ( org.freedesktop.impl.portal.ScreenCast " and " org.freedesktop.impl.portal.Screenshot ).
+D-Bus starts it when an app shares the screen or takes a screenshot, which
+goes on the shelf and to that app only. What is shared follows
 .B [share]
 in the config, as for
 .BR share\-pick ,
 and niri casts it.
-Name it in
+Name it for both in
 .I ~/.config/xdg\-desktop\-portal/niri\-portals.conf
 to use it.
 .TP
@@ -243,6 +244,11 @@ Open or close the drawer.
 .BR status " [" \-\-json ]
 Today's count, the shelf's size and the asks that wait.
 .TP
+.BR doctor " [" \-\-json ]
+Check the config, the capture and clipboard protocols, the editor, the daemon,
+tesseract and, on niri, whether portals.conf names Lineside.
+Exits 1 when a check fails.
+.TP
 .B bar
 The waybar module: one JSON line per change.
 .TP
@@ -257,6 +263,9 @@ two with nothing on stdout).
 .B share\-pick
 exits 0 with nothing on stdout when cancelled, which the portal reads as a
 cancelled share.
+.PP
+A shot that could not be checked for secrets is kept but not copied: the
+command prints its path, exits 0 and says so on stderr.
 .SH FILES
 .TP
 .I ~/.config/lineside/config.toml

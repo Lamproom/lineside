@@ -16,12 +16,14 @@
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures_core::Stream as _;
+use lineside_core::paths;
 use lineside_core::pick::Mode;
 use lineside_core::protocol::{self, Request, Session, ShareAsk};
 use lineside_core::share::{self, Source};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 use zbus::message::{Header, Type as MessageType};
@@ -1025,46 +1027,48 @@ async fn hear_departures(
     }
 }
 
-/// The write end of the pipe a signal handler reports on.
-static QUIT: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn on_quit(_: libc::c_int) {
-    // SAFETY: write is async-signal-safe, and the pipe stays open.
-    unsafe {
-        libc::write(QUIT.load(Ordering::Relaxed), b"q".as_ptr().cast(), 1);
-    }
-}
-
-/// Runs `then` on a thread of its own when this process is told to quit. A
-/// handler, not a blocked signal: a daemon started from here would inherit
-/// the mask.
-fn when_told_to_quit(then: impl FnOnce() + Send + 'static) -> Result<()> {
-    let mut fds = [0; 2];
-    // SAFETY: a pipe into an array of two, and a handler that only writes.
-    unsafe {
-        if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
-            return Err(std::io::Error::last_os_error()).context("making a pipe");
-        }
-        QUIT.store(fds[1], Ordering::Relaxed);
-        let handler = on_quit as extern "C" fn(libc::c_int);
-        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            libc::signal(sig, handler as libc::sighandler_t);
-        }
-    }
-    std::thread::spawn(move || {
-        let mut byte = 0u8;
-        // SAFETY: reads one byte into one; a signal interrupts it at most.
-        while unsafe { libc::read(fds[0], (&raw mut byte).cast(), 1) } < 0 {}
-        then();
-    });
-    Ok(())
-}
-
 /// `org.freedesktop.impl.portal.Screenshot` (version 3) targets bitmask.
 const TARGET_SCREEN: u32 = 1;
 const TARGET_WINDOW: u32 = 2;
 const TARGET_AREA: u32 = 4;
 const TARGET_ACTIVE_WINDOW: u32 = 8;
+
+/// The app's id as a shot's source names it; many send none.
+fn named(app_id: String) -> String {
+    let plain: String = app_id.chars().filter(|c| !c.is_control()).collect();
+    if plain.is_empty() {
+        "app".into()
+    } else {
+        plain
+    }
+}
+
+/// How long an app has to read the picture it asked for.
+const HANDED_OVER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A copy of `out` for an app, under the shot's own name. Apps delete or
+/// edit what the portal gives them, and the shelf's is the only other one.
+fn hand_over(out: &Path, shot: &Path) -> Result<PathBuf> {
+    static COPIES: AtomicU64 = AtomicU64::new(0);
+    let all = paths::portal_dir();
+    paths::private_dir(&all)?;
+    for old in std::fs::read_dir(&all)?.flatten() {
+        let age = old.metadata().and_then(|m| m.modified()).ok();
+        if age.is_some_and(|t| t.elapsed().is_ok_and(|e| e > HANDED_OVER)) {
+            let _ = std::fs::remove_dir_all(old.path());
+        }
+    }
+    let dir = all.join(format!(
+        "{}-{}-{}",
+        lineside_core::now_ms(),
+        std::process::id(),
+        COPIES.fetch_add(1, Ordering::Relaxed)
+    ));
+    paths::private_dir(&dir)?;
+    let copy = dir.join(shot.file_name().unwrap_or("screenshot.png".as_ref()));
+    std::fs::copy(out, &copy).with_context(|| format!("copying {}", out.display()))?;
+    Ok(copy)
+}
 
 /// Converts a filesystem path into a percent-encoded `file://` URI.
 fn file_uri(path: &str) -> String {
@@ -1174,7 +1178,7 @@ impl ScreenshotPortal {
     async fn run_capture(
         &self,
         handle: OwnedObjectPath,
-        owner: String,
+        (owner, app): (String, String),
         conn: &Connection,
         mode: Mode,
         now: bool,
@@ -1229,6 +1233,7 @@ impl ScreenshotPortal {
                     answer: None,
                     session: Session::current(),
                     token: Some(token_bg),
+                    portal: Some(app),
                 })?;
                 if r.cancelled {
                     return Ok(None);
@@ -1255,7 +1260,7 @@ impl ScreenshotPortal {
                             base_size: None,
                             base_mtime: None,
                         },
-                        Duration::from_secs(15),
+                        Duration::from_secs(30),
                     )?;
                     if let Some(e) = out_r.error {
                         bail!(e);
@@ -1266,7 +1271,9 @@ impl ScreenshotPortal {
                     let out_path = out_r
                         .path
                         .ok_or_else(|| anyhow!("daemon returned no outgoing screenshot path"))?;
-                    results.insert("uri".into(), owned(Variant::from(file_uri(&out_path)))?);
+                    let copy = hand_over(Path::new(&out_path), &shot.path_buf())?;
+                    let uri = file_uri(&copy.display().to_string());
+                    results.insert("uri".into(), owned(Variant::from(uri))?);
                 }
                 Ok(Some(results))
             })();
@@ -1309,7 +1316,7 @@ impl ScreenshotPortal {
     async fn screenshot(
         &self,
         handle: OwnedObjectPath,
-        _app_id: String,
+        app_id: String,
         _parent_window: String,
         options: Vardict,
         #[zbus(header)] header: Header<'_>,
@@ -1323,26 +1330,37 @@ impl ScreenshotPortal {
             }
         };
         let owner = caller(&header).unwrap_or_default().to_string();
-        self.run_capture(handle, owner, conn, mode, now, false)
+        self.run_capture(handle, (owner, named(app_id)), conn, mode, now, false)
             .await
     }
 
     async fn pick_color(
         &self,
         handle: OwnedObjectPath,
-        _app_id: String,
+        app_id: String,
         _parent_window: String,
         _options: Vardict,
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] conn: &Connection,
     ) -> (u32, Vardict) {
         let owner = caller(&header).unwrap_or_default().to_string();
-        self.run_capture(handle, owner, conn, Mode::Colour, false, true)
-            .await
+        self.run_capture(
+            handle,
+            (owner, named(app_id)),
+            conn,
+            Mode::Colour,
+            false,
+            true,
+        )
+        .await
     }
 
     #[zbus(property)]
     async fn available_targets(&self) -> u32 {
+        if crate::capture::on_niri() {
+            // It does not say where a tiled window is, so none can be cut out.
+            return TARGET_SCREEN | TARGET_AREA;
+        }
         TARGET_SCREEN | TARGET_WINDOW | TARGET_AREA | TARGET_ACTIVE_WINDOW
     }
 
@@ -1383,7 +1401,7 @@ pub fn run() -> Result<i32> {
 
     {
         let (portal, shots, conn) = (portal.clone(), shots.clone(), conn.clone());
-        when_told_to_quit(move || {
+        crate::signals::when_told_to_quit(move || {
             shots.cancel_all();
             let handles = portal.lock().handles(|_| true);
             zbus::block_on(async {

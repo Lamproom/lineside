@@ -32,6 +32,7 @@ _lineside() {
         'status:the count, the shelf and waiting asks'
         'bar:the waybar module (JSON lines)'
         'daemon:run the daemon in the foreground'
+        'doctor:check config, daemon, shots, tools and portals'
         'restart:restart the daemon and the board'
         'help:show the usage'
     )
@@ -71,7 +72,7 @@ _lineside() {
         pick) _arguments '--mode[what to pick]:mode:(region window monitor)' '--prompt[what the selection is for]:text:' $json ;;
         share-pick) _arguments '--allow-token[the portal allows a restore token (ignored)]' '--wlr[print the bare output name, for xdg-desktop-portal-wlr]' ;;
         toggle|show) _arguments '--center[open centered on the screen]' ;;
-        status) _arguments $json ;;
+        status|doctor) _arguments $json ;;
     esac
 }
 

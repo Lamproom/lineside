@@ -16,8 +16,9 @@ in the same commit as the behavior.
   something to show and no board is listening.
 - `lineside bar` is the waybar module: it subscribes to the socket and
   prints the daemon's lines.
-- `lineside portal` is the screen cast portal for niri, a process of its own
-  that D-Bus starts. It asks the daemon what to share.
+- `lineside portal` is the screen cast and screenshot portal for niri, a
+  process of its own that D-Bus starts. It asks the daemon what to share and
+  for each shot.
 - The CLI talks to the socket and starts the daemon when none runs. A
   daemon whose binary an upgrade replaced is swapped for the new one by
   the next command.
@@ -36,12 +37,15 @@ runs no processes and has no GTK, so every rule below has a test there.
    Telegraph takes its popups off screen and Tannoy hides its title and
    cover for 400 ms. The daemon waits at most 150 ms for their `{"ok":true}`
    and, when any said yes, 100 ms more for the bar and compositor to draw
-   it. An app that is not running or too old to know the request costs
+   it. One that answers `"hidden":false` had nothing on screen and adds no
+   wait. An app that is not running or too old to know the request costs
    nothing and stays in the shot. Hyprland's `no_screen_share` layer rule
    would only black those layers out, so the apps hide themselves.
-2. **Read the desk.** Monitors and windows from Hyprland's socket
-   (`j/monitors`, `j/clients`), topmost first. `LINESIDE_DESK` (a file
-   with both lists) stands in for tests.
+2. **Read the desk.** Monitors and windows from the compositor's socket,
+   through `bar_anchor` (Hyprland, niri or sway), topmost first. niri says
+   where a window is only when it floats: a tiled one cannot be picked or
+   cut out, and `window --active` on one fails and says to take a region.
+   `LINESIDE_DESK` (a file with Hyprland's two lists) stands in for tests.
 3. **Freeze.** With `[shots] capture = "auto"` (default), Lineside
    captures every `wl_output` directly via `zwlr-screencopy-v1` (handling
    `Y_INVERT`, all eight `wl_output` transforms, and mixed scales) into
@@ -130,7 +134,8 @@ and these rules take over. `mark.rs` has the marks and `pick.rs` the rules.
 
 `<dir>/YYYY/MM/DD-HHMM-<app>-<what>.png`: the app is the window that covers
 at least 30% of the shot (its class, shortened: `google-chrome` is
-`chrome`), else the mode; what is the repository of the shell in that
+`chrome`), else the focused window when it is on the shot's workspace but the
+compositor gave it no place (tiled on niri), else the mode; what is the repository of the shell in that
 window (found through `/proc`, reading `.git` without running git), else
 the first four words of its title. A name already taken gets `-2`, `-3`.
 
@@ -144,12 +149,15 @@ boxes are redacted on outgoing copies.
 
 `lineside text` is a shot that keeps nothing: the same freeze and picker
 (region first, Tab for a window or a monitor; `--active` and `--focused`
-skip it), then the crop goes to `tesseract stdin stdout` (one thread,
+skip it), then the crop goes to `tesseract stdin stdout` (one thread each,
 `OMP_THREAD_LIMIT=1`) and the reply carries its text, which the CLI prints
-and copies. `lineside_core::ocr` prepares the picture: gray, turned over
-when its mean is dark (terminals), scaled up bilinearly 3x below 533 px
-and 2x below 800 px on its long side, with a white margin, sent as an
-8-bit PGM. Tesseract's answer loses page breaks, trailing spaces and runs
+and copies. `lineside_core::ocr` prepares the picture: gray, scaled up
+bilinearly (3x when small, 2x otherwise, since tesseract misses most text
+under 12 px at its own size), with a white margin, sent as an 8-bit PGM. It
+is cut into overlapping strips that are read side by side, and a strip with
+both light and dark parts is read both ways up, each time with the other part
+blanked, since tesseract reads only one of the two; a word read twice is kept
+once. Tesseract's answer loses page breaks, trailing spaces and runs
 of blank lines. No text exits 1; `--notify` says what was copied or that
 nothing was.
 
@@ -207,12 +215,14 @@ keep (the `keep` column); tidy passes it by and its line says "kept".
 `~/.local/state/lineside/shelf.db` (SQLite) indexes the PNGs in
 `shots.dir`. When the daemon starts and each time the drawer opens, it syncs
 the index with the folder: PNGs it doesn't know join as mode `file` with
-their modification time, and rows whose file is gone are dropped. Lineside
-never deletes or renames a file you made.
+their modification time, and rows whose file is gone are dropped. When the
+folder itself is missing or cannot be read (a drive not mounted), nothing
+is dropped. Lineside never deletes or renames a file you made. A shot's
+number is never given out again.
 
 Each shot's text is read once, in the background: a thread in the daemon
-takes the newest shot whose `text` is NULL, runs `nice -n 19 tesseract`
-over it (one thread, prepared as in Text above) and stores what it read
+takes the newest shot whose `text` is NULL, runs `tesseract` over it at
+idle priority (prepared as in Text above, one strip at a time) and stores what it read
 (empty for none, or for a file it cannot read). A new shot wakes it, so it
 is searchable within seconds; the rest of the shelf, and shots that join
 from the folder, follow when nothing else is waiting, and it looks again
@@ -228,6 +238,11 @@ shots, Esc clears it.
 
 Thumbnails (480 by 270, cover) are made by the board on a thread of its own
 into `~/.cache/lineside/thumbs/<id>.png` and remade when the shot is newer.
+That path is a contract: Switchyard's history shows a run's `lineside add`
+picture from it. The drawer keeps the pictures of the page it shows and the
+one on either side. Thumbnails, pairs and redacted copies of shots that left
+the shelf are deleted when the daemon starts, when a sync finds shots gone
+and when tidy takes them.
 
 ## Redaction
 
@@ -251,16 +266,21 @@ pixels) against two layers:
    candidate tokens (`rn` -> `m`, `O` -> `0`, `l`/`I`/`|` -> `1`, floor 6)
    in batches of 4096 via `{"op":"match_digests","key_id":"...","digests":[...]}`
    (retrying once on `stale_key`), and blacks out every returned word `index`
-   from `matches`. No secret values or OCR text cross the socket, and an absent,
-   slow, empty (`live: false`), or older broker falls back cleanly to layer 1.
+   from `matches`. No secret values or OCR text cross the socket. With no
+   broker, an older one or one with nothing granted (`live: false`), layer 1
+   works alone. A broker that is running but fails or does not answer in 2 s
+   may know a secret in the shot, so the shot is withheld.
 
 Hits are filled solid black (not blurred) with a 3 px margin on a
 content-addressed cached copy in `~/.cache/lineside/redacted/<id>-<tag>.png`
 (tagged by source mtime and sorted boxes); the kept shot on the shelf is never
-modified. Redaction is serialized per shot and fails closed: if secrets are
-known and painting fails, or if an installed `tesseract` fails while scanning,
-Lineside withholds the clipboard, `current.png` and agent answers instead of
-sending the original (only a missing `tesseract` binary falls back). Detected
+modified. Redaction covers what tesseract can read: text too small, too
+faint or too stylized for it goes out as it is, and so does everything when
+`tesseract` is not installed. Redact by hand (`R`) what must not leave.
+A scan that fails, or takes longer than 20 s, withholds the shot: it stays
+on the shelf, and the clipboard, `current.png` and agent answers do not get
+it. The reply says so in `withheld`, which the CLI prints on stderr and sends
+as a notification. Redaction is serialized per shot. Detected
 boxes persist in the shelf index so redacted shots stay redacted after grants
 expire. Editing a shot from the drawer re-scans it and relinks
 `current.png`/`last.png`. `lineside last` returns the outgoing path unless
@@ -290,7 +310,8 @@ rows when choosing the previous capture). Added pictures join the shelf for
 `lineside request WHAT` sends `Ask`, and the daemon answers when a shot is
 given to it: the next shot taken (`Capture` with no `answer` goes to the
 oldest ask), one sent from the drawer (`Answer`), or a decline (`Decline`,
-exit 1). `--timeout` (default 10 minutes, at most a day) ends it the same way as a
+exit 1). An agent that hangs up while it waits (killed, or its terminal
+closed) takes its ask with it. `--timeout` (default 10 minutes, at most a day) ends it the same way as a
 decline. While any ask waits the lamp is amber, the picker's banner shows
 the oldest ask, and the drawer shows each one with Take it, Send selected
 and Decline. An ask remembers the asking shell's directory, and the shot
@@ -375,6 +396,26 @@ hidden, embedded or as metadata. niri does the casting, through its
 - The picker offers the windows that have a position. niri gives one only to
   floating windows.
 
+### Screenshot
+
+It also serves `org.freedesktop.impl.portal.Screenshot` version 3.
+`AvailableTargets` is screen, window, area and active window (15), or screen
+and area (5) on niri.
+
+- `Screenshot` sends `Capture` with a `token`, so the request's `Close` takes
+  the picker down, and `portal` with the app's id (`app` when it sent none).
+- That shot joins the shelf with `portal:<app>` as its source and stops
+  there: it answers no ask, and leaves the clipboard, `current.png`,
+  `last.png` and the region `retake` repeats alone.
+- The `uri` is a copy of its own, `~/.cache/lineside/portal/<n>/<name>.png`,
+  redacted like anything else that leaves. Apps delete what they are given.
+  Copies older than a day go when the next one is made. A withheld shot
+  fails the request.
+- `PickColor` is a colour pick.
+
+xdg-desktop-portal calls either portal only when the desktop's portals.conf
+names Lineside for it. `lineside doctor` says which one is missing.
+
 ## Clipboard, notifications and Quick Annotate
 
 - **Clipboard.** `lineside daemon` runs a persistent Wayland clipboard owner
@@ -384,11 +425,16 @@ hidden, embedded or as metadata. niri does the casting, through its
   items also offer `text/plain;charset=utf-8` and `UTF8_STRING`.
   `CopyImage` caps files at 64 MiB and `CopyText` caps text at 16 MiB.
   `wl-copy` is used only as a fallback when native data control or the
-  daemon is unavailable.
+  daemon is unavailable. A shot is copied once it has been scanned; if
+  something else was copied in the meantime, that stays. Wayland forgets a
+  selection when its owner exits, so a daemon that quits leaves its own in
+  `$XDG_RUNTIME_DIR/lineside/clipboard/left` (mode 0600), and one that starts
+  within a minute puts it back, unless something else is on the clipboard.
 - **Notifications.** `lineside colour --notify` and `lineside text --notify`
   call `org.freedesktop.Notifications.Notify` directly over session D-Bus
-  (`app_name = "Lineside"`, `expire_timeout = 4000`), failing silently when
-  no notification server answers.
+  with Lineside's name and icon and the server's own timeout, failing silently
+  when no notification server answers. A withheld shot sends one without
+  being asked.
 - **Quick Annotate.** When `[edit] backend = "builtin"`, or `"auto"` with
   `[edit] command` unset, `e` (or Edit) opens a built-in GTK4 editor with
   Arrow (`a`), Box (`b`), Circle (`c`), Draw (`d`), solid Redact (`r`),
@@ -396,7 +442,9 @@ hidden, embedded or as metadata. niri does the casting, through its
   (`Esc`), and optional External handoff (`Shift+E`). Saving applies crop
   first (shifting marks), paints marks, writes the PNG atomically over the
   shot, calls `Outgoing` to refresh redaction and shelf dimensions, and
-  copies the outgoing image through the daemon.
+  copies the outgoing image through the daemon. When the daemon quits, the
+  board closes everything else and stays until the last edit is saved or
+  closed; `KillMode=process` in the unit keeps systemd from ending it.
 
 ## Protocol
 
@@ -404,7 +452,8 @@ Newline-delimited JSON over the socket, one request per connection, one
 reply line, except `Subscribe`, which keeps the connection and gets events.
 
 Requests: `Ping`, `Snapshot`, `Subscribe {kind: bar|board}`, `Toggle`,
-`Show`, `Hide`, `Capture {mode, now, delay_ms, answer, session}`,
+`Show`, `Hide`, `Capture {mode, now, delay_ms, answer, session, token, portal}`,
+`Retake {session}`, `Keep {id, on}`, `Tidy {dry_run}`,
 `Text {mode, now, session}`,
 `Pick {mode, modes, prompt, session}`, `Picked {id, selection}`, `Pin {id, session}`,
 `Ask {what, cwd, timeout_ms}`, `Answer {ask, shot}`, `Decline {ask}`,
@@ -412,7 +461,7 @@ Requests: `Ping`, `Snapshot`, `Subscribe {kind: bar|board}`, `Toggle`,
 
 A selection has its mode, rectangle, monitor, window and `marks` (in layout
 coordinates). A reply has `ok` and, as needed, `error`, `snapshot`, `version`, `shot`,
-`selection`, `colour`, `text`, `line`, `source`, `path`, `redacted`, `cancelled`, `stale`.
+`selection`, `colour`, `text`, `line`, `source`, `path`, `redacted`, `withheld`, `tidied`, `cancelled`, `stale`.
 
 Events to the board: `Snapshot`, `Show {anchor}`, `Toggle {anchor}`,
 `Hide`, `Pick {spec}`, `EndPick {id}`, `Pin {path, monitor}`, `Quit`. The bar gets its line only.
@@ -425,12 +474,3 @@ has them. `packaging/examples/config.toml` is every key with its default:
 `[lamp] fresh_minutes`,
 `[share] ask, monitor, remember_secs, restore`, `[edit] command, backend`, `[bar] namespace, show_count`,
 `[drawer] width, max_height, gap`, `[theme] font`, `[[tidy]] app, older_than_days, action, to`.
-
-## After 0.1
-
-Filed as tasks in Waybill project `lineside`:
-
-- Broker server side for `digest_key` / `match_digests` against granted
-  private secrets (Lineside's client and token-shape layer are shipped).
-- Switchyard and Logbook callers for `lineside add` (`yard:` task run pictures
-  and `logbook:` recording frame grabs).

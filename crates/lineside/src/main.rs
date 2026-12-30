@@ -5,12 +5,14 @@ mod capture;
 mod cli;
 #[cfg(target_os = "linux")]
 mod clipboard;
+mod clock;
 mod daemon;
 mod ocr;
 #[cfg(target_os = "linux")]
 mod portal;
 #[cfg(target_os = "linux")]
 mod screencopy;
+mod signals;
 mod tidy;
 
 fn main() {

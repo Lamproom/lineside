@@ -24,7 +24,9 @@ pub fn describe(desk: &Desk, rect: &Rect, mode: &str) -> Shot {
     let main = windows
         .first()
         .filter(|(_, share)| *share >= 0.3)
-        .map(|(w, _)| *w);
+        .map(|(w, _)| *w)
+        // On niri: the window with focus, the best there is to go by.
+        .or_else(|| desk.unplaced_in(rect));
     let monitor = desk.main_monitor(rect);
     let mut shot = Shot {
         mode: mode.into(),
@@ -255,6 +257,31 @@ mod tests {
         // The gap above the windows shows none.
         let s = describe(&d, &Rect::new(0, 0, 400, 40), "region");
         assert_eq!((s.app.as_str(), s.monitor.as_str()), ("", "DP-3"));
+    }
+
+    /// niri gives tiled windows no position, and every shot there was
+    /// `region` with no app (2026-12-27 to 30).
+    #[test]
+    fn a_window_with_focus_but_no_position_names_the_shot() {
+        let mut d = desk();
+        let w = crate::geom::Window {
+            class: "kitty".into(),
+            title: "make test".into(),
+            ..d.windows.iter().find(|w| w.focus == 0).unwrap().clone()
+        };
+        d.windows.clear();
+        let on = d
+            .monitors
+            .iter()
+            .find(|m| m.workspaces.contains(&w.workspace))
+            .unwrap()
+            .rect;
+        let off = d.monitors.iter().find(|m| m.rect != on).unwrap().rect;
+        d.focused = Some(w);
+        let s = describe(&d, &on, "region");
+        assert_eq!((s.app.as_str(), s.title.as_str()), ("kitty", "make test"));
+        assert!(s.windows.is_empty(), "nobody saw it in the frame");
+        assert_eq!(describe(&d, &off, "region").app, "");
     }
 
     #[test]

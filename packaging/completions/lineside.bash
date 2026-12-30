@@ -6,7 +6,7 @@ _lineside_apps() {
 _lineside() {
     local cur=${COMP_WORDS[COMP_CWORD]}
     local prev=${COMP_WORDS[COMP_CWORD-1]}
-    local commands="region retake window monitor colour text pin keep tidy add last ls request pick share-pick portal toggle show hide status bar daemon restart help --version"
+    local commands="region retake window monitor colour text pin keep tidy add last ls request pick share-pick portal toggle show hide status doctor bar daemon restart help --version"
     if [[ $COMP_CWORD -eq 1 ]]; then
         COMPREPLY=($(compgen -W "$commands" -- "$cur"))
         return
@@ -33,7 +33,7 @@ _lineside() {
         pick) COMPREPLY=($(compgen -W "--mode --prompt --json" -- "$cur")) ;;
         share-pick) COMPREPLY=($(compgen -W "--allow-token --wlr" -- "$cur")) ;;
         toggle | show) COMPREPLY=($(compgen -W "--center" -- "$cur")) ;;
-        status) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
+        status|doctor) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
     esac
 }
 

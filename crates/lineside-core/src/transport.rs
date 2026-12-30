@@ -30,6 +30,23 @@ pub fn daemon_alive() -> bool {
     connect().is_ok()
 }
 
+/// Blocks until the other end of `s` is closed. Reads nothing.
+pub fn wait_hung_up(s: &Stream) {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: s.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: polls one descriptor `s` keeps open. A hangup is reported
+    // whatever `events` asks for.
+    while unsafe { libc::poll(&mut fd, 1, -1) } < 0 {
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return;
+        }
+    }
+}
+
 /// Another daemon holds the lock. Not a failure: `lineside daemon` exits
 /// with [`ALREADY_RUNNING`] so a systemd unit does not keep restarting it.
 #[derive(Debug)]

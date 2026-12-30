@@ -8,7 +8,7 @@ use lineside_core::protocol::{Reply, Request, Session, ShareAsk, SubKind};
 use lineside_core::store::{Query, Store};
 use lineside_core::{now_ms, paths, time};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const HELP: &str = "\
@@ -65,12 +65,12 @@ Usage:
                                     xdg-desktop-portal-hyprland (custom_picker_binary);
                                     --wlr: for xdg-desktop-portal-wlr (chooser_cmd),
                                     monitors only, prints the bare output name
-  lineside portal                   the screen cast portal for niri, which D-Bus
-                                    starts when an app shares the screen
+  lineside portal                   the screen cast and screenshot portal for niri,
+                                    which D-Bus starts when an app asks
   lineside toggle [--center]        open or close the drawer from the clicked lamp
   lineside show [--center] | hide   open or close the drawer
   lineside status [--json]          today's count, the shelf and waiting asks
-  lineside doctor [--json]          check config, daemon, shots and tools
+  lineside doctor [--json]          check config, daemon, shots, tools and portals
   lineside bar                      the waybar module (prints JSON lines)
   lineside daemon                   run the daemon in the foreground
   lineside restart                  restart the daemon and the board
@@ -189,6 +189,15 @@ fn send_waiting(req: &Request) -> Result<Option<Reply>> {
     }
 }
 
+/// Says so when a shot was kept but went nowhere: from a key binding, the
+/// clipboard still holding the last copy looks like this shot.
+fn tell_withheld(r: &Reply) {
+    if let Some(why) = &r.withheld {
+        eprintln!("lineside: kept, but not copied or shared: {why}");
+        send_notification("Shot kept, not copied", &format!("{why}."));
+    }
+}
+
 /// A shot for scripts and agents: every field, with the time as RFC 3339.
 pub fn shot_json(s: &Shot) -> serde_json::Value {
     let mut v = serde_json::to_value(s).unwrap_or_default();
@@ -220,10 +229,12 @@ fn shoot(mode: Mode, args: &[String]) -> Result<i32> {
         answer: None,
         session: Session::current(),
         token: None,
+        portal: None,
     };
     let Some(r) = send_waiting(&req)? else {
         return Ok(1);
     };
+    tell_withheld(&r);
     let shot = r.shot.ok_or_else(|| anyhow!("the daemon kept no shot"))?;
     print_shot(&shot, flag(args, "--json"))?;
     Ok(0)
@@ -236,6 +247,7 @@ fn retake(json: bool) -> Result<i32> {
     let Some(r) = send_waiting(&req)? else {
         return Ok(1);
     };
+    tell_withheld(&r);
     let shot = r.shot.ok_or_else(|| anyhow!("the daemon kept no shot"))?;
     print_shot(&shot, json)?;
     Ok(0)
@@ -331,6 +343,7 @@ fn colour(notify: bool) -> Result<i32> {
         answer: None,
         session: Session::current(),
         token: None,
+        portal: None,
     };
     let Some(r) = send_waiting(&req)? else {
         return Ok(1);
@@ -415,13 +428,25 @@ fn send_notification(summary: &str, body: &str) {
             .build()
             .await?;
         let actions: &[&str] = &[];
-        let hints: HashMap<&str, zbus::Variant<'_>> = HashMap::new();
+        let hints = HashMap::from([(
+            "desktop-entry",
+            zbus::Variant::from("io.github.nathanielinman.Lineside"),
+        )]);
         conn.call_method(
             Some("org.freedesktop.Notifications"),
             "/org/freedesktop/Notifications",
             Some("org.freedesktop.Notifications"),
             "Notify",
-            &("Lineside", 0u32, "", summary, body, actions, hints, 4000i32),
+            &(
+                "Lineside",
+                0u32,
+                "lamproom-lineside",
+                summary,
+                body,
+                actions,
+                hints,
+                -1i32,
+            ),
         )
         .await
     });
@@ -443,6 +468,9 @@ fn copy_text(text: &str) {
 fn open_store() -> Result<Option<Store>> {
     Store::open_read(&paths::db_file())
 }
+
+/// The daemon reads a shot (20 s at most) before it gives out a copy.
+const OUTGOING_WAIT: Duration = Duration::from_secs(30);
 
 /// `lineside last [N]`: returns the outgoing (redacted when needed) path
 /// unless `--original` is passed.
@@ -474,7 +502,7 @@ fn last(args: &[String]) -> Result<i32> {
                 base_size: None,
                 base_mtime: None,
             },
-            Duration::from_secs(15),
+            OUTGOING_WAIT,
         ) {
             Ok(r) => {
                 if let Some(e) = r.error {
@@ -523,7 +551,7 @@ fn last(args: &[String]) -> Result<i32> {
                                 base_size: None,
                                 base_mtime: None,
                             },
-                            Duration::from_secs(15),
+                            OUTGOING_WAIT,
                         )?;
                         if let Some(e) = r.error {
                             return Err(anyhow!(e));
@@ -977,6 +1005,9 @@ fn doctor(json: bool) -> Result<i32> {
             "external editor requested, but none is configured or installed".into(),
         )
     });
+    if crate::capture::on_niri() {
+        checks.push(portal_routes());
+    }
     match send(&Request::Snapshot) {
         Ok(r) => {
             let s = r.snapshot.unwrap_or_default();
@@ -1034,6 +1065,83 @@ fn doctor(json: bool) -> Result<i32> {
         }
     }
     Ok(if ok { 0 } else { 1 })
+}
+
+/// The portals Lineside answers on niri.
+const PORTALS: [&str; 2] = ["ScreenCast", "Screenshot"];
+
+/// Whether xdg-desktop-portal is told to send Lineside its two portals.
+fn portal_routes() -> (&'static str, &'static str, String) {
+    let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let mut names: Vec<String> = desktops
+        .split(':')
+        .filter(|d| !d.is_empty())
+        .map(|d| format!("{}-portals.conf", d.to_ascii_lowercase()))
+        .collect();
+    names.push("portals.conf".into());
+    let list = |var: &str, or: &str| {
+        let v = std::env::var(var).unwrap_or_default();
+        let v = if v.is_empty() { or.to_string() } else { v };
+        v.split(':').map(PathBuf::from).collect::<Vec<_>>()
+    };
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut dirs = list("XDG_CONFIG_HOME", &format!("{home}/.config"));
+    dirs.extend(list("XDG_CONFIG_DIRS", "/etc/xdg"));
+    dirs.push("/etc".into());
+    dirs.extend(list("XDG_DATA_HOME", &format!("{home}/.local/share")));
+    dirs.extend(list("XDG_DATA_DIRS", "/usr/local/share:/usr/share"));
+    // The first file found is the only one read.
+    let found = dirs.iter().find_map(|d| {
+        names.iter().find_map(|n| {
+            let f = d.join("xdg-desktop-portal").join(n);
+            std::fs::read_to_string(&f).ok().map(|text| (f, text))
+        })
+    });
+    let Some((file, text)) = found else {
+        return (
+            "portal",
+            "info",
+            "no portals.conf, so apps' screen shares and screenshots do not come to Lineside"
+                .into(),
+        );
+    };
+    let missing = unrouted(&text);
+    let file = paths::tilde(&file);
+    if missing.is_empty() {
+        (
+            "portal",
+            "ok",
+            format!("{} in {file}", PORTALS.join(" and ")),
+        )
+    } else {
+        let lines: Vec<String> = missing
+            .iter()
+            .map(|p| format!("org.freedesktop.impl.portal.{p}=lineside;"))
+            .collect();
+        (
+            "portal",
+            "info",
+            format!("{file} sends these elsewhere; add {}", lines.join(" and ")),
+        )
+    }
+}
+
+/// The portals of Lineside's that a portals.conf gives to something else.
+fn unrouted(conf: &str) -> Vec<&'static str> {
+    let value = |key: &str| {
+        conf.lines().rev().find_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            (k.trim() == key).then(|| v.trim().to_string())
+        })
+    };
+    PORTALS
+        .into_iter()
+        .filter(|p| {
+            value(&format!("org.freedesktop.impl.portal.{p}"))
+                .or_else(|| value("default"))
+                .is_none_or(|v| v.split(';').next().map(str::trim) != Some("lineside"))
+        })
+        .collect()
 }
 
 /// Asks the daemon to quit and waits until it is gone.
@@ -1247,11 +1355,18 @@ mod tests {
     /// Every command and flag is in the man page and the completions.
     #[test]
     fn documented() {
+        // Every command in the help, so a new one cannot be left out.
+        let commands = HELP.lines().filter_map(|l| {
+            l.strip_prefix("  lineside ")?
+                .split_whitespace()
+                .next()
+                .filter(|w| !w.starts_with('-'))
+        });
         let man = include_str!("../../../packaging/man/lineside.1");
         let bash = include_str!("../../../packaging/completions/lineside.bash");
         let zsh = include_str!("../../../packaging/completions/_lineside");
         let fish = include_str!("../../../packaging/completions/lineside.fish");
-        for word in [
+        for word in commands.chain([
             "region",
             "window",
             "monitor",
@@ -1295,7 +1410,7 @@ mod tests {
             "portal",
             "--center",
             "--prompt",
-        ] {
+        ]) {
             assert!(HELP.contains(word), "help lacks {word}");
             for (name, text) in [("man", man), ("bash", bash), ("zsh", zsh), ("fish", fish)] {
                 // roff writes a hyphen as \-.

@@ -1,7 +1,7 @@
 //! The daemon: the socket the bar, the drawer, the CLI and agents use, the
 //! shelf index, and the one pick at a time.
 //!
-//! - A shot: read the desk from Hyprland, freeze it with grim, hand the
+//! - A shot: read the desk from the compositor, freeze it, hand the
 //!   frame to the board's picker, crop what comes back, draw the marks on
 //!   it, write the PNG, put
 //!   it on the shelf, move the `current.png` links, answer the agent that
@@ -41,6 +41,8 @@ use std::time::{Duration, Instant};
 enum AskEnd {
     Shot(Box<Shot>),
     Declined,
+    /// The agent that asked is gone.
+    HungUp,
 }
 
 struct Waiting {
@@ -78,6 +80,8 @@ pub struct State {
     last_region: Option<LastRegion>,
     last_sync: Option<Instant>,
     syncing: bool,
+    /// The keys that take a region, for the tooltip and the drawer.
+    region_keys: Option<String>,
 }
 
 /// How a capture chooses what it takes.
@@ -102,7 +106,7 @@ pub struct Daemon {
     /// Lock order: `clipboard_lock -> state` (never held with `publish_lock`).
     clipboard_lock: Mutex<()>,
     /// Wakes the clock thread when the lamp's next change moves.
-    cv: Condvar,
+    clock: crate::clock::Clock,
     /// Wakes the text reader: a new shot, or shots that joined the shelf.
     reader: Condvar,
     /// Starts `lineside-board`; off in tests (`LINESIDE_NO_BOARD=1`).
@@ -305,6 +309,7 @@ fn snapshot(st: &State) -> Snapshot {
         asks: st.asks.iter().map(|w| w.ask.clone()).collect(),
         picking: st.pick.is_some(),
         now,
+        region_keys: st.region_keys.clone(),
     }
 }
 
@@ -324,7 +329,7 @@ fn refresh(d: &Shared, st: &mut State) {
             snapshot: Box::new(snap),
         }),
     );
-    d.cv.notify_all();
+    d.clock.changed();
 }
 
 /// Starts `lineside-board`, preferring the one installed next to
@@ -613,6 +618,14 @@ fn relink_shim_if_linked(d: &Shared, shot_id: u64, out: &Outgoing) {
     }
 }
 
+/// Signal Box is there and did not say whether the words are its secrets.
+/// Nothing is recorded, so the next try asks it again.
+fn unchecked(d: &Shared, id: u64, e: anyhow::Error) -> Outgoing {
+    let refused = Outgoing::Refused(e);
+    relink_shim_if_linked(d, id, &refused);
+    refused
+}
+
 /// Computes and caches the outgoing path for `shot`: the redacted copy when
 /// token shapes or broker digests match, otherwise the original shot path.
 /// Serialized per shot and fail-closed when secrets cannot be painted or an
@@ -627,13 +640,13 @@ fn prepare_outgoing(
     base_size: Option<(u32, u32)>,
     base_mtime: Option<u64>,
 ) -> Result<Outgoing> {
+    let redact_on = d.lock().cfg.shots.redact;
     let shot_mutex = d.shot_lock(shot.id);
     let _guard = shot_mutex.lock().unwrap_or_else(|e| e.into_inner());
     let fresh_shot = d.lock().store.get(shot.id).ok().flatten();
     let shot = fresh_shot.as_ref().unwrap_or(shot);
     let old_size = (shot.width, shot.height);
     let orig = shot.path_buf();
-    let redact_on = d.lock().cfg.shots.redact;
     let cur_mtime = paths::file_mtime_ms(&orig);
     let scan = d.lock().store.scan_state(shot.id)?;
     let (cached_words, cached_mtime, existing) = match scan {
@@ -698,10 +711,11 @@ fn prepare_outgoing(
                 refresh(d, &mut st);
             }
         }
-        let fresh = redact::merge_boxes(
-            &redact::shape_matches(&words),
-            &crate::broker::match_words(&words),
-        );
+        let granted = match crate::broker::match_words(&words) {
+            Ok(b) => b,
+            Err(e) => return Ok(unchecked(d, shot.id, e)),
+        };
+        let fresh = redact::merge_boxes(&redact::shape_matches(&words), &granted);
         let boxes = redact::merge_boxes(&existing, &fresh);
         let grew = boxes != existing;
         if boxes.is_empty() {
@@ -857,10 +871,11 @@ fn prepare_outgoing(
         relink_shim_if_linked(d, shot.id, &refused);
         return Ok(refused);
     }
-    let fresh = redact::merge_boxes(
-        &redact::shape_matches(&words),
-        &crate::broker::match_words(&words),
-    );
+    let granted = match crate::broker::match_words(&words) {
+        Ok(b) => b,
+        Err(e) => return Ok(unchecked(d, shot.id, e)),
+    };
+    let fresh = redact::merge_boxes(&redact::shape_matches(&words), &granted);
     let boxes = if !force_rescan && cached_mtime == cur_mtime && cur_mtime > 0 {
         redact::merge_boxes(&existing, &fresh)
     } else {
@@ -975,6 +990,7 @@ fn capture(
     session: Option<Session>,
     read: bool,
     token: Option<String>,
+    portal: Option<String>,
 ) -> Result<Reply> {
     let _busy = Busy::claim(d)?;
     let last = d.lock().last_region.clone();
@@ -993,6 +1009,14 @@ fn capture(
         broadcast(&mut st.boards, &event_line(&Event::Hide));
         let prompt = if read {
             Some("Text: drag over the words to copy them".into())
+        } else if let Some(app) = &portal {
+            Some(match app.as_str() {
+                "app" => "An app wants a screenshot".into(),
+                app => format!(
+                    "{} wants a screenshot",
+                    lineside_core::model::short_app(app)
+                ),
+            })
         } else if mode == Mode::Colour {
             None
         } else {
@@ -1015,7 +1039,7 @@ fn capture(
     // shows the colours that are read. It comes back when this ends.
     let _true_colours = (mode == Mode::Colour).then(capture::TrueColours::ask);
     // Clean capture: other apps' popups and titles leave the frame while we
-    // read the desk from Hyprland.
+    // read the desk.
     let desk = if hide.is_empty() {
         capture::read_desk()?
     } else {
@@ -1027,6 +1051,11 @@ fn capture(
             .join()
             .map_err(|_| anyhow!("reading desk panicked"))??
     };
+    // A window pick needs to know where a window is.
+    let placed = !desk.windows.is_empty() || desk.focused.is_none();
+    if mode == Mode::Window && !placed && how != How::Retake {
+        return Err(anyhow!(capture::NO_PLACE));
+    }
     let frame_file = paths::frame_path();
     paths::private_dir(&paths::runtime_dir())?;
     let frame_guard = TempFile(frame_file.clone());
@@ -1052,8 +1081,10 @@ fn capture(
     } else {
         let modes = if mode == Mode::Colour {
             vec![Mode::Colour]
-        } else {
+        } else if placed {
             vec![Mode::Region, Mode::Window, Mode::Monitor]
+        } else {
+            vec![Mode::Region, Mode::Monitor]
         };
         pick(
             d,
@@ -1086,7 +1117,7 @@ fn capture(
     drop(_busy);
     if read {
         return Ok(Reply {
-            text: Some(crate::ocr::read(img, false)?),
+            text: Some(crate::ocr::read(img)?),
             ..Reply::ok()
         });
     }
@@ -1098,9 +1129,23 @@ fn capture(
     let ink = lineside_core::colour::parse(&pen).unwrap_or(lineside_core::mark::INK);
     lineside_core::mark::paint(&mut img, &marks, ink, scale);
     let pair = (how == How::Retake).then(|| last.map(|l| l.shot)).flatten();
-    let shot = keep(d, &desk, &sel, &img, marks, answer, pair)?;
+    let (shot, withheld) = keep(
+        d,
+        &desk,
+        &sel,
+        &img,
+        marks,
+        For {
+            answer,
+            pair,
+            portal,
+            #[cfg(target_os = "linux")]
+            clipboard_then: d.clipboard.others(),
+        },
+    )?;
     Ok(Reply {
         shot: Some(Box::new(shot)),
+        withheld,
         ..Reply::ok()
     })
 }
@@ -1109,9 +1154,12 @@ fn capture(
 fn at_once(desk: &Desk, mode: Mode) -> Result<Selection> {
     match mode {
         Mode::Window => {
-            let w = desk
-                .active_window()
-                .ok_or_else(|| anyhow!("no window has focus"))?;
+            let w = desk.active_window().ok_or_else(|| {
+                anyhow!(match desk.focused {
+                    Some(_) => capture::NO_PLACE,
+                    None => "no window has focus",
+                })
+            })?;
             let rect = desk.visible(&w.rect);
             Ok(Selection {
                 mode,
@@ -1143,18 +1191,34 @@ fn at_once(desk: &Desk, mode: Mode) -> Result<Selection> {
     }
 }
 
+/// What a shot was taken for, apart from the shelf.
+struct For {
+    answer: Option<u64>,
+    /// The shot a retake repeats.
+    pair: Option<u64>,
+    /// The app that took it through the Screenshot portal. It gets the shot
+    /// and nobody else does: no ask, no clipboard, no links, no retake.
+    portal: Option<String>,
+    /// [`Clipboard::others`](crate::clipboard::Clipboard::others) once the
+    /// shot was picked: a copy made since then is newer than the shot.
+    #[cfg(target_os = "linux")]
+    clipboard_then: u64,
+}
+
 /// Writes a shot, puts it on the shelf and tells everyone who cares.
+/// Returns why it went no further than the shelf, when it did not.
 fn keep(
     d: &Shared,
     desk: &Desk,
     sel: &Selection,
     img: &frame::Image,
     marks: Vec<Mark>,
-    answer: Option<u64>,
-    pair: Option<u64>,
-) -> Result<Shot> {
+    to: For,
+) -> Result<(Shot, Option<String>)> {
     let mut shot = meta::describe(desk, &sel.rect, sel.mode.as_str());
-    shot.pair = pair;
+    shot.pair = to.pair;
+    shot.from = to.portal.as_ref().map(|app| format!("portal:{app}"));
+    let own = to.portal.is_none();
     if let Some(w) = &sel.window {
         shot.app = w.class.clone();
         shot.title = w.title.clone();
@@ -1168,8 +1232,8 @@ fn keep(
         let st = d.lock();
         (
             st.cfg.shots.path(),
-            st.cfg.shim.enabled.then(|| st.cfg.shim.path()),
-            st.cfg.shots.clipboard,
+            (own && st.cfg.shim.enabled).then(|| st.cfg.shim.path()),
+            own && st.cfg.shots.clipboard,
             st.cfg.lamp.fresh_minutes,
         )
     };
@@ -1179,7 +1243,7 @@ fn keep(
     let (prev_shot, target_ask, redact_on) = {
         let mut st = d.lock();
         shot.id = st.store.insert(&shot)?;
-        if sel.mode == Mode::Region {
+        if own && sel.mode == Mode::Region {
             let last = LastRegion {
                 rect: sel.rect,
                 monitor: sel.monitor.clone(),
@@ -1191,7 +1255,10 @@ fn keep(
             st.last_region = Some(last);
         }
         let prev_shot = st.store.previous_capture(shot.id).ok().flatten();
-        let target_ask = answer.or_else(|| st.asks.first().map(|w| w.ask.id));
+        let target_ask = to
+            .answer
+            .or_else(|| st.asks.first().map(|w| w.ask.id))
+            .filter(|_| own);
         let redact_on = st.cfg.shots.redact;
         st.fresh_until = if fresh > 0 {
             shot.at + fresh as u64 * 60_000
@@ -1201,6 +1268,11 @@ fn keep(
         refresh(d, &mut st);
         (prev_shot, target_ask, redact_on)
     };
+    // Before the scan, so the drawer has the picture while it runs.
+    let thumb = frame::thumbnail(img, frame::THUMB.0, frame::THUMB.1);
+    if let Err(e) = frame::save_cached_png(&thumb, &frame::thumb_path(shot.id)) {
+        eprintln!("lineside: thumbnail: {e:#}");
+    }
     let mut scanned = false;
     let outgoing = if redact_on && (clipboard || target_ask.is_some() || shim.is_some()) {
         scanned = true;
@@ -1217,7 +1289,10 @@ fn keep(
         Outgoing::Clean(path.clone())
     };
     let had_prev = prev_shot.is_some();
-    let prev_outgoing = if shim.is_some() {
+    let prev_outgoing = if shim.is_some() && !redact_on {
+        // Nothing to check it for, and the background reader may be at it.
+        prev_shot.map(|p| p.path_buf()).filter(|p| p.exists())
+    } else if shim.is_some() {
         prev_shot.and_then(
             |p| match prepare_outgoing(d, &p, None, false, None, None, None) {
                 Ok(Outgoing::Clean(path)) | Ok(Outgoing::Redacted { path, .. }) => Some(path),
@@ -1234,6 +1309,7 @@ fn keep(
     } else {
         None
     };
+    let mut withheld = None;
     match &outgoing {
         Outgoing::Clean(out_path) | Outgoing::Redacted { path: out_path, .. } => {
             if let Some(ask_id) = target_ask {
@@ -1249,11 +1325,8 @@ fn keep(
                 "lineside: redact #{}: {e:#}; withholding outgoing copy",
                 shot.id
             );
+            withheld = Some(format!("{e:#}"));
         }
-    }
-    let thumb = frame::thumbnail(img, frame::THUMB.0, frame::THUMB.1);
-    if let Err(e) = frame::save_cached_png(&thumb, &frame::thumb_path(shot.id)) {
-        eprintln!("lineside: thumbnail: {e:#}");
     }
     if shim.is_some() || clipboard {
         let copy_path = {
@@ -1325,6 +1398,9 @@ fn keep(
                 .ok()
                 .flatten()
                 .is_some_and(|l| l.id == shot.id);
+            // Something copied while the shot was read is what you want pasted.
+            #[cfg(target_os = "linux")]
+            let still_latest = still_latest && d.clipboard.others() == to.clipboard_then;
             if still_latest && let Err(e) = copy_image(d, &out_path) {
                 eprintln!("lineside: clipboard: {e:#}");
             }
@@ -1336,7 +1412,7 @@ fn keep(
     if !scanned {
         d.reader.notify_all();
     }
-    Ok(shot)
+    Ok((shot, withheld))
 }
 
 /// A selection on the live screen, for Logbook and the share portal.
@@ -1397,7 +1473,7 @@ fn share_answer(d: &Shared, ask: ShareAsk) -> Result<Reply> {
     } else if !cfg.ask {
         Desk {
             monitors: capture::read_monitors()?,
-            windows: vec![],
+            ..Default::default()
         }
     } else {
         Desk::default()
@@ -1458,8 +1534,17 @@ fn end_share(d: &Shared, token: String) {
     st.ended_shares.push_back(token);
 }
 
-fn ask(d: &Shared, what: String, cwd: String, timeout: Duration) -> Reply {
+fn ask(d: &Shared, what: String, cwd: String, timeout: Duration, from: &Stream) -> Reply {
     let (tx, rx) = mpsc::channel();
+    // An agent that is killed while it waits must not keep the lamp amber,
+    // or take the next shot.
+    if let Ok(from) = from.try_clone() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            lineside_core::transport::wait_hung_up(&from);
+            let _ = tx.send(AskEnd::HungUp);
+        });
+    }
     let id = {
         let mut st = d.lock();
         st.next_id += 1;
@@ -1488,14 +1573,18 @@ fn ask(d: &Shared, what: String, cwd: String, timeout: Duration) -> Reply {
             ..Reply::ok()
         },
         Ok(AskEnd::Declined) => Reply::cancelled("declined"),
+        Ok(AskEnd::HungUp) => Reply::cancelled("the agent is gone"),
         Err(_) => Reply::cancelled("nobody answered in time"),
     }
 }
 
-fn retire(st: &mut State) -> ! {
+fn retire(d: &Shared) -> ! {
+    let mut st = d.lock();
     // Exiting drops nothing, and a colour may be being picked.
     capture::TrueColours::done();
     broadcast(&mut st.boards, &event_line(&Event::Quit));
+    #[cfg(target_os = "linux")]
+    d.clipboard.leave(&paths::clipboard_dir());
     std::thread::sleep(Duration::from_millis(200));
     std::process::exit(0);
 }
@@ -1622,7 +1711,7 @@ fn handle(d: Shared, stream: Stream) {
                     &mut writer,
                     &serde_json::to_string(&Reply::ok()).unwrap_or_default(),
                 );
-                retire(&mut d.lock());
+                retire(&d);
             }
             Request::Snapshot => Reply {
                 snapshot: Some(Box::new(snapshot(&d.lock()))),
@@ -1666,6 +1755,7 @@ fn handle(d: Shared, stream: Stream) {
                 session,
                 false,
                 None,
+                None,
             )),
             Request::Pin { id, session } => reply_of(pin(&d, id, session)),
             Request::Keep { id, on } => {
@@ -1690,6 +1780,7 @@ fn handle(d: Shared, stream: Stream) {
                 answer,
                 session,
                 token,
+                portal,
             } => reply_of(capture(
                 &d,
                 mode,
@@ -1699,6 +1790,7 @@ fn handle(d: Shared, stream: Stream) {
                 session,
                 false,
                 token,
+                portal,
             )),
             Request::Text { mode, now, session } => reply_of(capture(
                 &d,
@@ -1708,6 +1800,7 @@ fn handle(d: Shared, stream: Stream) {
                 None,
                 session,
                 true,
+                None,
                 None,
             )),
             Request::Pick {
@@ -1746,6 +1839,7 @@ fn handle(d: Shared, stream: Stream) {
                 what,
                 cwd,
                 Duration::from_millis(timeout_ms.clamp(1_000, 24 * 3_600_000)),
+                &writer,
             ),
             Request::Answer { ask, shot } => {
                 let found = d.lock().store.get(shot);
@@ -1873,7 +1967,7 @@ fn pin(d: &Shared, id: Option<u64>, session: Option<Session>) -> Result<Reply> {
     let monitor = capture::read_monitors().ok().and_then(|monitors| {
         Desk {
             monitors,
-            windows: vec![],
+            ..Default::default()
         }
         .focused_monitor()
         .map(|m| m.name.clone())
@@ -1934,7 +2028,6 @@ fn tidy(d: &Shared, dry_run: bool) -> Result<Vec<Tidied>> {
                 if let Err(e) = d.lock().store.remove(t.id) {
                     eprintln!("lineside: tidy: {e:#}");
                 }
-                paths::remove_redacted(t.id, None);
                 done.push(Tidied {
                     to: dest.map(|p| p.display().to_string()).or(t.to.clone()),
                     ..t
@@ -1944,8 +2037,22 @@ fn tidy(d: &Shared, dry_run: bool) -> Result<Vec<Tidied>> {
         }
     }
     let mut st = d.lock();
+    prune(&st.store);
     refresh(d, &mut st);
     Ok(done)
+}
+
+/// Takes the cached pictures of shots that left the shelf with them.
+fn prune(store: &Store) {
+    match store.paths() {
+        Ok(rows) => {
+            let known: std::collections::HashSet<u64> =
+                rows.into_iter().map(|(id, _)| id).collect();
+            let upto = store.last_id().unwrap_or(0);
+            paths::prune_caches(&known, upto);
+        }
+        Err(e) => eprintln!("lineside: caches: {e:#}"),
+    }
 }
 
 /// Runs the tidy rules ten minutes after the start and then once a day.
@@ -1974,6 +2081,7 @@ fn open(d: &Shared, ev: Event, session: Option<Session>) {
             st.session = session;
         }
         st.fresh_until = 0;
+        st.region_keys = capture::region_keys();
         let closing = matches!(ev, Event::Toggle { .. }) && st.drawer_open;
         to_board(d, &mut st, ev);
         refresh(d, &mut st);
@@ -2000,8 +2108,8 @@ fn open(d: &Shared, ev: Event, session: Option<Session>) {
                 if let Ok((added, gone)) = st.store.apply_sync(&plan)
                     && added + gone > 0
                 {
-                    for id in plan.gone() {
-                        paths::remove_redacted(*id, None);
+                    if gone > 0 {
+                        prune(&st.store);
                     }
                     refresh(&d, &mut st);
                 }
@@ -2023,12 +2131,10 @@ fn clock(d: Shared) {
         if st.fresh_until > now {
             next = next.min(st.fresh_until);
         }
-        let wait = Duration::from_millis(next.saturating_sub(now).max(50) + 20);
-        let (g, timeout) =
-            d.cv.wait_timeout(st, wait)
-                .unwrap_or_else(|e| e.into_inner());
-        st = g;
-        if timeout.timed_out() {
+        drop(st);
+        let due = d.clock.wait_until(next + 20);
+        st = d.lock();
+        if due {
             refresh(&d, &mut st);
         }
     }
@@ -2128,9 +2234,11 @@ fn read_texts(d: Shared) {
                     continue;
                 }
                 let fresh = if redact_on {
+                    // A Signal Box that does not answer is asked again, with
+                    // these words, before the shot goes anywhere.
                     redact::merge_boxes(
                         &redact::shape_matches(&words),
-                        &crate::broker::match_words(&words),
+                        &crate::broker::match_words(&words).unwrap_or_default(),
                     )
                 } else {
                     vec![]
@@ -2226,6 +2334,7 @@ pub fn run() -> Result<i32> {
         Ok(_) => {}
         Err(e) => eprintln!("lineside: reading {}: {e:#}", dir.display()),
     }
+    prune(&store);
     let board = std::env::var_os("LINESIDE_NO_BOARD").is_none_or(|v| v.is_empty() || v == "0");
     let d: Shared = Arc::new(Daemon {
         state: Mutex::new(State {
@@ -2250,16 +2359,21 @@ pub fn run() -> Result<i32> {
             last_region: load_last_region(),
             last_sync: Some(Instant::now()),
             syncing: false,
+            region_keys: capture::region_keys(),
         }),
         scan_locks: Mutex::new(HashMap::new()),
         publish_lock: Mutex::new(()),
         clipboard_lock: Mutex::new(()),
-        cv: Condvar::new(),
+        clock: crate::clock::Clock::new()?,
         reader: Condvar::new(),
         board,
         #[cfg(target_os = "linux")]
-        clipboard: crate::clipboard::Clipboard::start(),
+        clipboard: crate::clipboard::Clipboard::start(paths::clipboard_dir()),
     });
+    {
+        let d = d.clone();
+        crate::signals::when_told_to_quit(move || retire(&d))?;
+    }
     let listener = Listener::bind_locked(lock)?;
     eprintln!(
         "lineside: {} keeps {} (index {})",
@@ -2279,8 +2393,10 @@ pub fn run() -> Result<i32> {
         let d = d.clone();
         std::thread::spawn(move || tidy_daily(d));
     }
-    // The picker needs the board; start it now inside a Wayland session,
-    // so the first Super+P does not wait for GTK.
+    // The picker needs the board; start it now inside a Wayland session, so
+    // the first pick does not wait for GTK. A board left idle for ten
+    // minutes gives its memory back, and the next pick starts one (about
+    // 0.3 s, on a screen already frozen).
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         let mut st = d.lock();
         start_board(&d, &mut st);

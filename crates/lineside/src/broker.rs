@@ -2,9 +2,11 @@
 //! secret-matching socket. Speaks broker's `v1` `digest_key` / `match_digests`
 //! protocol (`key_id`, `fold == "v1"`, `live`, batched at 4096 digests, single
 //! retry on `stale_key`). Never logs keys, digests or secret names, and falls
-//! back silently to no matches when broker is absent, stopped, too old, or
-//! slow.
+//! back silently to no matches when broker is absent, stopped, too old or
+//! has nothing granted. One that says it is live and then does not answer
+//! is an error: the shot may show a secret nobody checked for.
 
+use anyhow::{Result, bail};
 use lineside_core::ocr::Word;
 use lineside_core::paths;
 use lineside_core::redact::{self, RedactBox};
@@ -15,7 +17,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-const TIMEOUT: Duration = Duration::from_millis(150);
+const TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_REPLY: u64 = 4 * 1024 * 1024;
 const FOLD_VERSION: &str = "v1";
 
@@ -98,19 +100,18 @@ fn fetch_key(sock: &Path) -> Option<MatchKey> {
 }
 
 /// Matches `words` against broker's granted private secrets via `sock`.
-pub fn match_words_on(sock: &Path, words: &[Word]) -> Vec<RedactBox> {
+pub fn match_words_on(sock: &Path, words: &[Word]) -> Result<Vec<RedactBox>> {
     if words.is_empty() || !sock.exists() {
-        return vec![];
+        return Ok(vec![]);
     }
-    let mut mk = match fetch_key(sock) {
-        Some(k) => k,
-        None => return vec![],
+    let Some(mut mk) = fetch_key(sock) else {
+        return Ok(vec![]);
     };
     let mut retried = false;
     loop {
         let (digests, word_map) = redact::broker_digests(words, &mk.key, mk.min_len);
         if digests.is_empty() {
-            return vec![];
+            return Ok(vec![]);
         }
         let mut boxes = BTreeSet::new();
         let mut stale = false;
@@ -153,7 +154,8 @@ pub fn match_words_on(sock: &Path, words: &[Word]) -> Vec<RedactBox> {
                     stale = true;
                     break;
                 }
-                CallResult::Err(_) | CallResult::Io => return boxes.into_iter().collect(),
+                CallResult::Err(e) => bail!("Signal Box could not match its secrets: {e}"),
+                CallResult::Io => bail!("Signal Box stopped answering"),
             }
             offset += chunk.len();
         }
@@ -161,16 +163,17 @@ pub fn match_words_on(sock: &Path, words: &[Word]) -> Vec<RedactBox> {
             retried = true;
             mk = match fetch_key(sock) {
                 Some(k) => k,
-                None => return boxes.into_iter().collect(),
+                // Its last grant ended in between: nothing left to match.
+                None => return Ok(vec![]),
             };
             continue;
         }
-        return boxes.into_iter().collect();
+        return Ok(boxes.into_iter().collect());
     }
 }
 
 /// Matches `words` against the configured broker grant-agent socket.
-pub fn match_words(words: &[Word]) -> Vec<RedactBox> {
+pub fn match_words(words: &[Word]) -> Result<Vec<RedactBox>> {
     match_words_on(&paths::broker_socket(), words)
 }
 
@@ -295,7 +298,7 @@ mod tests {
             "v1",
             false,
         );
-        assert_eq!(match_words_on(&ok_sock, &words), want_box);
+        assert_eq!(match_words_on(&ok_sock, &words).unwrap(), want_box);
 
         // Single retry when broker rotates its key and answers stale_key.
         let stale_sock = dir.join("stale.sock");
@@ -308,7 +311,7 @@ mod tests {
             "v1",
             true,
         );
-        assert_eq!(match_words_on(&stale_sock, &words), want_box);
+        assert_eq!(match_words_on(&stale_sock, &words).unwrap(), want_box);
 
         // live: false short-circuits without sending digests.
         let empty_sock = dir.join("empty.sock");
@@ -321,7 +324,7 @@ mod tests {
             "v1",
             false,
         );
-        assert!(match_words_on(&empty_sock, &words).is_empty());
+        assert!(match_words_on(&empty_sock, &words).unwrap().is_empty());
 
         // Unknown fold version is ignored safely.
         let fold_sock = dir.join("fold.sock");
@@ -334,7 +337,7 @@ mod tests {
             "v2",
             false,
         );
-        assert!(match_words_on(&fold_sock, &words).is_empty());
+        assert!(match_words_on(&fold_sock, &words).unwrap().is_empty());
 
         // Older broker without digest_key op returns no matches silently.
         let old_sock = dir.join("old.sock");
@@ -347,12 +350,16 @@ mod tests {
             "v1",
             false,
         );
-        assert!(match_words_on(&old_sock, &words).is_empty());
+        assert!(match_words_on(&old_sock, &words).unwrap().is_empty());
 
         // Missing socket returns no matches immediately.
-        assert!(match_words_on(&dir.join("missing.sock"), &words).is_empty());
+        assert!(
+            match_words_on(&dir.join("missing.sock"), &words)
+                .unwrap()
+                .is_empty()
+        );
 
-        // A failure on a later batch keeps boxes already matched in earlier batches.
+        // Live, then failing on a later batch: an error, never "no secrets".
         let partial_sock = dir.join("partial.sock");
         let listener = UnixListener::bind(&partial_sock).unwrap();
         let key = vec![0x42_u8; 32];
@@ -416,7 +423,7 @@ mod tests {
                 line: 1,
             });
         }
-        assert_eq!(match_words_on(&partial_sock, &many_words), want_box);
+        assert!(match_words_on(&partial_sock, &many_words).is_err());
         let ops: Vec<String> = (0..3)
             .map_while(|_| asked.recv_timeout(std::time::Duration::from_secs(5)).ok())
             .collect();

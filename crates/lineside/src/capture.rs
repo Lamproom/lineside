@@ -1,10 +1,11 @@
-//! The outside world a shot needs: the desk from Hyprland, the frame from
+//! The outside world a shot needs: the desk from the compositor, the frame from
 //! `zwlr-screencopy-v1` (or `grim` fallback), the clipboard fallback
 //! (`wl-copy`), and the `current.png` links.
 
 use anyhow::{Context, Result, anyhow, bail};
 use lineside_core::config::CaptureBackend;
 use lineside_core::geom::{self, Desk};
+use lineside_core::paths;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,52 @@ pub const HIDE_WAIT: Duration = Duration::from_millis(150);
 /// the hidden state.
 pub const HIDE_SETTLE: Duration = Duration::from_millis(100);
 
+/// Why a window cannot be picked or cut out.
+pub const NO_PLACE: &str =
+    "niri does not say where a tiled window is; take a region or the monitor instead";
+
+/// The keys the compositor takes a region with, when it says.
+pub fn region_keys() -> Option<String> {
+    use lineside_core::keys;
+    if std::env::var_os("LINESIDE_DESK").is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    if on_niri() {
+        let file = std::env::var_os("NIRI_CONFIG").map_or_else(
+            || {
+                paths::config_dir()
+                    .parent()
+                    .map(|d| d.join("niri/config.kdl"))
+            },
+            |f| Some(PathBuf::from(f)),
+        )?;
+        return keys::niri_region(&std::fs::read_to_string(file).ok()?);
+    }
+    bar_anchor::binds().ok()?.into_iter().find_map(|b| {
+        let run = b.lua_dispatch.as_deref().unwrap_or(&b.arg);
+        let words: Vec<&str> = run
+            .split(|c: char| c.is_whitespace() || "()[]\"'".contains(c))
+            .filter(|w| !w.is_empty() && *w != "hl.dsp.exec_cmd")
+            .collect();
+        if !keys::takes_region(&words) {
+            return None;
+        }
+        let held = [(64, "Super"), (4, "Ctrl"), (8, "Alt"), (1, "Shift")];
+        let mut parts: Vec<&str> = held
+            .iter()
+            .filter(|(m, _)| b.modmask & m != 0)
+            .map(|(_, n)| *n)
+            .collect();
+        parts.push(&b.key);
+        Some(parts.join("+"))
+    })
+}
+
+/// Whether niri is the compositor.
+pub fn on_niri() -> bool {
+    bar_anchor::compositor_kind() == Some(bar_anchor::Compositor::Niri)
+}
+
 /// The monitors and the windows they show. `LINESIDE_DESK` names a JSON
 /// file with `monitors` and `clients` (what `hyprctl -j` prints), for tests
 /// and for overrides.
@@ -33,7 +80,12 @@ pub fn read_desk() -> Result<Desk> {
             bail!("compositor lists no monitors");
         }
         let windows = geom::parse_windows(&v["clients"].to_string(), &monitors);
-        return Ok(Desk { monitors, windows });
+        let focused = geom::parse_unplaced(&v["clients"].to_string());
+        return Ok(Desk {
+            monitors,
+            windows,
+            focused,
+        });
     }
     let monitors: Vec<geom::Monitor> = bar_anchor::monitors()
         .context("asking compositor for monitors")?
@@ -45,6 +97,13 @@ pub fn read_desk() -> Result<Desk> {
     }
     let raw_windows = bar_anchor::windows().context("asking compositor for windows")?;
     let shown = |ws: i64| monitors.iter().any(|m| m.workspaces.contains(&ws));
+    // niri places floating windows only; the one with focus still names a
+    // shot.
+    let focused = raw_windows
+        .iter()
+        .find(|w| w.focus_history_id == Some(0) && !w.has_geometry)
+        .cloned()
+        .map(to_geom_window);
     let mut windows: Vec<geom::Window> = raw_windows
         .into_iter()
         .filter(|w| w.mapped && !w.hidden && w.has_geometry && w.width > 0.0 && w.height > 0.0)
@@ -63,7 +122,11 @@ pub fn read_desk() -> Result<Desk> {
         };
         (band, w.focus)
     });
-    Ok(Desk { monitors, windows })
+    Ok(Desk {
+        monitors,
+        windows,
+        focused,
+    })
 }
 
 /// The monitors and every window that could be shared again, the ones on a
@@ -76,6 +139,7 @@ pub fn read_shareable() -> Result<Desk> {
     Ok(Desk {
         monitors: read_monitors()?,
         windows: windows.into_iter().map(to_geom_window).collect(),
+        focused: None,
     })
 }
 
@@ -279,8 +343,8 @@ fn app_dir(app: &str) -> Option<PathBuf> {
 }
 
 /// Asks each app to hide its popups and titles for `ms` milliseconds and
-/// waits at most `wait` for their answers. The apps that said yes: an app
-/// that is not running, too old to know the request, or slow is left as it
+/// waits at most `wait` for their answers. The apps that had something to
+/// hide: one that says it did not (`"hidden":false`), is not running, too old to know the request, or slow is left as it
 /// is, and the frame is taken anyway.
 pub fn hide_for_capture(apps: &[String], ms: u64, wait: Duration) -> Vec<String> {
     let deadline = Instant::now() + wait;
@@ -312,7 +376,7 @@ fn ask_app(sock: &Path, line: &str, wait: Duration) -> std::io::Result<bool> {
     let mut said = String::new();
     BufReader::new(&s).read_line(&mut said)?;
     Ok(serde_json::from_str::<serde_json::Value>(&said)
-        .is_ok_and(|v| v["ok"] == serde_json::Value::Bool(true)))
+        .is_ok_and(|v| v["ok"] == true && v["hidden"] != false))
 }
 
 /// How long Layover gets to answer.
@@ -450,10 +514,15 @@ mod tests {
             Some("{\"ok\":false,\"error\":\"bad request\"}\n"),
         );
         serve(d.join("slow.sock"), None);
+        serve(
+            d.join("bare.sock"),
+            Some("{\"ok\":true,\"hidden\":false}\n"),
+        );
         let deadline = Instant::now() + Duration::from_millis(150);
         let t = Instant::now();
         assert!(ask_hide(&d.join("yes.sock"), 400, deadline));
         assert!(!ask_hide(&d.join("old.sock"), 400, deadline));
+        assert!(!ask_hide(&d.join("bare.sock"), 400, deadline));
         assert!(!ask_hide(&d.join("slow.sock"), 400, deadline));
         assert!(!ask_hide(&d.join("gone.sock"), 400, deadline));
         assert!(

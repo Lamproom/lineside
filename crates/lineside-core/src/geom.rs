@@ -1,4 +1,4 @@
-//! The desk as Hyprland describes it: monitors and windows in layout
+//! The desk as the compositor describes it: monitors and windows in layout
 //! coordinates (logical pixels, the same space `grim -g` takes), and the
 //! questions a pick asks of it: which monitor is under a point, which window
 //! is on top there, which windows a rectangle shows.
@@ -116,6 +116,11 @@ pub struct Desk {
     pub monitors: Vec<Monitor>,
     /// Every mapped window on a workspace some monitor shows, topmost first.
     pub windows: Vec<Window>,
+    /// The window with focus when the compositor does not say where it is,
+    /// as niri does not for tiled ones: a shot can be named after it, but
+    /// not cut to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused: Option<Window>,
 }
 
 #[derive(Deserialize, Default)]
@@ -257,7 +262,33 @@ pub fn parse_windows(json: &str, monitors: &[Monitor]) -> Vec<Window> {
     out
 }
 
+/// The window with focus in `hyprctl clients -j` when it has no size, the
+/// way [`Desk::focused`] stands for one niri gives no position.
+pub fn parse_unplaced(json: &str) -> Option<Window> {
+    let list: Vec<HyprClient> = serde_json::from_str(json).unwrap_or_default();
+    list.into_iter()
+        .find(|c| c.mapped && !c.hidden && c.focus == 0 && c.size == [0, 0])
+        .map(|c| Window {
+            address: c.address,
+            class: c.class,
+            title: c.title,
+            pid: c.pid,
+            workspace: c.workspace.id,
+            workspace_name: c.workspace.name,
+            ..Default::default()
+        })
+}
+
 impl Desk {
+    /// The window with focus on the monitor `rect` is mostly on, when the
+    /// compositor does not say where on it the window is.
+    pub fn unplaced_in(&self, rect: &Rect) -> Option<&Window> {
+        let monitor = self.main_monitor(rect)?;
+        self.focused
+            .as_ref()
+            .filter(|w| monitor.workspaces.contains(&w.workspace))
+    }
+
     /// Everything the monitors cover.
     pub fn bounds(&self) -> Rect {
         self.monitors
@@ -371,7 +402,11 @@ pub(crate) mod tests {
     pub fn desk() -> Desk {
         let monitors = parse_monitors(MONITORS);
         let windows = parse_windows(CLIENTS, &monitors);
-        Desk { monitors, windows }
+        Desk {
+            monitors,
+            windows,
+            focused: None,
+        }
     }
 
     #[test]

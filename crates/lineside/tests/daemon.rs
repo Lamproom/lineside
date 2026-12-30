@@ -105,6 +105,10 @@ impl Rig {
             .env_remove("TELEGRAPH_RUNTIME_DIR")
             .env_remove("TANNOY_RUNTIME_DIR")
             .env_remove("LAYOVER_RUNTIME_DIR")
+            // Nor its notifications: a withheld shot sends one.
+            .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
+            .env_remove("NIRI_SOCKET")
+            .env_remove("SWAYSOCK")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
             .env_remove("XDPH_WINDOW_SHARING_LIST")
@@ -697,6 +701,37 @@ fn text_is_read_and_copied_not_kept() {
     let o = r.run(&["text", "--focused"]);
     assert_eq!(o.status.code(), Some(1));
     assert!(o.stdout.is_empty());
+}
+
+#[test]
+fn an_agent_that_dies_waiting_stops_asking() {
+    let mut r = Rig::new("hangup", "");
+    r.up();
+    let asks = |n: usize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while r.snapshot().asks.len() != n {
+            assert!(Instant::now() < deadline, "never {n} asks");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let mut agent = r.spawn(&["request", "the login page"]);
+    asks(1);
+    agent.kill().unwrap();
+    agent.wait().unwrap();
+    asks(0);
+}
+
+#[test]
+fn a_shot_that_cannot_be_read_is_kept_and_says_it_was_not_copied() {
+    let mut r = Rig::new("withheld", "");
+    script(&r.root.join("bin/tesseract"), "#!/bin/sh\nexit 1\n");
+    r.up();
+    let o = r.run(&["monitor", "--focused"]);
+    let said = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{said}");
+    assert!(said.contains("kept, but not copied"), "{said}");
+    assert_eq!(r.snapshot().kept, 1);
+    assert!(!r.root.join("clipboard").exists());
 }
 
 /// Waits up to 3 s for the fake clipboard to hold what `ok` wants.

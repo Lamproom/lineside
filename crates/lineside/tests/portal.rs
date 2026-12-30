@@ -782,6 +782,15 @@ fn screenshot_portal_exposes_targets_and_supports_cancel_and_pick_color() {
         assert_eq!(*v, Variant::U32(want), "{name}");
     }
 
+    // An agent is waiting for a shot of yours while an app takes its own.
+    let mut agent = UnixStream::connect(rig.socket()).unwrap();
+    let ask = r#"{"cmd":"ask","what":"the login page","timeout_ms":60000}"#;
+    writeln!(agent, "{ask}").unwrap();
+    until("the ask", || {
+        let snap = rig.request(&Request::Snapshot).snapshot.unwrap();
+        (snap.asks.len() == 1).then_some(())
+    });
+
     // Non-interactive Screenshot returns a file:// URI to a saved PNG.
     let h_now = path(&handle(88));
     let m_now = f
@@ -801,7 +810,17 @@ fn screenshot_portal_exposes_targets_and_supports_cancel_and_pick_color() {
     assert_eq!(now_code, 0);
     let uri: String = now_res["uri"].try_clone().unwrap().try_into().unwrap();
     assert!(uri.starts_with("file://"), "unexpected uri: {uri}");
-    assert!(std::path::Path::new(uri.trim_start_matches("file://")).is_file());
+    let given = std::path::Path::new(uri.trim_start_matches("file://"));
+    assert!(given.is_file());
+    // The app's copy is its own: apps delete what they were given.
+    let snap = rig.request(&Request::Snapshot).snapshot.unwrap();
+    let kept = snap.shots[0].path_buf();
+    assert_ne!(given, kept);
+    std::fs::remove_file(given).unwrap();
+    assert!(kept.is_file());
+    // And it is the app's shot, not the answer or your newest.
+    assert_eq!(snap.asks.len(), 1);
+    assert!(!rig.dir.join("shim/current.png").exists());
 
     // PickColor returns normalized (ddd) sRGB tuple from the grey right half (0x80).
     let board = rig.board();

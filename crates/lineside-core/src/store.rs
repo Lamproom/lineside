@@ -126,6 +126,15 @@ CREATE TRIGGER IF NOT EXISTS shots_au AFTER UPDATE OF title, app, text ON shots 
 END;
 ";
 
+/// The number the next shot gets: one past the highest ever given, which
+/// `user_version` remembers after that shot is gone. A retake names its
+/// before by number, and a thumbnail is cached by it.
+fn next_id(conn: &Connection) -> Result<i64> {
+    let used: i64 = conn.query_row("SELECT coalesce(max(id), 0) FROM shots", [], |r| r.get(0))?;
+    let given: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    Ok(used.max(given) + 1)
+}
+
 /// Quotes a search term as an FTS5 literal phrase so punctuation and words
 /// like `AND`/`OR`/`NOT` are searched as plain text.
 fn fts_phrase(word: &str) -> String {
@@ -215,6 +224,11 @@ impl Store {
                 "ALTER TABLE shots ADD COLUMN redactions TEXT NOT NULL DEFAULT '[]'",
             )?;
         }
+        // Before 0.10 a shot met while tesseract was missing was put down as
+        // read, with no text and no words. Those are read again.
+        conn.execute_batch(
+            "UPDATE shots SET text = NULL WHERE text = '' AND words IS NULL AND redactions = '[]';",
+        )?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS shots_unread ON shots(at DESC, id DESC) WHERE text IS NULL;",
         )?;
@@ -279,12 +293,18 @@ impl Store {
         }))
     }
 
-    /// Adds a shot and returns its number.
+    /// Adds a shot and returns its number. A row still holding the path is a
+    /// file deleted outside Lineside whose name was free to take again: it
+    /// leaves, and its number is never given out twice.
     pub fn insert(&self, s: &Shot) -> Result<u64> {
-        self.conn.execute(
-            "INSERT INTO shots (path, at, width, height, mode, app, title, workspace, monitor, cwd, repo, git_commit, windows, asked, marks, pair, source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        let tx = self.conn.unchecked_transaction()?;
+        let id = next_id(&tx)?;
+        tx.execute("DELETE FROM shots WHERE path = ?1", params![s.path])?;
+        tx.execute(
+            "INSERT INTO shots (id, path, at, width, height, mode, app, title, workspace, monitor, cwd, repo, git_commit, windows, asked, marks, pair, source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
+                id,
                 s.path,
                 s.at as i64,
                 s.width,
@@ -304,7 +324,9 @@ impl Store {
                 s.from,
             ],
         )?;
-        Ok(self.conn.last_insert_rowid() as u64)
+        tx.pragma_update(None, "user_version", id)?;
+        tx.commit()?;
+        Ok(id as u64)
     }
 
     /// Records that a shot answered an ask.
@@ -338,7 +360,7 @@ impl Store {
     /// `exclude_id`, for keeping `last.png` on captures only.
     pub fn previous_capture(&self, exclude_id: u64) -> Result<Option<Shot>> {
         let mut st = self.conn.prepare_cached(&format!(
-            "SELECT {} FROM shots WHERE id != ?1 AND mode != 'added' ORDER BY at DESC, id DESC LIMIT 1",
+            "SELECT {} FROM shots WHERE id != ?1 AND mode != 'added' AND coalesce(source, '') NOT LIKE 'portal:%' ORDER BY at DESC, id DESC LIMIT 1",
             self.columns
         ))?;
         let mut rows = st.query_map(params![exclude_id as i64], row)?;
@@ -590,6 +612,8 @@ impl Store {
 
     /// Takes a shot off the shelf (its file is already moved or gone).
     pub fn remove(&self, id: u64) -> Result<()> {
+        let last = next_id(&self.conn)? - 1;
+        self.conn.pragma_update(None, "user_version", last)?;
         self.conn
             .execute("DELETE FROM shots WHERE id = ?1", params![id as i64])?;
         Ok(())
@@ -619,6 +643,11 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// The highest number ever given to a shot.
+    pub fn last_id(&self) -> Result<u64> {
+        Ok((next_id(&self.conn)? - 1) as u64)
+    }
+
     /// Applies a [`SyncPlan`] in a single transaction, using `INSERT OR IGNORE`
     /// so shots recorded while the folder was walked stay intact.
     pub fn apply_sync(&self, plan: &SyncPlan) -> Result<(usize, usize)> {
@@ -626,6 +655,9 @@ impl Store {
             return Ok((0, 0));
         }
         let tx = self.conn.unchecked_transaction()?;
+        // Counted before the rows leave, so their numbers stay spent.
+        let last = next_id(&tx)? - 1;
+        tx.pragma_update(None, "user_version", last)?;
         let mut gone = 0usize;
         if !plan.gone.is_empty() {
             let mut del = tx.prepare("DELETE FROM shots WHERE id = ?1")?;
@@ -636,12 +668,16 @@ impl Store {
         let mut added = 0usize;
         if !plan.found.is_empty() {
             let mut ins = tx.prepare(
-                "INSERT OR IGNORE INTO shots (path, at, width, height, mode, app, title, workspace, monitor, cwd, repo, git_commit, windows, asked, marks, pair)
-                 VALUES (?1, ?2, ?3, ?4, 'file', '', '', '', '', NULL, NULL, NULL, '[]', NULL, '[]', NULL)",
+                "INSERT OR IGNORE INTO shots (id, path, at, width, height, mode, app, title, workspace, monitor, cwd, repo, git_commit, windows, asked, marks, pair)
+                 VALUES (?5, ?1, ?2, ?3, ?4, 'file', '', '', '', '', NULL, NULL, NULL, '[]', NULL, '[]', NULL)",
             )?;
+            let mut id = next_id(&tx)?;
             for (at, path, width, height) in &plan.found {
-                added += ins.execute(params![path, *at as i64, *width, *height])?;
+                let n = ins.execute(params![path, *at as i64, *width, *height, id])?;
+                added += n;
+                id += n as i64;
             }
+            tx.pragma_update(None, "user_version", id - 1)?;
         }
         tx.commit()?;
         Ok((added, gone))
@@ -657,15 +693,32 @@ impl Store {
     }
 }
 
+/// Whether the shots folder can be believed when it says a shot is gone.
+/// One that is missing or has nothing in it is more likely a drive that is
+/// not mounted, and dropping its rows would lose every title and keep mark.
+fn present(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut e| e.next().is_some())
+}
+
 /// Walks `dir` and checks existing rows without touching SQLite.
 pub fn scan_sync(rows: Vec<(u64, String)>, dir: &Path) -> SyncPlan {
     let mut known: std::collections::HashSet<String> =
         std::collections::HashSet::with_capacity(rows.len());
     let mut gone: Vec<u64> = vec![];
+    let here = present(dir);
     for (id, path) in rows {
-        if Path::new(&path).exists() {
+        let p = Path::new(&path);
+        if p.exists() {
             known.insert(path);
+            continue;
+        }
+        // Outside it: from before the folder was moved in the config.
+        let left = if p.starts_with(dir) {
+            here
         } else {
+            p.parent().is_some_and(present)
+        };
+        if left {
             gone.push(id);
         }
     }
@@ -1198,6 +1251,74 @@ mod tests {
         });
         s.set_redactions(1, &b2).unwrap();
         assert_eq!(s.get(1).unwrap().unwrap().redacted, 2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Two shots in one minute share a name on niri, so a PNG deleted
+    /// outside Lineside made the next shot fail on the row left behind.
+    #[test]
+    fn a_name_free_again_is_taken_and_numbers_are_not() {
+        let d = tmp("reuse");
+        let s = Store::open(&d.join("shelf.db")).unwrap();
+        let shot = |name: &str| Shot {
+            path: d.join(name).display().to_string(),
+            at: 1000,
+            ..Default::default()
+        };
+        assert_eq!(s.insert(&shot("a.png")).unwrap(), 1);
+        assert_eq!(s.insert(&shot("a.png")).unwrap(), 2);
+        assert!(s.get(1).unwrap().is_none());
+        assert_eq!(s.count().unwrap(), 1);
+        s.remove(2).unwrap();
+        assert_eq!(s.insert(&shot("b.png")).unwrap(), 3);
+        // The folder's own shots, and the numbers of those that leave it.
+        let shots = d.join("shots");
+        std::fs::create_dir_all(&shots).unwrap();
+        for name in ["one.png", "two.png"] {
+            std::fs::write(shots.join(name), b"x").unwrap();
+        }
+        s.remove(3).unwrap();
+        assert_eq!(s.sync(&shots).unwrap(), (2, 0));
+        assert!(s.get(5).unwrap().is_some());
+        std::fs::remove_file(shots.join("two.png")).unwrap();
+        std::fs::remove_file(shots.join("one.png")).unwrap();
+        std::fs::write(shots.join("three.png"), b"x").unwrap();
+        assert_eq!(s.sync(&shots).unwrap(), (1, 2));
+        assert_eq!(s.nth_latest(1).unwrap().unwrap().id, 6);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Opening the drawer with the drive unmounted wiped every keep mark.
+    #[test]
+    fn a_folder_that_is_gone_takes_no_shots_with_it() {
+        let d = tmp("unmounted");
+        let shots = d.join("shots");
+        let month = shots.join("2026/12");
+        std::fs::create_dir_all(&month).unwrap();
+        let s = Store::open(&d.join("shelf.db")).unwrap();
+        let path = month.join("a.png");
+        std::fs::write(&path, b"x").unwrap();
+        let id = s
+            .insert(&Shot {
+                path: path.display().to_string(),
+                at: 1000,
+                title: "kept".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        s.set_keep(id, true).unwrap();
+        std::fs::rename(&shots, d.join("away")).unwrap();
+        assert_eq!(s.sync(&shots).unwrap(), (0, 0));
+        // An empty mount point is no better.
+        std::fs::create_dir_all(&shots).unwrap();
+        assert_eq!(s.sync(&shots).unwrap(), (0, 0));
+        std::fs::remove_dir(&shots).unwrap();
+        std::fs::rename(d.join("away"), &shots).unwrap();
+        assert_eq!(s.sync(&shots).unwrap(), (0, 0));
+        assert!(s.get(id).unwrap().unwrap().keep);
+        // One deleted from a folder that is there does leave.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(s.sync(&shots).unwrap(), (0, 1));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

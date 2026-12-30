@@ -3,7 +3,7 @@ function __lineside_apps
     lineside ls --json --limit 300 2>/dev/null | string match -r -g '"app": *"([^"]*)"' | sort -u
 end
 
-set -l commands region retake window monitor colour color text pin keep tidy add last ls list request pick share-pick portal toggle show hide status bar daemon restart help
+set -l commands region retake window monitor colour color text pin keep tidy add last ls list request pick share-pick portal toggle show hide status doctor bar daemon restart help
 complete -c lineside -f
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -l version -d 'print the version'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a region -d 'pick a region with two clicks and keep it'
@@ -31,6 +31,7 @@ complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a hide -d '
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a status -d 'the count, the shelf and waiting asks'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a bar -d 'the waybar module (JSON lines)'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a daemon -d 'run the daemon in the foreground'
+complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a doctor -d 'check config, daemon, shots, tools and portals'
 complete -c lineside -n "not __fish_seen_subcommand_from $commands" -a restart -d 'restart the daemon and the board'
 complete -c lineside -n "__fish_seen_subcommand_from region window monitor" -l delay -x -d 'wait before freezing the screen'
 complete -c lineside -n "__fish_seen_subcommand_from window" -l active -d 'the window with focus, no asking'
@@ -54,4 +55,4 @@ complete -c lineside -n "__fish_seen_subcommand_from toggle show" -l center -d '
 complete -c lineside -n "__fish_seen_subcommand_from add" -l app -x -a "(__lineside_apps)" -d 'the app or tool it came from'
 complete -c lineside -n "__fish_seen_subcommand_from add" -l what -x -d 'what the picture shows'
 complete -c lineside -n "__fish_seen_subcommand_from add" -l from -x -d 'where it came from, KIND:REF'
-complete -c lineside -n "__fish_seen_subcommand_from region retake window monitor add last ls list request pick status" -l json -d 'print JSON'
+complete -c lineside -n "__fish_seen_subcommand_from region retake window monitor add last ls list request pick status doctor" -l json -d 'print JSON'

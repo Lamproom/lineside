@@ -1554,6 +1554,7 @@ impl Board {
                 answer,
                 session: lineside_core::protocol::Session::current(),
                 token: None,
+                portal: None,
             },
         );
     }

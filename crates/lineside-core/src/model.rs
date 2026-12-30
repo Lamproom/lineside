@@ -172,6 +172,17 @@ pub struct Snapshot {
     /// A pick is on screen.
     pub picking: bool,
     pub now: u64,
+    /// The keys the compositor takes a region with (`Super+P`), when its
+    /// config says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region_keys: Option<String>,
+}
+
+impl Snapshot {
+    /// What takes a region, in words: its keys, else the command.
+    pub fn keys(&self) -> &str {
+        self.region_keys.as_deref().unwrap_or("lineside region")
+    }
 }
 
 /// Most shots a snapshot carries.

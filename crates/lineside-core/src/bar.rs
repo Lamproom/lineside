@@ -53,12 +53,14 @@ fn tooltip(s: &Snapshot) -> String {
     match s.asks.as_slice() {
         [] => {}
         [a] => lines.push(format!(
-            "An agent in {} asked for a shot: Super+P takes it",
-            escape(&a.place())
+            "An agent in {} asked for a shot: {} takes it",
+            escape(&a.place()),
+            s.keys()
         )),
         many => lines.push(format!(
-            "{} agents asked for shots: Super+P answers the first",
-            many.len()
+            "{} agents asked for shots: {} answers the first",
+            many.len(),
+            s.keys()
         )),
     }
     if s.level == Level::Frost

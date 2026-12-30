@@ -110,6 +110,41 @@ pub fn remove_redacted(id: u64, keep: Option<&Path>) {
     }
 }
 
+/// Removes cached pictures (thumbnails, redacted copies, joined pairs) of
+/// shots that are not among `known`. Numbers above `upto`, the highest when
+/// `known` was read, are newer shots and left alone.
+pub fn prune_caches(known: &std::collections::HashSet<u64>, upto: u64) {
+    let gone = |part: &str| {
+        part.parse::<u64>()
+            .is_ok_and(|id| id <= upto && !known.contains(&id))
+    };
+    // `<id>.png`, `<id>-<tag>.png`, and `<before>-<after>[-...].png`.
+    for (dir, ids) in [(thumbs_dir(), 1), (redacted_dir(), 1), (pairs_dir(), 2)] {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name
+                .strip_suffix(".png")
+                .is_some_and(|stem| stem.split('-').take(ids).any(gone))
+            {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+/// Where a daemon that quits leaves what it had on the clipboard, for the
+/// next one to put back. In the runtime folder: memory, and only yours.
+pub fn clipboard_dir() -> PathBuf {
+    runtime_dir().join("clipboard")
+}
+
+/// Copies of shots handed to apps through the Screenshot portal: theirs to
+/// keep, change or delete.
+pub fn portal_dir() -> PathBuf {
+    cache_dir().join("portal")
+}
+
 /// Signal Box (`credential-broker`) grant-agent socket, mirroring
 /// `credential-broker/internal/paths/paths.go` `Resolve` + `GrantSocket`.
 pub fn broker_socket() -> PathBuf {
