@@ -84,7 +84,8 @@ shot shows at the top with **Take it**, **Send selected** and **Decline**.
 <kbd>h</kbd>/<kbd>j</kbd>/<kbd>k</kbd>/<kbd>l</kbd> or the arrows move,
 <kbd>Enter</kbd> copies, <kbd>p</kbd> copies the path, <kbd>e</kbd> edits,
 <kbd>o</kbd> opens, <kbd>a</kbd> sends the selected shot to the agent,
-<kbd>t</kbd> takes a new one and <kbd>Esc</kbd> closes.
+<kbd>t</kbd> takes a new one, <kbd>r</kbd> opens the ruler and
+<kbd>Esc</kbd> closes.
 
 In the picker, holding <kbd>Shift</kbd> snaps a region's corners to the
 nearest window edge, <kbd>Space</kbd> takes the window under the pointer,
@@ -104,7 +105,7 @@ shots.
 
 ### The ruler
 
-`lineside ruler` (or `lineside measure`) freezes
+`lineside ruler` (or `lineside measure`, or **Ruler** in the drawer) freezes
 the screen the same way and measures it. Drag, or click two points: a label
 shows the size, the diagonal, the ratio and where it sits. <kbd>Shift</kbd>
 keeps it level, upright or square. Drag again to measure something else, or

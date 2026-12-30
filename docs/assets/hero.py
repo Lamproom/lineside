@@ -259,7 +259,7 @@ def panel(d: Desk) -> kit.Drawn:
     body.append(kit.tabs([("Today", today or None, False), "This week", "Shelf"], d.tab))
     n = len(d.shots)
     count = kit.Label(f"{n} shots" if n != 1 else "1 shot", ["dim", "count"], ellipsize=True, hexpand=True)
-    body.append(kit.HBox([count, kit.actions([kit.Button(kit.Label("Take a shot"))])], 8))
+    body.append(kit.HBox([count, kit.actions([kit.Button(kit.Label("Take a shot")), kit.Button(kit.Label("Ruler"))])], 8))
     tiles = [tile(s, bool(d.asks), k) for k, s in enumerate(d.shots)]
     rows = [kit.HBox(tiles[i:i + 2] + ([kit.Space()] if len(tiles[i:i + 2]) == 1 else []), 8, homogeneous=True)
             for i in range(0, len(tiles), 2)]

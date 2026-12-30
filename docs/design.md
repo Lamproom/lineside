@@ -117,7 +117,7 @@ says about a measurement.
 - A line one pixel thick is as long as its long side. A ratio is written in
   whole numbers up to 32 (`16:9`), else as `2.39:1`.
 - The daemon answers `Capture` with `measure {rect, scale, pixels}` and keeps
-  nothing. The CLI copies `WxH`.
+  nothing. Whoever asked (the CLI or the drawer) copies `WxH`.
 
 ### Marks
 

@@ -5,6 +5,7 @@
 
 use gtk::prelude::*;
 use lineside_core::config::Config;
+use lineside_core::pick::Mode;
 use lineside_core::protocol::Request;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -129,6 +130,35 @@ pub fn send_waiting(errors: &Errors, req: Request) {
         };
         if let Some(e) = error {
             let _ = errors.send_blocking(e);
+        }
+    });
+}
+
+/// Opens the ruler and copies what it measured.
+pub fn measure(errors: &Errors) {
+    let errors = errors.clone();
+    std::thread::spawn(move || {
+        let req = Request::Capture {
+            mode: Mode::Ruler,
+            now: false,
+            delay_ms: 0,
+            answer: None,
+            session: lineside_core::protocol::Session::current(),
+            token: None,
+            portal: None,
+        };
+        match lineside_core::protocol::request_waiting(&req) {
+            Ok(r) if r.cancelled => {}
+            Ok(r) => match (r.measure, r.error) {
+                (Some(m), _) => copy_text(&errors, &m.size()),
+                (None, e) => {
+                    let _ =
+                        errors.send_blocking(e.unwrap_or("the daemon sent no measurement".into()));
+                }
+            },
+            Err(e) => {
+                let _ = errors.send_blocking(format!("{e:#}"));
+            }
         }
     });
 }

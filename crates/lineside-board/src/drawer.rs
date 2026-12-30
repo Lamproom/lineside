@@ -6,7 +6,8 @@
 //!
 //! The keys are bar-anchor's convention plus the arrows or h, j, k and l to
 //! move, Enter to copy the picture, p for its path, e to edit, o to open,
-//! a to send it to the agent that asked and t to take a new one.
+//! a to send it to the agent that asked, t to take a new one and r for the
+//! ruler.
 
 use crate::act::{self, Errors, describe, set_class};
 use crate::annotate::Annotator;
@@ -260,6 +261,7 @@ pub struct Board {
     found: RefCell<(String, Vec<Shot>)>,
     count: gtk::Label,
     take: gtk::Button,
+    ruler: gtk::Button,
     scroll: gtk::ScrolledWindow,
     grid: gtk::FlowBox,
     load_more: gtk::Button,
@@ -530,6 +532,10 @@ impl Board {
         take.set_focus_on_click(false);
         describe(&take, "Close the drawer and pick a region (t)");
         buttons.append(&take);
+        let ruler = gtk::Button::with_label("Ruler");
+        ruler.set_focus_on_click(false);
+        describe(&ruler, "Close the drawer and measure the screen (r)");
+        buttons.append(&ruler);
         line.append(&buttons);
 
         let grid = gtk::FlowBox::new();
@@ -624,6 +630,7 @@ impl Board {
             found: RefCell::new((String::new(), vec![])),
             count,
             take,
+            ruler,
             scroll,
             grid,
             load_more,
@@ -681,6 +688,12 @@ impl Board {
         self.take.connect_clicked(move |_| {
             if let Some(b) = w.upgrade() {
                 b.take_shot(None);
+            }
+        });
+        let w = Rc::downgrade(self);
+        self.ruler.connect_clicked(move |_| {
+            if let Some(b) = w.upgrade() {
+                b.measure();
             }
         });
         let w = Rc::downgrade(self);
@@ -1660,6 +1673,12 @@ impl Board {
         );
     }
 
+    /// Closes the drawer and opens the ruler.
+    fn measure(self: &Rc<Self>) {
+        self.hide();
+        act::measure(&self.errors);
+    }
+
     /// Sends the selected shot to an ask (`which`, else the oldest).
     fn send_to(self: &Rc<Self>, which: Option<u64>) {
         let asks = self
@@ -1775,6 +1794,7 @@ impl Board {
                 }
             }
             gdk::Key::a => self.send_to(None),
+            gdk::Key::r => self.measure(),
             gdk::Key::t => {
                 let first = self
                     .snap
