@@ -310,8 +310,8 @@ ALT = (
     "toggle ringed in amber, and beside it in kitty an agent runs lineside request for the settings page with the "
     "new toggle: Lineside's camera in the bar turns amber with 1?. Super+P freezes the screen and the picker dims "
     "it, with a banner at the top that reads: An agent in plos-origins asked for: the settings page with the new "
-    "toggle, then Region, Window and Monitor, the letters A Arrow, C Circle and D Draw, and click one corner, then the "
-    "other. One click on the panel's top "
+    "toggle, then Region, Window and Monitor, the letters A Arrow, B Box, C Circle, D Draw and R Redact, and click one "
+    "corner, then the other. One click on the panel's top "
     "left corner marks it in amber; a second click on its bottom right takes it in a frost frame. The picker "
     "closes, kitty prints the shot's path, and the camera turns frost with 4. A click on the camera opens the "
     "Lineside drawer out of it: 4 today and 731 kept, tabs for Today, This week and Shelf, and today's shots two "
@@ -397,14 +397,15 @@ sel = (f'<path fill-rule="evenodd" fill="#0b0d10" fill-opacity=".45" d="M0,0 H{W
        f'<rect x="{A[0]}" y="{A[1]}" width="{B[0] - A[0]}" height="{B[1] - A[1]}" fill="none" stroke="{FROST}" '
        f'stroke-width="2"/>')
 over(sel, CORNER_2, SHOT, fade=CUT, leave=0.05)
-BW = 700
+BW = 860
 bx, by = VX + (1200 - BW) / 2, VY + 40
 banner = (f'<rect x="{bx}" y="{by}" width="{BW}" height="86" rx="12" fill="#1d2024" '
           f'stroke="{LINE}"/>')
 banner += words(bx + BW / 2, by + 26, "An agent in plos-origins asked for: the settings page with the new toggle",
                 14, AMBER)
-for dx, name, color in ((-240, "Region", FROST), (-160, "Window", DIM), (-76, "Monitor", DIM), (-20, "|", LINE),
-                        (42, "A Arrow", DIM), (136, "C Circle", DIM), (228, "D Draw", DIM)):
+for dx, name, color in ((-354, "Region", FROST), (-274, "Window", DIM), (-190, "Monitor", DIM), (-134, "|", LINE),
+                        (-78, "A Arrow", DIM), (10, "B Box", DIM), (94, "C Circle", DIM), (186, "D Draw", DIM),
+                        (286, "R Redact", DIM)):
     banner += words(bx + BW / 2 + dx, by + 51, name, 15, color, bold=name == "Region")
 banner += words(bx + BW / 2, by + 72, "click one corner, then the other \u00b7 Space window \u00b7 right-click undo "
                 "\u00b7 Tab mode \u00b7 Esc cancel", 12, "#9ea6b2")
