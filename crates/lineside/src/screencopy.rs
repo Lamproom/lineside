@@ -671,6 +671,11 @@ fn composite(
     let max_scale = outputs
         .iter()
         .map(|o| {
+            // The compositor's own scale: the logical width is rounded, and at
+            // 1.5 a scale worked out from it adds a row.
+            if let Some(m) = monitors.iter().find(|m| m.rect == o.logical) {
+                return m.scale.max(1.0);
+            }
             let (up_w, _) = oriented_size(o.width, o.height, o.transform);
             let derived = if o.logical.w > 0 {
                 up_w as f64 / o.logical.w as f64
