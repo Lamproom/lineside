@@ -1033,7 +1033,7 @@ fn doctor(json: bool) -> Result<i32> {
             "external editor requested, but none is configured or installed".into(),
         )
     });
-    if crate::capture::on_niri() {
+    if crate::capture::on_niri_like() {
         checks.push(portal_routes());
     }
     match send(&Request::Snapshot) {
@@ -1095,18 +1095,31 @@ fn doctor(json: bool) -> Result<i32> {
     Ok(if ok { 0 } else { 1 })
 }
 
-/// The portals Lineside answers on niri.
+/// The portals Lineside answers on niri and Roadbed.
 const PORTALS: [&str; 2] = ["ScreenCast", "Screenshot"];
 
-/// Whether xdg-desktop-portal is told to send Lineside its two portals.
-fn portal_routes() -> (&'static str, &'static str, String) {
-    let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+fn portal_conf_names(desktops: &str, on_roadbed: bool) -> Vec<String> {
     let mut names: Vec<String> = desktops
         .split(':')
         .filter(|d| !d.is_empty())
         .map(|d| format!("{}-portals.conf", d.to_ascii_lowercase()))
         .collect();
+    let preferred = if on_roadbed {
+        "roadbed-portals.conf"
+    } else {
+        "niri-portals.conf"
+    };
+    if !names.iter().any(|n| n == preferred) {
+        names.insert(0, preferred.into());
+    }
     names.push("portals.conf".into());
+    names
+}
+
+/// Whether xdg-desktop-portal is told to send Lineside its two portals.
+fn portal_routes() -> (&'static str, &'static str, String) {
+    let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    let names = portal_conf_names(&desktops, crate::capture::on_roadbed());
     let list = |var: &str, or: &str| {
         let v = std::env::var(var).unwrap_or_default();
         let v = if v.is_empty() { or.to_string() } else { v };
@@ -1449,5 +1462,37 @@ mod tests {
                 assert!(text.contains(w), "{name} lacks {word}");
             }
         }
+    }
+
+    #[test]
+    fn portal_conf_names_match_compositor() {
+        assert_eq!(
+            portal_conf_names("", true),
+            vec!["roadbed-portals.conf", "portals.conf"]
+        );
+        assert_eq!(
+            portal_conf_names("roadbed", true),
+            vec!["roadbed-portals.conf", "portals.conf"]
+        );
+        assert_eq!(
+            portal_conf_names("Roadbed:niri", true),
+            vec!["roadbed-portals.conf", "niri-portals.conf", "portals.conf"]
+        );
+        assert_eq!(
+            portal_conf_names("niri", true),
+            vec!["roadbed-portals.conf", "niri-portals.conf", "portals.conf"]
+        );
+        assert_eq!(
+            portal_conf_names("", false),
+            vec!["niri-portals.conf", "portals.conf"]
+        );
+        assert_eq!(
+            portal_conf_names("niri", false),
+            vec!["niri-portals.conf", "portals.conf"]
+        );
+        assert_eq!(
+            portal_conf_names("custom:niri", false),
+            vec!["custom-portals.conf", "niri-portals.conf", "portals.conf"]
+        );
     }
 }

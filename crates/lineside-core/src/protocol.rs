@@ -223,34 +223,48 @@ pub struct Session {
     pub hyprland: Option<String>,
     pub sway: Option<String>,
     pub niri: Option<String>,
+    #[serde(default)]
+    pub roadbed: Option<String>,
+    #[serde(default)]
+    pub roadbed_shell: Option<String>,
 }
 
 impl Session {
-    const VARS: [&'static str; 4] = [
+    const VARS: [&'static str; 6] = [
         "WAYLAND_DISPLAY",
         "HYPRLAND_INSTANCE_SIGNATURE",
         "SWAYSOCK",
         "NIRI_SOCKET",
+        "ROADBED_SOCKET",
+        "ROADBED_SHELL_SOCKET",
     ];
 
-    /// This process's session, or `None` outside a Wayland one.
-    pub fn current() -> Option<Session> {
-        let [w, h, s, n] = Self::VARS.map(|v| std::env::var(v).ok().filter(|v| !v.is_empty()));
+    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Option<Session> {
+        let [w, h, s, n, r, rs] = Self::VARS.map(|v| get(v).filter(|v| !v.is_empty()));
         w.is_some().then_some(Session {
             wayland_display: w,
             hyprland: h,
             sway: s,
             niri: n,
+            roadbed: r,
+            roadbed_shell: rs,
         })
     }
 
+    /// This process's session, or `None` outside a Wayland one.
+    pub fn current() -> Option<Session> {
+        Self::from_lookup(|v| std::env::var(v).ok())
+    }
+
     /// The variables to set (or, with `None`, unset) to run something in it.
-    pub fn vars(&self) -> [(&'static str, Option<&str>); 4] {
+    pub fn vars(&self) -> [(&'static str, Option<&str>); 6] {
         let values = [
             self.wayland_display.as_deref(),
             self.hyprland.as_deref(),
             self.sway.as_deref(),
             self.niri.as_deref(),
+            self.roadbed.as_deref(),
+            self.roadbed_shell.as_deref(),
         ];
         std::array::from_fn(|i| (Self::VARS[i], values[i]))
     }
@@ -567,5 +581,70 @@ mod tests {
                 .unwrap()
                 .contains(r#""cancelled":true"#)
         );
+    }
+
+    #[test]
+    fn session_shapes_and_vars() {
+        let legacy: Session = serde_json::from_str(
+            r#"{"wayland_display":"wayland-1","hyprland":null,"sway":null,"niri":"/run/user/1000/niri.sock"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.wayland_display.as_deref(), Some("wayland-1"));
+        assert_eq!(legacy.niri.as_deref(), Some("/run/user/1000/niri.sock"));
+        assert_eq!(legacy.roadbed, None);
+        assert_eq!(legacy.roadbed_shell, None);
+        assert_eq!(
+            legacy.vars(),
+            [
+                ("WAYLAND_DISPLAY", Some("wayland-1")),
+                ("HYPRLAND_INSTANCE_SIGNATURE", None),
+                ("SWAYSOCK", None),
+                ("NIRI_SOCKET", Some("/run/user/1000/niri.sock")),
+                ("ROADBED_SOCKET", None),
+                ("ROADBED_SHELL_SOCKET", None),
+            ]
+        );
+
+        let rb = Session {
+            wayland_display: Some("wayland-1".into()),
+            hyprland: None,
+            sway: None,
+            niri: None,
+            roadbed: Some("/run/user/1000/roadbed.sock".into()),
+            roadbed_shell: Some("/run/user/1000/roadbed-shell.sock".into()),
+        };
+        let encoded = serde_json::to_string(&rb).unwrap();
+        assert_eq!(serde_json::from_str::<Session>(&encoded).unwrap(), rb);
+        assert_eq!(
+            rb.vars(),
+            [
+                ("WAYLAND_DISPLAY", Some("wayland-1")),
+                ("HYPRLAND_INSTANCE_SIGNATURE", None),
+                ("SWAYSOCK", None),
+                ("NIRI_SOCKET", None),
+                ("ROADBED_SOCKET", Some("/run/user/1000/roadbed.sock")),
+                (
+                    "ROADBED_SHELL_SOCKET",
+                    Some("/run/user/1000/roadbed-shell.sock")
+                ),
+            ]
+        );
+
+        assert_eq!(Session::from_lookup(|_| None), None);
+        assert_eq!(
+            Session::from_lookup(|v| (v == "WAYLAND_DISPLAY").then(String::new)),
+            None
+        );
+        let parsed = Session::from_lookup(|v| match v {
+            "WAYLAND_DISPLAY" => Some("wayland-0".into()),
+            "NIRI_SOCKET" => Some(String::new()),
+            "ROADBED_SOCKET" => Some("/tmp/rb.sock".into()),
+            "ROADBED_SHELL_SOCKET" => Some("/tmp/rb-shell.sock".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(parsed.niri, None);
+        assert_eq!(parsed.roadbed.as_deref(), Some("/tmp/rb.sock"));
+        assert_eq!(parsed.roadbed_shell.as_deref(), Some("/tmp/rb-shell.sock"));
     }
 }

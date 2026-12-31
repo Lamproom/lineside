@@ -25,22 +25,62 @@ pub const HIDE_SETTLE: Duration = Duration::from_millis(100);
 pub const NO_PLACE: &str =
     "niri does not say where a tiled window is; take a region or the monitor instead";
 
+fn kdl_region_keys(
+    kind: bar_anchor::Compositor,
+    roadbed_cfg: Option<PathBuf>,
+    niri_cfg: Option<PathBuf>,
+    config_root: Option<&Path>,
+) -> Option<String> {
+    let mut candidates = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+    if kind == bar_anchor::Compositor::Roadbed {
+        if let Some(p) = roadbed_cfg {
+            push(p);
+        }
+        if let Some(root) = config_root {
+            push(root.join("roadbed/config.kdl"));
+        }
+        if let Some(p) = niri_cfg {
+            push(p);
+        }
+        if let Some(root) = config_root {
+            push(root.join("niri/config.kdl"));
+        }
+    } else if let Some(p) = niri_cfg {
+        push(p);
+    } else if let Some(root) = config_root {
+        push(root.join("niri/config.kdl"));
+    }
+    candidates.into_iter().find_map(|file| {
+        std::fs::read_to_string(file)
+            .ok()
+            .and_then(|text| lineside_core::keys::niri_region(&text))
+    })
+}
+
 /// The keys the compositor takes a region with, when it says.
 pub fn region_keys() -> Option<String> {
     use lineside_core::keys;
     if std::env::var_os("LINESIDE_DESK").is_some_and(|v| !v.is_empty()) {
         return None;
     }
-    if on_niri() {
-        let file = std::env::var_os("NIRI_CONFIG").map_or_else(
-            || {
-                paths::config_dir()
-                    .parent()
-                    .map(|d| d.join("niri/config.kdl"))
-            },
-            |f| Some(PathBuf::from(f)),
-        )?;
-        return keys::niri_region(&std::fs::read_to_string(file).ok()?);
+    if let Some(kind) = bar_anchor::compositor_kind().filter(|c| c.is_niri_like()) {
+        let env_path = |var: &str| {
+            std::env::var_os(var)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let cfg_dir = paths::config_dir();
+        return kdl_region_keys(
+            kind,
+            env_path("ROADBED_CONFIG"),
+            env_path("NIRI_CONFIG"),
+            cfg_dir.parent(),
+        );
     }
     bar_anchor::binds().ok()?.into_iter().find_map(|b| {
         let run = b.lua_dispatch.as_deref().unwrap_or(&b.arg);
@@ -62,9 +102,23 @@ pub fn region_keys() -> Option<String> {
     })
 }
 
-/// Whether niri is the compositor.
+/// Whether stock niri is the compositor (not Roadbed).
 pub fn on_niri() -> bool {
-    bar_anchor::compositor_kind() == Some(bar_anchor::Compositor::Niri)
+    is_stock_niri(bar_anchor::compositor_kind())
+}
+
+/// Whether Roadbed is the compositor.
+pub fn on_roadbed() -> bool {
+    bar_anchor::compositor_kind() == Some(bar_anchor::Compositor::Roadbed)
+}
+
+/// Whether niri or a niri-compatible compositor (Roadbed) is running.
+pub fn on_niri_like() -> bool {
+    bar_anchor::compositor_kind().is_some_and(bar_anchor::Compositor::is_niri_like)
+}
+
+pub(crate) fn is_stock_niri(kind: Option<bar_anchor::Compositor>) -> bool {
+    kind == Some(bar_anchor::Compositor::Niri)
 }
 
 /// The monitors and the windows they show. `LINESIDE_DESK` names a JSON
@@ -552,6 +606,64 @@ mod tests {
             std::fs::read_link(d.join("last.png")).unwrap(),
             Path::new("/s/1.png")
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn roadbed_region_keys_fall_back_to_niri_config() {
+        use bar_anchor::Compositor;
+        let d = std::env::temp_dir().join(format!("lineside-rbkeys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("roadbed")).unwrap();
+        std::fs::create_dir_all(d.join("niri")).unwrap();
+        let rb_cfg = d.join("roadbed/config.kdl");
+        let niri_cfg = d.join("niri/config.kdl");
+        let override_rb = d.join("custom-roadbed.kdl");
+        let override_niri = d.join("custom-niri.kdl");
+
+        std::fs::write(
+            &niri_cfg,
+            "Mod+Shift+S { spawn \"lineside\" \"region\"; }\n",
+        )
+        .unwrap();
+        // roadbed/config.kdl includes niri/config.kdl without an inline region bind.
+        std::fs::write(&rb_cfg, "include \"../niri/config.kdl\"\n").unwrap();
+        assert_eq!(
+            kdl_region_keys(Compositor::Roadbed, None, None, Some(&d)).as_deref(),
+            Some("Super+Shift+S")
+        );
+
+        // An inline bind in roadbed/config.kdl takes priority over niri/config.kdl.
+        std::fs::write(&rb_cfg, "Mod+R { spawn \"lineside\" \"region\"; }\n").unwrap();
+        assert_eq!(
+            kdl_region_keys(Compositor::Roadbed, None, None, Some(&d)).as_deref(),
+            Some("Super+R")
+        );
+
+        // ROADBED_CONFIG takes priority over roadbed/config.kdl.
+        std::fs::write(&override_rb, "Mod+P { spawn \"lineside\" \"region\"; }\n").unwrap();
+        assert_eq!(
+            kdl_region_keys(
+                Compositor::Roadbed,
+                Some(override_rb.clone()),
+                None,
+                Some(&d)
+            )
+            .as_deref(),
+            Some("Super+P")
+        );
+
+        // Stock Niri ignores ROADBED_CONFIG and roadbed/config.kdl.
+        assert_eq!(
+            kdl_region_keys(Compositor::Niri, Some(override_rb), None, Some(&d)).as_deref(),
+            Some("Super+Shift+S")
+        );
+        std::fs::write(&override_niri, "Print { spawn \"lineside\" \"region\"; }\n").unwrap();
+        assert_eq!(
+            kdl_region_keys(Compositor::Niri, None, Some(override_niri), Some(&d)).as_deref(),
+            Some("Print")
+        );
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }

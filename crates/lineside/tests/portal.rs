@@ -290,6 +290,8 @@ impl Rig {
                 .env("XDG_DATA_HOME", dir.join("data"))
                 .env("DBUS_SESSION_BUS_ADDRESS", &address)
                 .env("NIRI_SOCKET", dir.join("no-niri.sock"))
+                .env_remove("ROADBED_SOCKET")
+                .env_remove("ROADBED_SHELL_SOCKET")
                 .env_remove("WAYLAND_DISPLAY")
                 .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
                 .env_remove("SWAYSOCK")

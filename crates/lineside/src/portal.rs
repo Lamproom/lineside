@@ -148,7 +148,7 @@ fn mutter_cursor(portal: u32) -> Option<u32> {
 /// `restore_token` for it, and sends it back when the app shows that token.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Saved {
-    /// The compositor's session (`NIRI_SOCKET`): the next one gives the
+    /// The compositor's session (`ROADBED_SOCKET` or `NIRI_SOCKET`): the next one gives the
     /// same window ids to other windows.
     desk: String,
     source: Source,
@@ -567,9 +567,19 @@ fn log(what: impl std::fmt::Display) {
     eprintln!("lineside portal: {what}");
 }
 
+fn desk_from(roadbed: Option<String>, niri: Option<String>) -> String {
+    roadbed
+        .filter(|s| !s.is_empty())
+        .or_else(|| niri.filter(|s| !s.is_empty()))
+        .unwrap_or_default()
+}
+
 /// The compositor's session, which window ids belong to.
 fn desk() -> String {
-    std::env::var("NIRI_SOCKET").unwrap_or_default()
+    desk_from(
+        std::env::var("ROADBED_SOCKET").ok(),
+        std::env::var("NIRI_SOCKET").ok(),
+    )
 }
 
 #[interface(name = "org.freedesktop.impl.portal.ScreenCast")]
@@ -1311,6 +1321,14 @@ impl ScreenshotPortal {
     }
 }
 
+fn available_targets_for(stock_niri: bool) -> u32 {
+    if stock_niri {
+        // Stock niri does not say where a tiled window is, so none can be cut out.
+        return TARGET_SCREEN | TARGET_AREA;
+    }
+    TARGET_SCREEN | TARGET_WINDOW | TARGET_AREA | TARGET_ACTIVE_WINDOW
+}
+
 #[interface(name = "org.freedesktop.impl.portal.Screenshot")]
 impl ScreenshotPortal {
     async fn screenshot(
@@ -1357,11 +1375,7 @@ impl ScreenshotPortal {
 
     #[zbus(property)]
     async fn available_targets(&self) -> u32 {
-        if crate::capture::on_niri() {
-            // It does not say where a tiled window is, so none can be cut out.
-            return TARGET_SCREEN | TARGET_AREA;
-        }
-        TARGET_SCREEN | TARGET_WINDOW | TARGET_AREA | TARGET_ACTIVE_WINDOW
+        available_targets_for(crate::capture::on_niri())
     }
 
     #[zbus(property, name = "version")]
@@ -1678,5 +1692,42 @@ mod tests {
         assert!(t.asking("/a", "2"));
         assert_eq!(t.asked("/a").as_deref(), Some("2"));
         assert_eq!(t.close("/a"), Some(Left::default()));
+    }
+
+    #[test]
+    fn desk_prefers_non_empty_roadbed_socket() {
+        assert_eq!(
+            desk_from(Some("rb.sock".into()), Some("niri.sock".into())),
+            "rb.sock"
+        );
+        assert_eq!(
+            desk_from(Some(String::new()), Some("niri.sock".into())),
+            "niri.sock"
+        );
+        assert_eq!(desk_from(None, Some("niri.sock".into())), "niri.sock");
+        assert_eq!(desk_from(Some(String::new()), Some(String::new())), "");
+        assert_eq!(desk_from(None, None), "");
+    }
+
+    #[test]
+    fn available_targets_unlocks_windows_on_roadbed() {
+        use bar_anchor::Compositor;
+        let all = TARGET_SCREEN | TARGET_WINDOW | TARGET_AREA | TARGET_ACTIVE_WINDOW;
+        assert_eq!(
+            available_targets_for(crate::capture::is_stock_niri(Some(Compositor::Niri))),
+            TARGET_SCREEN | TARGET_AREA
+        );
+        for kind in [
+            Some(Compositor::Roadbed),
+            Some(Compositor::Hyprland),
+            Some(Compositor::Sway),
+            None,
+        ] {
+            assert_eq!(
+                available_targets_for(crate::capture::is_stock_niri(kind)),
+                all,
+                "{kind:?}"
+            );
+        }
     }
 }

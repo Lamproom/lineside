@@ -108,6 +108,8 @@ impl Rig {
             // Nor its notifications: a withheld shot sends one.
             .env("DBUS_SESSION_BUS_ADDRESS", "disabled:")
             .env_remove("NIRI_SOCKET")
+            .env_remove("ROADBED_SOCKET")
+            .env_remove("ROADBED_SHELL_SOCKET")
             .env_remove("SWAYSOCK")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
