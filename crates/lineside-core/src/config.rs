@@ -51,10 +51,10 @@ pub enum TidyAction {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum CaptureBackend {
-    /// Built-in zwlr-screencopy-v1 when advertised, else grim.
+    /// Built-in `ext-image-copy-capture-v1` or `zwlr-screencopy-v1` when advertised, else grim.
     #[default]
     Auto,
-    /// Require built-in zwlr-screencopy-v1.
+    /// Require built-in `ext-image-copy-capture-v1` or `zwlr-screencopy-v1`.
     Builtin,
     /// Always run grim.
     Grim,

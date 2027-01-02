@@ -18,7 +18,8 @@ read_text = true
 # granted secrets) on outgoing copies only, never on the kept shot.
 redact = true
 # How the screen is frozen before a pick: "auto" (built-in
-# zwlr-screencopy-v1 when advertised, else grim), "builtin", or "grim".
+# ext-image-copy-capture-v1 or zwlr-screencopy-v1 when advertised, else grim),
+# "builtin", or "grim".
 capture = "auto"
 
 [shim]

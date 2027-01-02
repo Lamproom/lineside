@@ -110,7 +110,7 @@ Commits are conventional, scoped by area: `core`, `pick`, `store`, `share`,
 Linux only (`platforms` in `docs/assets/suite.toml`), on niri (Nate's
 desktop), Hyprland and sway. The desk comes from the compositor's socket
 through `bar_anchor` (`capture::read_desk`), the freeze from
-zwlr-screencopy with `grim` behind it, and shares through Lineside's own
+zwlr-screencopy (preferring `ext-image-copy-capture-v1`) with `grim` behind it, and shares through Lineside's own
 portal on niri, xdg-desktop-portal-hyprland, or xdg-desktop-portal-wlr
 (`--wlr`). niri gives no position for a tiled window, so a rule about
 windows needs a case for one it knows of but cannot place

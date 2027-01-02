@@ -1,6 +1,6 @@
 //! The outside world a shot needs: the desk from the compositor, the frame from
-//! `zwlr-screencopy-v1` (or `grim` fallback), the clipboard fallback
-//! (`wl-copy`), and the `current.png` links.
+//! `ext-image-copy-capture-v1` (falling back to `zwlr-screencopy-v1` and
+//! `grim`), the clipboard fallback (`wl-copy`), and the `current.png` links.
 
 use anyhow::{Context, Result, anyhow, bail};
 use lineside_core::config::CaptureBackend;
@@ -270,8 +270,9 @@ fn to_geom_monitor(m: bar_anchor::Monitor) -> geom::Monitor {
 }
 
 /// Captures the whole desk into `out` (a binary PPM) using the configured
-/// backend: native `zwlr-screencopy-v1` on `Auto` (falling back to `grim`)
-/// and `Builtin`, or always `grim` on `Grim`.
+/// backend: native `ext-image-copy-capture-v1` (falling back to
+/// `zwlr-screencopy-v1`, then `grim`) on `Auto`, native capture only on
+/// `Builtin`, or always `grim` on `Grim`.
 pub fn grab(out: &Path, monitors: &[geom::Monitor], backend: CaptureBackend) -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     let _ = monitors;

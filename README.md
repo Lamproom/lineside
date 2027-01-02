@@ -289,7 +289,8 @@ chooser_cmd = lineside share-pick --wlr
 
 ### Coming from grim, slurp and swappy
 
-Lineside captures natively with `zwlr-screencopy-v1`, owns clipboard selections
+Lineside captures natively with `ext-image-copy-capture-v1` (or
+`zwlr-screencopy-v1`), owns clipboard selections
 natively with `ext-data-control-v1` (or `zwlr-data-control-v1`), notifies over
 session D-Bus, and includes a built-in Quick Annotate editor. `grim`,
 `wl-clipboard` and `swappy`/`satty` remain optional fallbacks. Swap your

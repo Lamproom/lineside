@@ -1,10 +1,11 @@
-//! Native Wayland screen capture through `zwlr-screencopy-v1`.
+//! Native Wayland screen capture through `ext-image-copy-capture-v1`, falling
+//! back to `zwlr-screencopy-v1`.
 //!
 //! Grabs every advertised `wl_output` into an anonymous shared-memory buffer,
-//! applies `Y_INVERT` and all eight `wl_output::Transform` orientations,
-//! composites all outputs into the combined logical bounding box at the
-//! highest output scale (matching `grim -t ppm`), and writes a binary PPM
-//! atomically.
+//! applies `Y_INVERT` (for `zwlr-screencopy-v1`) and all eight
+//! `wl_output::Transform` orientations, composites all outputs into the
+//! combined logical bounding box at the highest output scale (matching
+//! `grim -t ppm`), and writes a binary PPM atomically.
 
 use anyhow::{Context, Result, anyhow, bail};
 use lineside_core::geom::{self, Rect};
@@ -19,6 +20,13 @@ use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_output, wl_registry, wl_shm, wl_shm_pool,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::ext::image_capture_source::v1::client::{
+    ext_image_capture_source_v1, ext_output_image_capture_source_manager_v1,
+};
+use wayland_protocols::ext::image_copy_capture::v1::client::{
+    ext_image_copy_capture_frame_v1, ext_image_copy_capture_manager_v1,
+    ext_image_copy_capture_session_v1,
+};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1,
@@ -194,12 +202,54 @@ struct FrameState {
     failed: bool,
 }
 
+#[derive(Debug, Default, Clone)]
+struct ExtConstraints {
+    size: Option<(u32, u32)>,
+    shm_formats: Vec<PixelFormat>,
+}
+
+#[derive(Debug, Default)]
+struct ExtSessionState {
+    pending: ExtConstraints,
+    committed: Option<ExtConstraints>,
+    generation: u64,
+    stopped: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtFailure {
+    Unknown,
+    BufferConstraints,
+    Stopped,
+}
+
+#[derive(Debug)]
+struct ExtFrameState {
+    transform: wl_output::Transform,
+    ready: bool,
+    failed: Option<ExtFailure>,
+}
+
+impl Default for ExtFrameState {
+    fn default() -> Self {
+        Self {
+            transform: wl_output::Transform::Normal,
+            ready: false,
+            failed: None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     globals: Vec<(u32, String, u32)>,
     outputs: Vec<OutputInfo>,
     xdg_outputs: Vec<zxdg_output_v1::ZxdgOutputV1>,
     frame: FrameState,
+    ext_session_id: u64,
+    ext_session: ExtSessionState,
+    ext_frame_id: u64,
+    ext_frame: ExtFrameState,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -274,6 +324,7 @@ impl Dispatch<wl_callback::WlCallback, std::sync::Arc<std::sync::atomic::AtomicB
 }
 
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_EXT_ATTEMPTS: usize = 3;
 
 fn dispatch_until(
     conn: &Connection,
@@ -362,6 +413,115 @@ impl Dispatch<zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1, ()> for State
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+    }
+}
+
+impl Dispatch<ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1, ()>
+    for State
+{
+    fn event(
+        _state: &mut Self,
+        _proxy: &ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
+        _event: ext_output_image_capture_source_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ext_image_capture_source_v1::ExtImageCaptureSourceV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+        _event: ext_image_capture_source_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1,
+        _event: ext_image_copy_capture_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, u64> for State {
+    fn event(
+        state: &mut Self,
+        _proxy: &ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
+        event: ext_image_copy_capture_session_v1::Event,
+        id: &u64,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if *id != state.ext_session_id {
+            return;
+        }
+        match event {
+            ext_image_copy_capture_session_v1::Event::BufferSize { width, height } => {
+                state.ext_session.pending.size = Some((width, height));
+            }
+            ext_image_copy_capture_session_v1::Event::ShmFormat { format } => {
+                if let Some(format) = PixelFormat::from_wl_shm(format) {
+                    state.ext_session.pending.shm_formats.push(format);
+                }
+            }
+            ext_image_copy_capture_session_v1::Event::Done => {
+                state.ext_session.committed = Some(std::mem::take(&mut state.ext_session.pending));
+                state.ext_session.generation += 1;
+            }
+            ext_image_copy_capture_session_v1::Event::Stopped => {
+                state.ext_session.stopped = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, u64> for State {
+    fn event(
+        state: &mut Self,
+        _proxy: &ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1,
+        event: ext_image_copy_capture_frame_v1::Event,
+        id: &u64,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if *id != state.ext_frame_id {
+            return;
+        }
+        match event {
+            ext_image_copy_capture_frame_v1::Event::Transform { transform } => {
+                state.ext_frame.transform = match transform {
+                    WEnum::Value(t) => t,
+                    WEnum::Unknown(_) => wl_output::Transform::Normal,
+                };
+            }
+            ext_image_copy_capture_frame_v1::Event::Ready => {
+                state.ext_frame.ready = true;
+            }
+            ext_image_copy_capture_frame_v1::Event::Failed { reason } => {
+                state.ext_frame.failed = Some(match reason {
+                    WEnum::Value(
+                        ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints,
+                    ) => ExtFailure::BufferConstraints,
+                    WEnum::Value(ext_image_copy_capture_frame_v1::FailureReason::Stopped) => {
+                        ExtFailure::Stopped
+                    }
+                    _ => ExtFailure::Unknown,
+                });
+            }
+            _ => {}
+        }
     }
 }
 
@@ -755,18 +915,20 @@ fn write_ppm_atomic(out: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<(
     Ok(())
 }
 
-/// Returns `true` if the Wayland compositor advertises `zwlr_screencopy_manager_v1`
-/// and `wl_shm`.
-pub fn available() -> bool {
-    let Ok(conn) = Connection::connect_to_env() else {
-        return false;
-    };
+/// Reports which native Wayland capture protocol the compositor advertises,
+/// preferring `ext-image-copy-capture-v1` over `zwlr-screencopy-v1`.
+pub fn protocol() -> Option<&'static str> {
+    let conn = Connection::connect_to_env().ok()?;
+    protocol_on(&conn)
+}
+
+fn protocol_on(conn: &Connection) -> Option<&'static str> {
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
     let _reg = conn.display().get_registry(&qh, ());
     let mut state = State::default();
     if roundtrip_deadline(
-        &conn,
+        conn,
         &mut queue,
         &mut state,
         &qh,
@@ -774,29 +936,375 @@ pub fn available() -> bool {
     )
     .is_err()
     {
-        return false;
+        return None;
     }
-    let has_screencopy = state
+    let has_shm = state.globals.iter().any(|(_, i, _)| i == "wl_shm");
+    if !has_shm {
+        return None;
+    }
+    let has_ext_mgr = state
         .globals
         .iter()
-        .any(|(_, i, _)| i == "zwlr_screencopy_manager_v1");
-    let has_shm = state.globals.iter().any(|(_, i, _)| i == "wl_shm");
-    has_screencopy && has_shm
+        .any(|(_, i, _)| i == "ext_image_copy_capture_manager_v1");
+    let has_ext_src = state
+        .globals
+        .iter()
+        .any(|(_, i, _)| i == "ext_output_image_capture_source_manager_v1");
+    if has_ext_mgr && has_ext_src {
+        Some("ext-image-copy-capture-v1")
+    } else if state
+        .globals
+        .iter()
+        .any(|(_, i, _)| i == "zwlr_screencopy_manager_v1")
+    {
+        Some("zwlr-screencopy-v1")
+    } else {
+        None
+    }
 }
 
-/// Captures the whole desk via `zwlr-screencopy-v1`, returning `Ok(false)` when
-/// Wayland or the screencopy protocol is unavailable (so `auto` mode can fall
-/// back to `grim`).
+fn output_scale_hint(out: &OutputInfo, monitors: &[geom::Monitor]) -> f64 {
+    out.resolved_name()
+        .and_then(|name| monitors.iter().find(|m| m.name == name))
+        .map(|m| m.scale)
+        .filter(|s| *s > 0.0)
+        .unwrap_or(out.wl_scale.max(1) as f64)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_ext(
+    conn: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    qh: &QueueHandle<State>,
+    registry: &wl_registry::WlRegistry,
+    shm: &wl_shm::WlShm,
+    ext_mgr_global: (u32, u32),
+    ext_src_global: (u32, u32),
+    monitors: &[geom::Monitor],
+    deadline: Instant,
+) -> Result<Vec<CapturedOutput>> {
+    let ext_mgr: ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1 =
+        registry.bind(ext_mgr_global.0, ext_mgr_global.1, qh, ());
+    let output_source_mgr: ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1 =
+        registry.bind(ext_src_global.0, ext_src_global.1, qh, ());
+
+    let res = (|| -> Result<Vec<CapturedOutput>> {
+        let mut captured = Vec::with_capacity(state.outputs.len());
+        for idx in 0..state.outputs.len() {
+            let logical = match state.outputs[idx].logical_rect(monitors) {
+                Some(r) if !r.is_empty() => r,
+                _ => continue,
+            };
+            let scale_hint = output_scale_hint(&state.outputs[idx], monitors);
+
+            state.ext_session_id += 1;
+            let session_id = state.ext_session_id;
+            state.ext_session = ExtSessionState::default();
+            let source = output_source_mgr.create_source(&state.outputs[idx].proxy, qh, ());
+            let session = ext_mgr.create_session(
+                &source,
+                ext_image_copy_capture_manager_v1::Options::empty(),
+                qh,
+                session_id,
+            );
+
+            let out_res = (|| -> Result<CapturedOutput> {
+                dispatch_until(conn, queue, state, deadline, |s| {
+                    s.ext_session.stopped || s.ext_session.committed.is_some()
+                })
+                .context("waiting for image-copy-capture constraints")?;
+                if state.ext_session.stopped {
+                    bail!("image-copy-capture session stopped before sending constraints");
+                }
+
+                for attempt in 0..MAX_EXT_ATTEMPTS {
+                    let used_gen = state.ext_session.generation;
+                    let constraints =
+                        state.ext_session.committed.as_ref().ok_or_else(|| {
+                            anyhow!("image-copy-capture session sent no constraints")
+                        })?;
+                    let (width, height) = constraints
+                        .size
+                        .ok_or_else(|| anyhow!("image-copy-capture session sent no buffer_size"))?;
+                    let w_i32 = i32::try_from(width)
+                        .ok()
+                        .filter(|&w| w > 0)
+                        .ok_or_else(|| anyhow!("invalid image-copy-capture width {width}"))?;
+                    let h_i32 = i32::try_from(height)
+                        .ok()
+                        .filter(|&h| h > 0)
+                        .ok_or_else(|| anyhow!("invalid image-copy-capture height {height}"))?;
+                    let format = constraints
+                        .shm_formats
+                        .iter()
+                        .copied()
+                        .next()
+                        .ok_or_else(|| anyhow!("compositor offered no supported wl_shm format"))?;
+                    let min_stride = (width as usize)
+                        .checked_mul(format.bytes_per_pixel())
+                        .ok_or_else(|| anyhow!("image-copy-capture width overflow"))?;
+                    let stride = min_stride
+                        .checked_add(3)
+                        .map(|n| n & !3)
+                        .ok_or_else(|| anyhow!("image-copy-capture stride overflow"))?;
+                    let stride_i32 =
+                        i32::try_from(stride).context("image-copy-capture stride exceeds i32")?;
+                    let stride_u32 =
+                        u32::try_from(stride).context("image-copy-capture stride exceeds u32")?;
+                    let byte_len = stride
+                        .checked_mul(height as usize)
+                        .ok_or_else(|| anyhow!("image-copy-capture buffer size overflow"))?;
+                    let pool_size =
+                        i32::try_from(byte_len).context("image-copy-capture pool exceeds i32")?;
+
+                    let (fd, mapping) = MmapGuard::create(byte_len)?;
+                    let pool = shm.create_pool(fd.as_fd(), pool_size, qh, ());
+                    let buffer =
+                        pool.create_buffer(0, w_i32, h_i32, stride_i32, format.to_wl_shm(), qh, ());
+                    state.ext_frame_id += 1;
+                    let frame_id = state.ext_frame_id;
+                    state.ext_frame = ExtFrameState::default();
+                    let frame = session.create_frame(qh, frame_id);
+                    frame.attach_buffer(&buffer);
+                    frame.damage_buffer(0, 0, w_i32, h_i32);
+                    frame.capture();
+
+                    let wait_res = dispatch_until(conn, queue, state, deadline, |s| {
+                        s.ext_frame.ready || s.ext_frame.failed.is_some() || s.ext_session.stopped
+                    });
+                    let succeeded =
+                        wait_res.is_ok() && state.ext_frame.ready && !state.ext_session.stopped;
+                    let frame_transform = state.ext_frame.transform;
+                    let failure = state.ext_frame.failed;
+                    let stopped = state.ext_session.stopped;
+                    let pixels = if succeeded {
+                        mapping.as_slice().to_vec()
+                    } else {
+                        Vec::new()
+                    };
+
+                    frame.destroy();
+                    buffer.destroy();
+                    pool.destroy();
+                    drop(mapping);
+                    drop(fd);
+
+                    wait_res.context("waiting for image-copy-capture frame")?;
+                    if succeeded {
+                        return Ok(CapturedOutput {
+                            logical,
+                            scale_hint,
+                            format,
+                            width,
+                            height,
+                            stride: stride_u32,
+                            transform: frame_transform,
+                            y_invert: false,
+                            pixels,
+                        });
+                    }
+                    if stopped || failure == Some(ExtFailure::Stopped) {
+                        bail!("image-copy-capture session stopped during capture");
+                    }
+                    let has_retry = attempt + 1 < MAX_EXT_ATTEMPTS;
+                    match failure {
+                        Some(ExtFailure::BufferConstraints) if has_retry => {
+                            if state.ext_session.generation == used_gen {
+                                dispatch_until(conn, queue, state, deadline, |s| {
+                                    s.ext_session.generation > used_gen || s.ext_session.stopped
+                                })
+                                .context("waiting for updated image-copy-capture constraints")?;
+                            }
+                            if state.ext_session.stopped {
+                                bail!(
+                                    "image-copy-capture session stopped while updating constraints"
+                                );
+                            }
+                            continue;
+                        }
+                        Some(ExtFailure::Unknown) if has_retry => continue,
+                        Some(ExtFailure::BufferConstraints) => {
+                            bail!("image-copy-capture buffer constraints kept changing")
+                        }
+                        _ => bail!("compositor reported image-copy-capture frame failure"),
+                    }
+                }
+                bail!("image-copy-capture failed after {MAX_EXT_ATTEMPTS} attempts")
+            })();
+
+            session.destroy();
+            source.destroy();
+            captured.push(out_res?);
+        }
+        if captured.is_empty() {
+            bail!("no outputs captured via ext-image-copy-capture-v1");
+        }
+        Ok(captured)
+    })();
+
+    ext_mgr.destroy();
+    output_source_mgr.destroy();
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_wlr(
+    conn: &Connection,
+    queue: &mut EventQueue<State>,
+    state: &mut State,
+    qh: &QueueHandle<State>,
+    registry: &wl_registry::WlRegistry,
+    shm: &wl_shm::WlShm,
+    wlr_mgr_global: (u32, u32),
+    monitors: &[geom::Monitor],
+    deadline: Instant,
+) -> Result<Vec<CapturedOutput>> {
+    let manager: zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1 =
+        registry.bind(wlr_mgr_global.0, wlr_mgr_global.1, qh, ());
+    let need_buffer_done = manager.version() >= 3;
+
+    let res = (|| -> Result<Vec<CapturedOutput>> {
+        let mut captured = Vec::with_capacity(state.outputs.len());
+        for idx in 0..state.outputs.len() {
+            let logical = match state.outputs[idx].logical_rect(monitors) {
+                Some(r) if !r.is_empty() => r,
+                _ => continue,
+            };
+            let transform = state.outputs[idx].transform;
+            let scale_hint = output_scale_hint(&state.outputs[idx], monitors);
+
+            state.frame = FrameState::default();
+            let frame = manager.capture_output(0, &state.outputs[idx].proxy, qh, ());
+            if let Err(e) = dispatch_until(conn, queue, state, deadline, |s| {
+                s.frame.failed
+                    || if need_buffer_done {
+                        s.frame.buffer_done
+                    } else {
+                        !s.frame.offers.is_empty()
+                    }
+            }) {
+                frame.destroy();
+                return Err(e.context("waiting for screencopy buffer info"));
+            }
+            if state.frame.failed {
+                frame.destroy();
+                bail!("compositor failed screencopy capture");
+            }
+            let Some(offer) = state.frame.offers.iter().copied().next() else {
+                frame.destroy();
+                bail!("compositor offered no supported wl_shm format");
+            };
+            let min_stride = (offer.width as usize)
+                .checked_mul(offer.format.bytes_per_pixel())
+                .ok_or_else(|| anyhow!("screencopy width overflow"));
+            let min_stride = match min_stride {
+                Ok(v) => v,
+                Err(e) => {
+                    frame.destroy();
+                    return Err(e);
+                }
+            };
+            if offer.width == 0 || offer.height == 0 || (offer.stride as usize) < min_stride {
+                frame.destroy();
+                bail!(
+                    "invalid screencopy buffer geometry {}x{} stride {}",
+                    offer.width,
+                    offer.height,
+                    offer.stride
+                );
+            }
+            let byte_len = match (offer.stride as usize).checked_mul(offer.height as usize) {
+                Some(v) => v,
+                None => {
+                    frame.destroy();
+                    bail!("screencopy buffer size overflow");
+                }
+            };
+            let pool_size = match i32::try_from(byte_len) {
+                Ok(v) => v,
+                Err(e) => {
+                    frame.destroy();
+                    return Err(e).context("screencopy pool exceeds i32");
+                }
+            };
+
+            let (fd, mapping) = match MmapGuard::create(byte_len) {
+                Ok(v) => v,
+                Err(e) => {
+                    frame.destroy();
+                    return Err(e);
+                }
+            };
+            let pool = shm.create_pool(fd.as_fd(), pool_size, qh, ());
+            let buffer = pool.create_buffer(
+                0,
+                offer.width as i32,
+                offer.height as i32,
+                offer.stride as i32,
+                offer.format.to_wl_shm(),
+                qh,
+                (),
+            );
+            frame.copy(&buffer);
+            let copy_res = dispatch_until(conn, queue, state, deadline, |s| {
+                s.frame.ready || s.frame.failed
+            });
+            let failed = copy_res.is_err() || state.frame.failed;
+            let y_invert = state.frame.y_invert;
+            let pixels = if failed {
+                Vec::new()
+            } else {
+                mapping.as_slice().to_vec()
+            };
+            frame.destroy();
+            buffer.destroy();
+            pool.destroy();
+            drop(mapping);
+            drop(fd);
+            copy_res.context("waiting for screencopy frame")?;
+            if failed {
+                bail!("compositor reported screencopy frame failure");
+            }
+            captured.push(CapturedOutput {
+                logical,
+                scale_hint,
+                format: offer.format,
+                width: offer.width,
+                height: offer.height,
+                stride: offer.stride,
+                transform,
+                y_invert,
+                pixels,
+            });
+        }
+        if captured.is_empty() {
+            bail!("no outputs captured via zwlr-screencopy-v1");
+        }
+        Ok(captured)
+    })();
+
+    manager.destroy();
+    res
+}
+
+/// Captures the whole desk via `ext-image-copy-capture-v1` (or
+/// `zwlr-screencopy-v1`), returning `Ok(false)` when Wayland or both capture
+/// protocols are unavailable (so `auto` mode can fall back to `grim`).
 pub fn try_grab(out: &Path, monitors: &[geom::Monitor]) -> Result<bool> {
     let Ok(conn) = Connection::connect_to_env() else {
         return Ok(false);
     };
+    try_grab_on(&conn, out, monitors)
+}
+
+fn try_grab_on(conn: &Connection, out: &Path, monitors: &[geom::Monitor]) -> Result<bool> {
     let deadline = Instant::now() + CAPTURE_TIMEOUT;
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
     let registry = conn.display().get_registry(&qh, ());
     let mut state = State::default();
-    roundtrip_deadline(&conn, &mut queue, &mut state, &qh, deadline)
+    roundtrip_deadline(conn, &mut queue, &mut state, &qh, deadline)
         .context("reading Wayland globals")?;
 
     let shm_g = state
@@ -804,17 +1312,30 @@ pub fn try_grab(out: &Path, monitors: &[geom::Monitor]) -> Result<bool> {
         .iter()
         .find(|(_, i, _)| i == "wl_shm")
         .map(|(n, _, v)| (*n, (*v).min(1)));
-    let mgr_g = state
+    let ext_mgr_g = state
+        .globals
+        .iter()
+        .find(|(_, i, _)| i == "ext_image_copy_capture_manager_v1")
+        .map(|(n, _, v)| (*n, (*v).min(1)));
+    let ext_src_g = state
+        .globals
+        .iter()
+        .find(|(_, i, _)| i == "ext_output_image_capture_source_manager_v1")
+        .map(|(n, _, v)| (*n, (*v).min(1)));
+    let wlr_mgr_g = state
         .globals
         .iter()
         .find(|(_, i, _)| i == "zwlr_screencopy_manager_v1")
         .map(|(n, _, v)| (*n, (*v).min(3)));
-    let (Some((shm_name, shm_ver)), Some((mgr_name, mgr_ver))) = (shm_g, mgr_g) else {
+    let ext_globals = ext_mgr_g.zip(ext_src_g);
+    let Some((shm_name, shm_ver)) = shm_g else {
         return Ok(false);
     };
+    if ext_globals.is_none() && wlr_mgr_g.is_none() {
+        return Ok(false);
+    }
+
     let shm: wl_shm::WlShm = registry.bind(shm_name, shm_ver, &qh, ());
-    let manager: zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1 =
-        registry.bind(mgr_name, mgr_ver, &qh, ());
     let xdg_mgr: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1> = state
         .globals
         .iter()
@@ -835,142 +1356,91 @@ pub fn try_grab(out: &Path, monitors: &[geom::Monitor]) -> Result<bool> {
         let proxy: wl_output::WlOutput = registry.bind(name, version, &qh, idx);
         state.outputs.push(OutputInfo::new(proxy));
     }
-    roundtrip_deadline(&conn, &mut queue, &mut state, &qh, deadline)
-        .context("reading wl_output metadata")?;
+    let meta_res = (|| -> Result<()> {
+        roundtrip_deadline(conn, &mut queue, &mut state, &qh, deadline)
+            .context("reading wl_output metadata")?;
 
-    if let Some(mgr) = &xdg_mgr {
-        for (idx, o) in state.outputs.iter().enumerate() {
-            let xdg = mgr.get_xdg_output(&o.proxy, &qh, idx);
-            state.xdg_outputs.push(xdg);
+        if let Some(mgr) = &xdg_mgr {
+            for (idx, o) in state.outputs.iter().enumerate() {
+                let xdg = mgr.get_xdg_output(&o.proxy, &qh, idx);
+                state.xdg_outputs.push(xdg);
+            }
+            roundtrip_deadline(conn, &mut queue, &mut state, &qh, deadline)
+                .context("reading xdg_output metadata")?;
         }
-        roundtrip_deadline(&conn, &mut queue, &mut state, &qh, deadline)
-            .context("reading xdg_output metadata")?;
-    }
+        Ok(())
+    })();
 
-    let mut captured = Vec::with_capacity(state.outputs.len());
-    for idx in 0..state.outputs.len() {
-        let logical = match state.outputs[idx].logical_rect(monitors) {
-            Some(r) if !r.is_empty() => r,
-            _ => continue,
-        };
-        let transform = state.outputs[idx].transform;
-        let scale_hint = state.outputs[idx]
-            .resolved_name()
-            .and_then(|name| monitors.iter().find(|m| m.name == name))
-            .map(|m| m.scale)
-            .filter(|s| *s > 0.0)
-            .unwrap_or(state.outputs[idx].wl_scale.max(1) as f64);
-
-        state.frame = FrameState::default();
-        let frame = manager.capture_output(0, &state.outputs[idx].proxy, &qh, ());
-        let need_buffer_done = manager.version() >= 3;
-        if let Err(e) = dispatch_until(&conn, &mut queue, &mut state, deadline, |s| {
-            s.frame.failed
-                || if need_buffer_done {
-                    s.frame.buffer_done
-                } else {
-                    !s.frame.offers.is_empty()
+    let capture_res = meta_res.and_then(|()| {
+        if let Some((ext_mgr_g, ext_src_g)) = ext_globals {
+            match capture_ext(
+                conn,
+                &mut queue,
+                &mut state,
+                &qh,
+                &registry,
+                &shm,
+                ext_mgr_g,
+                ext_src_g,
+                monitors,
+                deadline,
+            ) {
+                Ok(c) => Ok(c),
+                Err(ext_err) => {
+                    if let Some(wlr_g) = wlr_mgr_g {
+                        eprintln!(
+                            "lineside: ext-image-copy-capture-v1 failed ({ext_err:#}); trying zwlr-screencopy-v1"
+                        );
+                        capture_wlr(
+                            conn,
+                            &mut queue,
+                            &mut state,
+                            &qh,
+                            &registry,
+                            &shm,
+                            wlr_g,
+                            monitors,
+                            Instant::now() + CAPTURE_TIMEOUT,
+                        )
+                    } else {
+                        Err(ext_err)
+                    }
                 }
-        }) {
-            frame.destroy();
-            return Err(e.context("waiting for screencopy buffer info"));
-        }
-        if state.frame.failed {
-            frame.destroy();
-            bail!("compositor failed screencopy capture");
-        }
-        let offer = state
-            .frame
-            .offers
-            .iter()
-            .copied()
-            .next()
-            .ok_or_else(|| anyhow!("compositor offered no supported wl_shm format"))?;
-        let min_stride = (offer.width as usize)
-            .checked_mul(offer.format.bytes_per_pixel())
-            .ok_or_else(|| anyhow!("screencopy width overflow"))?;
-        if offer.width == 0 || offer.height == 0 || (offer.stride as usize) < min_stride {
-            frame.destroy();
-            bail!(
-                "invalid screencopy buffer geometry {}x{} stride {}",
-                offer.width,
-                offer.height,
-                offer.stride
-            );
-        }
-        let byte_len = (offer.stride as usize)
-            .checked_mul(offer.height as usize)
-            .ok_or_else(|| anyhow!("screencopy buffer size overflow"))?;
-        let pool_size = i32::try_from(byte_len).context("screencopy pool exceeds i32")?;
-
-        let (fd, mapping) = MmapGuard::create(byte_len)?;
-        let pool = shm.create_pool(fd.as_fd(), pool_size, &qh, ());
-        let buffer = pool.create_buffer(
-            0,
-            offer.width as i32,
-            offer.height as i32,
-            offer.stride as i32,
-            offer.format.to_wl_shm(),
-            &qh,
-            (),
-        );
-        frame.copy(&buffer);
-        let copy_res = dispatch_until(&conn, &mut queue, &mut state, deadline, |s| {
-            s.frame.ready || s.frame.failed
-        });
-        let failed = copy_res.is_err() || state.frame.failed;
-        let y_invert = state.frame.y_invert;
-        let pixels = if failed {
-            Vec::new()
+            }
         } else {
-            mapping.as_slice().to_vec()
-        };
-        frame.destroy();
-        buffer.destroy();
-        pool.destroy();
-        drop(mapping);
-        drop(fd);
-        copy_res.context("waiting for screencopy frame")?;
-        if failed {
-            bail!("compositor reported screencopy frame failure");
+            let wlr_g = wlr_mgr_g.expect("checked above");
+            capture_wlr(
+                conn, &mut queue, &mut state, &qh, &registry, &shm, wlr_g, monitors, deadline,
+            )
         }
-        captured.push(CapturedOutput {
-            logical,
-            scale_hint,
-            format: offer.format,
-            width: offer.width,
-            height: offer.height,
-            stride: offer.stride,
-            transform,
-            y_invert,
-            pixels,
-        });
-    }
+    });
 
     for xdg in state.xdg_outputs.drain(..) {
         xdg.destroy();
     }
     for o in state.outputs.drain(..) {
-        o.proxy.release();
+        if o.proxy.version() >= 3 {
+            o.proxy.release();
+        }
     }
     if let Some(mgr) = xdg_mgr {
         mgr.destroy();
     }
-    manager.destroy();
     let _ = conn.flush();
 
-    if captured.is_empty() {
-        bail!("no outputs captured via zwlr-screencopy-v1");
-    }
+    let captured = capture_res?;
     let (canvas_w, canvas_h, canvas) = composite(&captured, monitors)?;
     write_ppm_atomic(out, canvas_w, canvas_h, &canvas)?;
     Ok(true)
 }
 
-/// Captures the whole desk via `zwlr-screencopy-v1`, failing when unavailable.
+/// Captures the whole desk via `ext-image-copy-capture-v1` or
+/// `zwlr-screencopy-v1`, failing when neither is available.
 pub fn grab(out: &Path, monitors: &[geom::Monitor]) -> Result<()> {
     if !try_grab(out, monitors)? {
-        bail!("zwlr-screencopy-v1 is not available on this Wayland session");
+        bail!(
+            "neither ext-image-copy-capture-v1 nor zwlr-screencopy-v1 is available on this Wayland session"
+        );
     }
     Ok(())
 }
@@ -1130,5 +1600,639 @@ mod tests {
         assert_eq!(&rgb[3 * 3..3 * 3 + 3], &[255, 0, 0]);
         assert_eq!(&rgb[4 * 3..4 * 3 + 3], &[0, 0, 255]);
         assert_eq!(&rgb[7 * 3..7 * 3 + 3], &[0, 0, 255]);
+    }
+
+    mod fake_server {
+        use super::*;
+        use std::collections::{HashMap, VecDeque};
+        use std::os::unix::net::UnixStream;
+
+        pub fn push_u32(buf: &mut Vec<u8>, v: u32) {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+
+        pub fn push_i32(buf: &mut Vec<u8>, v: i32) {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+
+        pub fn push_str(buf: &mut Vec<u8>, s: &str) {
+            let bytes = s.as_bytes();
+            let len = bytes.len() + 1;
+            push_u32(buf, len as u32);
+            buf.extend_from_slice(bytes);
+            buf.push(0);
+            let pad = (4 - (len % 4)) % 4;
+            buf.extend(std::iter::repeat_n(0u8, pad));
+        }
+
+        pub fn read_u32(msg: &[u8], off: &mut usize) -> u32 {
+            let v = u32::from_le_bytes(msg[*off..*off + 4].try_into().unwrap());
+            *off += 4;
+            v
+        }
+
+        pub fn read_i32(msg: &[u8], off: &mut usize) -> i32 {
+            let v = i32::from_le_bytes(msg[*off..*off + 4].try_into().unwrap());
+            *off += 4;
+            v
+        }
+
+        pub fn read_str(msg: &[u8], off: &mut usize) -> String {
+            let len = read_u32(msg, off) as usize;
+            let s = std::str::from_utf8(&msg[*off..*off + len - 1])
+                .unwrap()
+                .to_owned();
+            let pad = (4 - (len % 4)) % 4;
+            *off += len + pad;
+            s
+        }
+
+        pub fn send_event(sock: &mut UnixStream, obj: u32, op: u16, payload: &[u8]) {
+            let size = 8 + payload.len();
+            let mut msg = Vec::with_capacity(size);
+            push_u32(&mut msg, obj);
+            push_u32(&mut msg, ((size as u32) << 16) | u32::from(op));
+            msg.extend_from_slice(payload);
+            let _ = sock.write_all(&msg);
+        }
+
+        pub fn recv_chunk(
+            sock: &UnixStream,
+            out: &mut Vec<u8>,
+            fds: &mut VecDeque<OwnedFd>,
+        ) -> bool {
+            let mut data = [0u8; 4096];
+            let mut cmsg_buf = [0u8; 128];
+            let mut iov = libc::iovec {
+                iov_base: data.as_mut_ptr().cast(),
+                iov_len: data.len(),
+            };
+            let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+            hdr.msg_iov = &mut iov;
+            hdr.msg_iovlen = 1;
+            hdr.msg_control = cmsg_buf.as_mut_ptr().cast();
+            hdr.msg_controllen = cmsg_buf.len();
+            let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut hdr, 0) };
+            if n <= 0 {
+                return false;
+            }
+            out.extend_from_slice(&data[..n as usize]);
+            unsafe {
+                let mut cmsg = libc::CMSG_FIRSTHDR(&hdr);
+                while !cmsg.is_null() {
+                    if (*cmsg).cmsg_level == libc::SOL_SOCKET
+                        && (*cmsg).cmsg_type == libc::SCM_RIGHTS
+                    {
+                        let hdr_len = libc::CMSG_LEN(0) as usize;
+                        let count =
+                            ((*cmsg).cmsg_len - hdr_len) / std::mem::size_of::<libc::c_int>();
+                        let ptr = libc::CMSG_DATA(cmsg).cast::<libc::c_int>();
+                        for i in 0..count {
+                            let fd = ptr.add(i).read_unaligned();
+                            fds.push_back(OwnedFd::from_raw_fd(fd));
+                        }
+                    }
+                    cmsg = libc::CMSG_NXTHDR(&hdr, cmsg);
+                }
+            }
+            true
+        }
+
+        pub fn write_fd_bytes(fd: &OwnedFd, offset: i64, bytes: &[u8]) {
+            let n =
+                unsafe { libc::pwrite(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len(), offset) };
+            assert_eq!(n as usize, bytes.len(), "pwrite failed");
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum ObjKind {
+            Registry,
+            Shm,
+            Pool,
+            Buffer,
+            Output,
+            ExtSrcMgr,
+            ExtSource,
+            ExtMgr,
+            ExtSession,
+            ExtFrame,
+            WlrMgr,
+            WlrFrame,
+        }
+
+        #[derive(Clone, Debug)]
+        pub struct PoolInfo {
+            pub fd: std::sync::Arc<OwnedFd>,
+        }
+
+        #[derive(Clone, Debug)]
+        pub struct BufferInfo {
+            pub pool_id: u32,
+            pub offset: i64,
+            pub width: i32,
+            pub height: i32,
+            pub stride: i32,
+            pub format: u32,
+        }
+
+        pub struct Server {
+            pub globals: Vec<(String, u32)>,
+            pub output_mode: (i32, i32),
+            pub output_name: String,
+            pub ext_behavior: ExtBehavior,
+            pub wlr_pixels: Option<Vec<u8>>,
+        }
+
+        pub enum ExtBehavior {
+            None,
+            ConstraintsRetryThenRotate90 { pixels: Vec<u8> },
+            NoShmFormat,
+        }
+
+        pub struct Report {
+            pub frame1_destroyed_before_frame2: bool,
+            pub ext_captures: usize,
+            pub wlr_captures: usize,
+        }
+
+        pub fn spawn(server: Server) -> (Connection, std::thread::JoinHandle<Report>) {
+            let (client_sock, mut srv_sock) = UnixStream::pair().unwrap();
+            let handle = std::thread::spawn(move || {
+                let mut objs: HashMap<u32, ObjKind> = HashMap::new();
+                let mut pools: HashMap<u32, PoolInfo> = HashMap::new();
+                let mut buffers: HashMap<u32, BufferInfo> = HashMap::new();
+                let mut frame_buf: HashMap<u32, u32> = HashMap::new();
+                let mut frame_damaged: HashMap<u32, (i32, i32, i32, i32)> = HashMap::new();
+                let mut raw = Vec::new();
+                let mut fds = VecDeque::new();
+                let mut ext_captures = 0usize;
+                let mut wlr_captures = 0usize;
+                let mut active_ext_frame: Option<u32> = None;
+                let mut first_ext_frame: Option<u32> = None;
+                let mut frame1_destroyed = false;
+                let mut frame1_destroyed_before_frame2 = false;
+                let mut current_ext_session: Option<u32> = None;
+
+                let send_delete_id = |sock: &mut UnixStream, id: u32| {
+                    let mut p = Vec::new();
+                    push_u32(&mut p, id);
+                    send_event(sock, 1, 1, &p);
+                };
+
+                loop {
+                    while raw.len() >= 8 {
+                        let obj = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+                        let size_op = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+                        let size = (size_op >> 16) as usize;
+                        let op = (size_op & 0xffff) as u16;
+                        if raw.len() < size {
+                            break;
+                        }
+                        let msg: Vec<u8> = raw.drain(..size).collect();
+                        let body = &msg[8..];
+                        let mut off = 0usize;
+
+                        if obj == 1 {
+                            match op {
+                                0 => {
+                                    // wl_display.sync
+                                    let cb = read_u32(body, &mut off);
+                                    let mut p = Vec::new();
+                                    push_u32(&mut p, 0);
+                                    send_event(&mut srv_sock, cb, 0, &p);
+                                    send_delete_id(&mut srv_sock, cb);
+                                }
+                                1 => {
+                                    // wl_display.get_registry
+                                    let reg = read_u32(body, &mut off);
+                                    objs.insert(reg, ObjKind::Registry);
+                                    for (i, (iface, ver)) in server.globals.iter().enumerate() {
+                                        let mut p = Vec::new();
+                                        push_u32(&mut p, (i + 1) as u32);
+                                        push_str(&mut p, iface);
+                                        push_u32(&mut p, *ver);
+                                        send_event(&mut srv_sock, reg, 0, &p);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            continue;
+                        }
+
+                        let Some(&kind) = objs.get(&obj) else {
+                            continue;
+                        };
+                        match (kind, op) {
+                            (ObjKind::Registry, 0) => {
+                                let _name = read_u32(body, &mut off);
+                                let iface = read_str(body, &mut off);
+                                let _ver = read_u32(body, &mut off);
+                                let id = read_u32(body, &mut off);
+                                match iface.as_str() {
+                                    "wl_shm" => {
+                                        objs.insert(id, ObjKind::Shm);
+                                    }
+                                    "wl_output" => {
+                                        objs.insert(id, ObjKind::Output);
+                                        let mut geom = Vec::new();
+                                        push_i32(&mut geom, 0);
+                                        push_i32(&mut geom, 0);
+                                        push_i32(&mut geom, 0);
+                                        push_i32(&mut geom, 0);
+                                        push_i32(&mut geom, 0);
+                                        push_str(&mut geom, "Test");
+                                        push_str(&mut geom, "Fake");
+                                        push_i32(&mut geom, wl_output::Transform::Normal as i32);
+                                        send_event(&mut srv_sock, id, 0, &geom);
+
+                                        let mut mode = Vec::new();
+                                        push_u32(&mut mode, 1);
+                                        push_i32(&mut mode, server.output_mode.0);
+                                        push_i32(&mut mode, server.output_mode.1);
+                                        push_i32(&mut mode, 60_000);
+                                        send_event(&mut srv_sock, id, 1, &mode);
+
+                                        let mut scale = Vec::new();
+                                        push_i32(&mut scale, 1);
+                                        send_event(&mut srv_sock, id, 3, &scale);
+
+                                        let mut name = Vec::new();
+                                        push_str(&mut name, &server.output_name);
+                                        send_event(&mut srv_sock, id, 4, &name);
+
+                                        send_event(&mut srv_sock, id, 2, &[]);
+                                    }
+                                    "ext_output_image_capture_source_manager_v1" => {
+                                        objs.insert(id, ObjKind::ExtSrcMgr);
+                                    }
+                                    "ext_image_copy_capture_manager_v1" => {
+                                        objs.insert(id, ObjKind::ExtMgr);
+                                    }
+                                    "zwlr_screencopy_manager_v1" => {
+                                        objs.insert(id, ObjKind::WlrMgr);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            (ObjKind::Shm, 0) => {
+                                // create_pool(id, fd, size)
+                                let id = read_u32(body, &mut off);
+                                let _size = read_i32(body, &mut off);
+                                let fd = fds.pop_front().expect("missing shm fd");
+                                objs.insert(id, ObjKind::Pool);
+                                pools.insert(
+                                    id,
+                                    PoolInfo {
+                                        fd: std::sync::Arc::new(fd),
+                                    },
+                                );
+                            }
+                            (ObjKind::Pool, 0) => {
+                                // create_buffer(id, offset, w, h, stride, format)
+                                let id = read_u32(body, &mut off);
+                                let offset = read_i32(body, &mut off) as i64;
+                                let width = read_i32(body, &mut off);
+                                let height = read_i32(body, &mut off);
+                                let stride = read_i32(body, &mut off);
+                                let format = read_u32(body, &mut off);
+                                objs.insert(id, ObjKind::Buffer);
+                                buffers.insert(
+                                    id,
+                                    BufferInfo {
+                                        pool_id: obj,
+                                        offset,
+                                        width,
+                                        height,
+                                        stride,
+                                        format,
+                                    },
+                                );
+                            }
+                            (ObjKind::Pool, 1) => {
+                                pools.remove(&obj);
+                                objs.remove(&obj);
+                                send_delete_id(&mut srv_sock, obj);
+                            }
+                            (ObjKind::Buffer, 0) => {
+                                buffers.remove(&obj);
+                                objs.remove(&obj);
+                                send_delete_id(&mut srv_sock, obj);
+                            }
+                            (ObjKind::Output, 0)
+                            | (ObjKind::ExtSrcMgr, 1)
+                            | (ObjKind::ExtSource, 0)
+                            | (ObjKind::ExtMgr, 2)
+                            | (ObjKind::ExtSession, 1)
+                            | (ObjKind::WlrMgr, 2)
+                            | (ObjKind::WlrFrame, 1) => {
+                                objs.remove(&obj);
+                                send_delete_id(&mut srv_sock, obj);
+                            }
+                            (ObjKind::ExtSrcMgr, 0) => {
+                                // create_source(source, output)
+                                let id = read_u32(body, &mut off);
+                                objs.insert(id, ObjKind::ExtSource);
+                            }
+                            (ObjKind::ExtMgr, 0) => {
+                                // create_session(session, source, options)
+                                let id = read_u32(body, &mut off);
+                                objs.insert(id, ObjKind::ExtSession);
+                                current_ext_session = Some(id);
+                                match &server.ext_behavior {
+                                    ExtBehavior::None => {}
+                                    ExtBehavior::ConstraintsRetryThenRotate90 { .. } => {
+                                        let mut sz = Vec::new();
+                                        push_u32(&mut sz, 1);
+                                        push_u32(&mut sz, 1);
+                                        send_event(&mut srv_sock, id, 0, &sz);
+
+                                        let mut fmt = Vec::new();
+                                        push_u32(&mut fmt, wl_shm::Format::Xrgb8888 as u32);
+                                        send_event(&mut srv_sock, id, 1, &fmt);
+
+                                        send_event(&mut srv_sock, id, 4, &[]);
+                                    }
+                                    ExtBehavior::NoShmFormat => {
+                                        let mut sz = Vec::new();
+                                        push_u32(&mut sz, 2);
+                                        push_u32(&mut sz, 2);
+                                        send_event(&mut srv_sock, id, 0, &sz);
+                                        send_event(&mut srv_sock, id, 4, &[]);
+                                    }
+                                }
+                            }
+                            (ObjKind::ExtSession, 0) => {
+                                // create_frame(frame)
+                                let id = read_u32(body, &mut off);
+                                assert!(
+                                    active_ext_frame.is_none(),
+                                    "duplicate_frame: previous ext frame was not destroyed"
+                                );
+                                if first_ext_frame.is_none() {
+                                    first_ext_frame = Some(id);
+                                } else if frame1_destroyed {
+                                    frame1_destroyed_before_frame2 = true;
+                                }
+                                active_ext_frame = Some(id);
+                                objs.insert(id, ObjKind::ExtFrame);
+                            }
+                            (ObjKind::ExtFrame, 0) => {
+                                // destroy
+                                if first_ext_frame == Some(obj) {
+                                    frame1_destroyed = true;
+                                }
+                                if active_ext_frame == Some(obj) {
+                                    active_ext_frame = None;
+                                }
+                                frame_buf.remove(&obj);
+                                frame_damaged.remove(&obj);
+                                objs.remove(&obj);
+                                send_delete_id(&mut srv_sock, obj);
+                            }
+                            (ObjKind::ExtFrame, 1) => {
+                                // attach_buffer(buffer)
+                                let buf = read_u32(body, &mut off);
+                                frame_buf.insert(obj, buf);
+                            }
+                            (ObjKind::ExtFrame, 2) => {
+                                // damage_buffer(x, y, w, h)
+                                let x = read_i32(body, &mut off);
+                                let y = read_i32(body, &mut off);
+                                let w = read_i32(body, &mut off);
+                                let h = read_i32(body, &mut off);
+                                frame_damaged.insert(obj, (x, y, w, h));
+                            }
+                            (ObjKind::ExtFrame, 3) => {
+                                // capture
+                                ext_captures += 1;
+                                let buf_id = frame_buf[&obj];
+                                let buf = &buffers[&buf_id];
+                                let dmg = frame_damaged[&obj];
+                                assert_eq!(buf.format, wl_shm::Format::Xrgb8888 as u32);
+                                assert_eq!(dmg, (0, 0, buf.width, buf.height));
+                                if let ExtBehavior::ConstraintsRetryThenRotate90 { pixels } =
+                                    &server.ext_behavior
+                                {
+                                    if ext_captures == 1 {
+                                        assert_eq!((buf.width, buf.height), (1, 1));
+                                        let mut fail = Vec::new();
+                                        push_u32(
+                                            &mut fail,
+                                            ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints as u32,
+                                        );
+                                        send_event(&mut srv_sock, obj, 4, &fail);
+
+                                        let sess = current_ext_session.unwrap();
+                                        let mut sz = Vec::new();
+                                        push_u32(&mut sz, 3);
+                                        push_u32(&mut sz, 2);
+                                        send_event(&mut srv_sock, sess, 0, &sz);
+
+                                        let mut fmt = Vec::new();
+                                        push_u32(&mut fmt, wl_shm::Format::Xrgb8888 as u32);
+                                        send_event(&mut srv_sock, sess, 1, &fmt);
+
+                                        send_event(&mut srv_sock, sess, 4, &[]);
+                                    } else {
+                                        assert_eq!((buf.width, buf.height, buf.stride), (3, 2, 12));
+                                        let pool = &pools[&buf.pool_id];
+                                        write_fd_bytes(&pool.fd, buf.offset, pixels);
+                                        let mut tr = Vec::new();
+                                        push_u32(&mut tr, wl_output::Transform::_90 as u32);
+                                        send_event(&mut srv_sock, obj, 0, &tr);
+                                        send_event(&mut srv_sock, obj, 3, &[]);
+                                    }
+                                }
+                            }
+                            (ObjKind::WlrMgr, 0) => {
+                                // capture_output(frame, overlay_cursor, output)
+                                let id = read_u32(body, &mut off);
+                                objs.insert(id, ObjKind::WlrFrame);
+                                let mut b = Vec::new();
+                                push_u32(&mut b, wl_shm::Format::Xrgb8888 as u32);
+                                push_u32(&mut b, server.output_mode.0 as u32);
+                                push_u32(&mut b, server.output_mode.1 as u32);
+                                push_u32(&mut b, (server.output_mode.0 * 4) as u32);
+                                send_event(&mut srv_sock, id, 0, &b);
+                                send_event(&mut srv_sock, id, 6, &[]);
+                            }
+                            (ObjKind::WlrFrame, 0) => {
+                                // copy(buffer)
+                                wlr_captures += 1;
+                                let buf_id = read_u32(body, &mut off);
+                                let buf = &buffers[&buf_id];
+                                let pool = &pools[&buf.pool_id];
+                                let px = server.wlr_pixels.as_ref().unwrap();
+                                write_fd_bytes(&pool.fd, buf.offset, px);
+                                let mut ready = Vec::new();
+                                push_u32(&mut ready, 0);
+                                push_u32(&mut ready, 0);
+                                push_u32(&mut ready, 0);
+                                send_event(&mut srv_sock, obj, 2, &ready);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !recv_chunk(&srv_sock, &mut raw, &mut fds) {
+                        break;
+                    }
+                }
+                Report {
+                    frame1_destroyed_before_frame2,
+                    ext_captures,
+                    wlr_captures,
+                }
+            });
+            let conn = Connection::from_socket(client_sock).unwrap();
+            (conn, handle)
+        }
+
+        pub fn parse_ppm(path: &Path) -> (u32, u32, Vec<u8>) {
+            let bytes = std::fs::read(path).unwrap();
+            let mut newlines = 0;
+            let mut header_end = 0;
+            for (i, b) in bytes.iter().enumerate() {
+                if *b == b'\n' {
+                    newlines += 1;
+                    if newlines == 3 {
+                        header_end = i + 1;
+                        break;
+                    }
+                }
+            }
+            let header = std::str::from_utf8(&bytes[..header_end]).unwrap();
+            let mut parts = header.split_whitespace();
+            assert_eq!(parts.next(), Some("P6"));
+            let w: u32 = parts.next().unwrap().parse().unwrap();
+            let h: u32 = parts.next().unwrap().parse().unwrap();
+            assert_eq!(parts.next(), Some("255"));
+            (w, h, bytes[header_end..].to_vec())
+        }
+    }
+
+    #[test]
+    fn protocol_detection_prefers_ext_and_requires_output_source_manager() {
+        let cases = [
+            (
+                vec![
+                    ("wl_shm".into(), 1),
+                    ("ext_image_copy_capture_manager_v1".into(), 1),
+                    ("ext_output_image_capture_source_manager_v1".into(), 1),
+                    ("zwlr_screencopy_manager_v1".into(), 3),
+                ],
+                Some("ext-image-copy-capture-v1"),
+            ),
+            (
+                vec![
+                    ("wl_shm".into(), 1),
+                    ("ext_image_copy_capture_manager_v1".into(), 1),
+                    ("zwlr_screencopy_manager_v1".into(), 3),
+                ],
+                Some("zwlr-screencopy-v1"),
+            ),
+            (
+                vec![
+                    ("ext_image_copy_capture_manager_v1".into(), 1),
+                    ("ext_output_image_capture_source_manager_v1".into(), 1),
+                ],
+                None,
+            ),
+        ];
+        for (globals, expected) in cases {
+            let (conn, handle) = fake_server::spawn(fake_server::Server {
+                globals,
+                output_mode: (2, 2),
+                output_name: "TEST-1".into(),
+                ext_behavior: fake_server::ExtBehavior::None,
+                wlr_pixels: None,
+            });
+            assert_eq!(protocol_on(&conn), expected);
+            drop(conn);
+            let _ = handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn ext_capture_handles_transform_and_constraints_retry() {
+        let (bw, bh) = (3u32, 2u32);
+        let color = |bx: u32, by: u32| -> [u8; 3] { [bx as u8 * 40 + 10, by as u8 * 80 + 20, 77] };
+        let mut raw = Vec::with_capacity((bw * bh * 4) as usize);
+        for by in 0..bh {
+            for bx in 0..bw {
+                raw.extend_from_slice(&pack_xrgb(color(bx, by)));
+            }
+        }
+        let (conn, handle) = fake_server::spawn(fake_server::Server {
+            globals: vec![
+                ("wl_shm".into(), 1),
+                ("wl_output".into(), 4),
+                ("ext_image_copy_capture_manager_v1".into(), 1),
+                ("ext_output_image_capture_source_manager_v1".into(), 1),
+            ],
+            output_mode: (bw as i32, bh as i32),
+            output_name: "TEST-1".into(),
+            ext_behavior: fake_server::ExtBehavior::ConstraintsRetryThenRotate90 { pixels: raw },
+            wlr_pixels: None,
+        });
+        let out = std::env::temp_dir().join(format!("lineside-ext-rot-{}.ppm", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let monitors = vec![geom::Monitor {
+            name: "TEST-1".into(),
+            rect: Rect::new(0, 0, bh as i32, bw as i32),
+            scale: 1.0,
+            focused: true,
+            workspaces: vec![1],
+            workspace_name: "1".into(),
+        }];
+        let ok = try_grab_on(&conn, &out, &monitors).unwrap();
+        assert!(ok);
+        drop(conn);
+        let report = handle.join().unwrap();
+        assert_eq!(report.ext_captures, 2);
+        assert!(report.frame1_destroyed_before_frame2);
+
+        let (w, h, rgb) = fake_server::parse_ppm(&out);
+        let _ = std::fs::remove_file(&out);
+        assert_eq!((w, h), (bh, bw));
+        for by in 0..bh {
+            for bx in 0..bw {
+                let (ux, uy) = apply_forward(bx, by, bw, bh, wl_output::Transform::_90, false);
+                let i = ((uy * w + ux) * 3) as usize;
+                assert_eq!(&rgb[i..i + 3], &color(bx, by));
+            }
+        }
+    }
+
+    #[test]
+    fn ext_failure_falls_back_to_zwlr_screencopy() {
+        let px_colors = [[10u8, 20, 30], [40, 50, 60], [70, 80, 90], [100, 110, 120]];
+        let wlr_pixels: Vec<u8> = px_colors.iter().flat_map(|c| pack_xrgb(*c)).collect();
+        let (conn, handle) = fake_server::spawn(fake_server::Server {
+            globals: vec![
+                ("wl_shm".into(), 1),
+                ("wl_output".into(), 4),
+                ("ext_image_copy_capture_manager_v1".into(), 1),
+                ("ext_output_image_capture_source_manager_v1".into(), 1),
+                ("zwlr_screencopy_manager_v1".into(), 3),
+            ],
+            output_mode: (2, 2),
+            output_name: "TEST-1".into(),
+            ext_behavior: fake_server::ExtBehavior::NoShmFormat,
+            wlr_pixels: Some(wlr_pixels),
+        });
+        let out = std::env::temp_dir().join(format!("lineside-ext-fb-{}.ppm", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let ok = try_grab_on(&conn, &out, &[]).unwrap();
+        assert!(ok);
+        drop(conn);
+        let report = handle.join().unwrap();
+        assert_eq!(report.wlr_captures, 1);
+
+        let (w, h, rgb) = fake_server::parse_ppm(&out);
+        let _ = std::fs::remove_file(&out);
+        assert_eq!((w, h), (2, 2));
+        for (idx, expected) in px_colors.iter().enumerate() {
+            assert_eq!(&rgb[idx * 3..idx * 3 + 3], expected);
+        }
     }
 }

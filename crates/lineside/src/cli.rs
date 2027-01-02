@@ -926,24 +926,28 @@ fn doctor(json: bool) -> Result<i32> {
     let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
     let has_grim = installed("grim");
     #[cfg(target_os = "linux")]
-    let has_screencopy = has_wayland && crate::screencopy::available();
+    let capture_proto = if has_wayland {
+        crate::screencopy::protocol()
+    } else {
+        None
+    };
     #[cfg(not(target_os = "linux"))]
-    let has_screencopy = false;
+    let capture_proto: Option<&'static str> = None;
     checks.push(match cfg.shots.capture {
         CaptureBackend::Builtin => {
-            if has_screencopy {
-                ("capture", "ok", "native zwlr-screencopy-v1".into())
+            if let Some(proto) = capture_proto {
+                ("capture", "ok", format!("native {proto}"))
             } else if !has_wayland {
                 (
                     "capture",
                     "info",
-                    "no WAYLAND_DISPLAY to probe zwlr-screencopy-v1".into(),
+                    "no WAYLAND_DISPLAY to probe native capture".into(),
                 )
             } else {
                 (
                     "capture",
                     "fail",
-                    "zwlr-screencopy-v1 is not advertised by this compositor".into(),
+                    "neither ext-image-copy-capture-v1 nor zwlr-screencopy-v1 is advertised by this compositor".into(),
                 )
             }
         }
@@ -959,21 +963,21 @@ fn doctor(json: bool) -> Result<i32> {
             }
         }
         CaptureBackend::Auto => {
-            if has_screencopy {
-                ("capture", "ok", "native zwlr-screencopy-v1".into())
+            if let Some(proto) = capture_proto {
+                ("capture", "ok", format!("native {proto}"))
             } else if has_grim {
                 ("capture", "ok", "grim fallback".into())
             } else if !has_wayland {
                 (
                     "capture",
                     "info",
-                    "no WAYLAND_DISPLAY to probe zwlr-screencopy-v1".into(),
+                    "no WAYLAND_DISPLAY to probe native capture".into(),
                 )
             } else {
                 (
                     "capture",
                     "fail",
-                    "neither zwlr-screencopy-v1 nor grim is available".into(),
+                    "neither ext-image-copy-capture-v1, zwlr-screencopy-v1, nor grim is available".into(),
                 )
             }
         }

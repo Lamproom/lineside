@@ -47,11 +47,13 @@ runs no processes and has no GTK, so every rule below has a test there.
    cut out, and `window --active` on one fails and says to take a region.
    `LINESIDE_DESK` (a file with Hyprland's two lists) stands in for tests.
 3. **Freeze.** With `[shots] capture = "auto"` (default), Lineside
-   captures every `wl_output` directly via `zwlr-screencopy-v1` (handling
+   captures every `wl_output` directly via `ext-image-copy-capture-v1`
+   when advertised (falling back to `zwlr-screencopy-v1`, handling
    `Y_INVERT`, all eight `wl_output` transforms, and mixed scales) into
    `$XDG_RUNTIME_DIR/lineside/frame.ppm` atomically, falling back to
-   `grim -t ppm` if Wayland screencopy is not advertised. `"builtin"`
-   requires `zwlr-screencopy-v1`; `"grim"` always spawns `grim`. The board
+   `grim -t ppm` if neither Wayland capture protocol is advertised.
+   `"builtin"` requires `ext-image-copy-capture-v1` or `zwlr-screencopy-v1`;
+   `"grim"` always spawns `grim`. The board
    shows each monitor's slice of it as a texture under the picker, so
    whatever was on screen (menus, tooltips, the cursor's hover) stays while
    you pick.
