@@ -22,6 +22,7 @@ anyhow.workspace = true
 libc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+bar-anchor = { workspace = true, features = ["clipboard"] }
 # The screen cast portal (`lineside portal`) on the session bus.
 zbus = { version = "6", default-features = false, features = ["default-rt", "service"] }
 # The Stream trait, to read zbus's signal streams one at a time.

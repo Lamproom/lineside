@@ -240,6 +240,8 @@ struct Tile {
 
 pub struct Board {
     pub drawer: Rc<Drawer>,
+    #[cfg(test)]
+    panel: gtk::Box,
     pub picker: Rc<Picker>,
     pub pins: Rc<Pins>,
     pub annotator: Rc<Annotator>,
@@ -512,7 +514,8 @@ impl Board {
         asks.add_css_class("asks");
 
         let items: Vec<(View, &str)> = View::ALL.iter().map(|v| (*v, v.label())).collect();
-        let tabs = Tabs::new(&items, false);
+        let tabs = Tabs::new(&items, true);
+        tabs.set_compact(true);
         tabs.select(View::Today);
 
         let search = gtk::SearchEntry::new();
@@ -612,6 +615,8 @@ impl Board {
 
         let b = Rc::new(Board {
             drawer,
+            #[cfg(test)]
+            panel,
             picker,
             pins,
             annotator,
@@ -1752,13 +1757,16 @@ impl Board {
             }
             return glib::Propagation::Proceed;
         }
+        if press.yields_enter(self.drawer.window()) {
+            return glib::Propagation::Proceed;
+        }
         let shot = || self.selected_shot();
         match press.key {
             gdk::Key::Right | gdk::Key::l => self.step(1),
             gdk::Key::Left | gdk::Key::h => self.step(-1),
             gdk::Key::Down | gdk::Key::j => self.step(2),
             gdk::Key::Up | gdk::Key::k => self.step(-2),
-            gdk::Key::Return | gdk::Key::KP_Enter if press.fresh => {
+            gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter if press.fresh => {
                 if let Some(s) = shot() {
                     self.copy(&s);
                 }
@@ -1812,5 +1820,79 @@ impl Board {
     pub fn shoot(self: &Rc<Self>, out: PathBuf, app: gtk::Application) {
         self.drawer
             .shoot(out, std::time::Duration::from_millis(400), app);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stylesheet_has_no_hex_colors() {
+        assert_eq!(
+            bar_anchor::kit::has_hex_color(APP_CSS),
+            None,
+            "style.css must use only @ba_* tokens"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an isolated display (xvfb-run / broadway)"]
+    fn drawer_audit_fits_width_and_font_floor() {
+        if gtk::init().is_err() {
+            return;
+        }
+        let app = gtk::Application::new(None::<&str>, gtk::gio::ApplicationFlags::NON_UNIQUE);
+        let _ = app.register(None::<&gtk::gio::Cancellable>);
+        let ctx = glib::MainContext::default();
+        let pump = |ms: u64| {
+            let done = Rc::new(Cell::new(false));
+            let d = done.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(ms), move || d.set(true));
+            while !done.get() {
+                ctx.iteration(true);
+            }
+        };
+        let Some(display) = gdk::Display::default() else {
+            return;
+        };
+        for (scale_name, scale, is_large) in [
+            ("default", bar_anchor::config::Scale::Default, false),
+            ("large", bar_anchor::config::Scale::Large, true),
+        ] {
+            let bcfg = bar_anchor::config::Config {
+                scale,
+                ..bar_anchor::config::Config::default()
+            };
+            let prov = gtk::CssProvider::new();
+            if is_large {
+                prov.load_from_string(&bar_anchor::look::base_css_for(&bcfg));
+                gtk::style_context_add_provider_for_display(
+                    &display,
+                    &prov,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 5,
+                );
+            }
+            let (tx, _rx) = async_channel::unbounded();
+            let b = Board::new(&app, tx, false);
+            if is_large {
+                b.drawer.window().add_css_class("scale-large");
+            }
+            b.drawer.window().present();
+            let base_w = b.cfg.borrow().drawer.width;
+            let cap = bcfg.effective_width(base_w).round() as i32;
+            let floor = bar_anchor::kit::DEFAULT_FONT_FLOOR_PX * scale.factor();
+            for view in View::ALL {
+                b.set_view(view);
+                pump(40);
+                let ctx_name = format!("{scale_name}/{view:?}");
+                bar_anchor::kit::assert_width_fit(&b.panel, cap, &ctx_name);
+                bar_anchor::kit::assert_font_floor(&b.panel, floor, &ctx_name);
+            }
+            b.drawer.window().destroy();
+            if is_large {
+                gtk::style_context_remove_provider_for_display(&display, &prov);
+            }
+        }
     }
 }
